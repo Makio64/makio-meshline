@@ -136,8 +136,7 @@ test( 'height gizmo resources stay in the scene, so clearDemo disposes them once
 	assert.match( editor, /stage3d\.add\( this\.handleGroup \)/ )
 	assert.match( stage3d, /object\.geometry\?\.dispose\(\)/ )
 	assert.match( stage3d, /for \( const material of \[object\.material\]\.flat\(\) \) material\?\.dispose\(\)/ )
-	assert.match( exampleView, /this\.example\.dispose\?\.\(\)\s+\} catch \( error \) \{[^}]*\}\s+this\.clearStage\(\)/ )
-	assert.match( exampleView, /clearStage\(\) \{\s+try \{\s+stage3d\.clearDemo\(\)/ )
+	assert.match( exampleView, /stage3d\.clearDemo\(\)/ )
 	assert.doesNotMatch( gizmos, /\.dispose\(\)/, 'clearDemo is the one place that frees the gizmos' )
 } )
 

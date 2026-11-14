@@ -36,7 +36,8 @@ import { describeDemoFailure } from '@/utils/demoFailure'
 
 // Every demo draws into the one stage3d. A demo left while its init() still awaits finishes that
 // init later, so the next demo waits for it to settle and for its late additions to be cleared.
-let previousInit = Promise.resolve()
+// Kept in hot.data, so a view re-mounted by a hot update also waits for the one it replaced.
+let previousInit = import.meta.hot?.data.previousInit ?? Promise.resolve()
 
 export default {
 	name: 'ExampleView',
@@ -60,7 +61,6 @@ export default {
 		},
 	},
 	async mounted() {
-		this.installGlobalFailureSignals()
 		const id = this.$router.params.id
 		const demo = resolveDemoMeta( id ) || resolveDemoMeta( 'basic' )
 		if ( !demo?.load ) {
@@ -84,6 +84,7 @@ export default {
 		const previous = previousInit
 		let settled
 		previousInit = new Promise( resolve => { settled = resolve } )
+		if ( import.meta.hot ) import.meta.hot.data.previousInit = previousInit
 		try {
 			await previous
 			if ( this.isUnmounting ) return
@@ -92,6 +93,8 @@ export default {
 			const Demo = module.default
 			if ( typeof Demo !== 'function' ) throw new Error( `Demo "${demo.id}" must export a class` )
 			this.example = markRaw( new Demo() )
+			// Only from here is a global error this demo's: before, it most likely came from the demo being left.
+			this.installGlobalFailureSignals()
 			await this.example.init()
 			if ( this.hasDisposed ) return
 			this.isInitialized = true
@@ -180,12 +183,10 @@ export default {
 		},
 		onWindowError( event ) {
 			const error = event.error || event.message || 'A required demo asset failed to load.'
-			const phase = this.isInitialized ? 'render' : this.example ? 'init' : 'load'
-			this.presentFailure( phase, error )
+			this.presentFailure( this.isInitialized ? 'render' : 'init', error )
 		},
 		onUnhandledRejection( event ) {
-			const phase = this.isInitialized ? 'render' : this.example ? 'init' : 'load'
-			this.presentFailure( phase, event.reason || 'An asynchronous demo task failed.' )
+			this.presentFailure( this.isInitialized ? 'render' : 'init', event.reason || 'An asynchronous demo task failed.' )
 		},
 		onWebGLContextLost( event ) {
 			event.preventDefault()
@@ -215,7 +216,7 @@ export default {
 			}
 			this.clearStage()
 		},
-		// Runs even when dispose() threw, so nothing the demo built reaches the next one.
+		// Logs instead of throwing, so the finally in mounted() still lets the next demo start.
 		clearStage() {
 			try {
 				stage3d.clearDemo()

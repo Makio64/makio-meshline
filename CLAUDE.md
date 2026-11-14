@@ -103,9 +103,9 @@ When editing code, maintain these style conventions exactly as they appear in ex
 
 ### Demo Conventions (`demo/src/demos/`)
 Demos teach the MeshLine API, so everything else stays out of them:
-- `export default class XExample` with `async init()`. `ExampleView` subscribes its `update` and `onResize` arrow fields once `init()` resolves, and runs `stage3d.clearDemo()` after the optional `dispose()`.
+- `export default class XExample` with `async init()`. `ExampleView` subscribes its `update` and `onResize` arrow fields once `init()` resolves, and runs `stage3d.clearDemo()` after the optional `dispose()`. Leaving mid-`init()` runs `dispose()` and `clearDemo()` at once, and `clearDemo()` again once `init()` settles; the next demo starts only after that, so `init()` must always settle.
 - Setup: `stage3d.initRender( { background, fov, near, far } )` and `stage3d.orbit( radius, { target, phi, minRadius, autoRotate, ... } )`, passing only non-default values.
-- Lifetime: objects in the scene are disposed automatically. Wrap anything else in `stage3d.own( resource )` and subscribe with `stage3d.listen( source, ...args )`. Write `dispose()` only for teardown that must run before that.
+- Lifetime: objects in the scene are disposed automatically. Wrap anything else in `stage3d.own( resource )` and subscribe with `stage3d.listen( source, ...args )`. Give loaders `stage3d.loadingManager()`, so leaving aborts their downloads. Write `dispose()` only for teardown that must run before that.
 - No constructor of `null` placeholders, no nulling on dispose, no `Math.min( dt, 100 )` (`stage` already caps `dt`).
 - UI: `createDemoHint()`, `createDemoControls()` and `onShortcut()`. A larger HUD goes to a Vue `uiComponent`.
 - Points: `linePoints( count, ( t, i ) => [x, y, z] )` and `times( count, fn )` from `@/utils/points`, at init only. Per-frame paths stay allocation-free.

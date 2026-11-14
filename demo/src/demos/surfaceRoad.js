@@ -98,8 +98,6 @@ export default class SurfaceRoadExample {
 
 	/** Pull the orbit back on portrait screens so the whole route fits across. */
 	onResize = () => {
-		// ExampleView subscribes this and update even after init() bailed on a failure, with nothing built.
-		if ( this.disposed ) return
 		const { control, camera } = stage3d
 		const fitScale = Math.max( 1, PORTRAIT_FIT_ASPECT / camera.aspect )
 		control.snapRadius( Math.min( control.maxRadius, CAMERA_RADIUS * fitScale ) )
@@ -246,7 +244,6 @@ export default class SurfaceRoadExample {
 	}
 
 	update = dt => {
-		if ( this.disposed ) return
 		if ( this.dirty ) {
 			this.dirty = false
 			this.updateRoad()

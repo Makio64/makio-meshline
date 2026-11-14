@@ -71,7 +71,7 @@ const FINISHES = {
  * (`vec4( nx, ny, nz, d )`) of it using `three-mesh-bvh`.
  */
 export async function loadWindTunnelCar() {
-	const { scene: carRoot } = await new GLTFLoader().loadAsync( '/models/hover-car.glb' )
+	const { scene: carRoot } = await new GLTFLoader( stage3d.loadingManager() ).loadAsync( '/models/hover-car.glb' )
 
 	const shapes = []
 	carRoot.traverse( node => {

@@ -22,7 +22,7 @@ function initEnvironment() {
 }
 
 async function loadSuzanne( shadows ) {
-	const { scene: suzanne } = await new GLTFLoader().loadAsync( '/models/suzanne.glb' )
+	const { scene: suzanne } = await new GLTFLoader( stage3d.loadingManager() ).loadAsync( '/models/suzanne.glb' )
 	centerAndScaleModel( suzanne, 3 )
 
 	suzanne.traverse( object => {

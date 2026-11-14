@@ -1,4 +1,4 @@
-import { NoToneMapping, PCFShadowMap, PerspectiveCamera, Scene, WebGPURenderer } from 'three/webgpu'
+import { LoadingManager, NoToneMapping, PCFShadowMap, PerspectiveCamera, Scene, WebGPURenderer } from 'three/webgpu'
 
 import stage from '../core/stage'
 import OrbitControl from './controls/OrbitControl'
@@ -114,6 +114,14 @@ class Stage3D {
 		const [add, remove] = source.addEventListener ? ['addEventListener', 'removeEventListener'] : ['add', 'remove']
 		source[add]( ...args )
 		this.own( () => source[remove]( ...args ) )
+	}
+
+	/** A LoadingManager whose downloads stop when the demo is left, so the next demo never waits for them. */
+	loadingManager() {
+		const manager = new LoadingManager()
+		// Unlike manager.abort(), this also fails what its loaders request later, such as a model's decoder.
+		this.own( () => manager.abortController.abort() )
+		return manager
 	}
 
 	clearDemo() {

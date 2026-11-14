@@ -4,6 +4,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { FrontSide, MathUtils, Ray, Vector3 } from 'three/webgpu'
 import { MeshBVH } from 'three-mesh-bvh'
 
+import stage3d from '@/makio/three/stage3d'
 import { centerAndScaleModel } from '@/utils/modelUtils'
 import { times } from '@/utils/points'
 
@@ -45,10 +46,11 @@ function sampleRing( bvh, y, radius, sampleCount ) {
  * Each statue gives `ringCount` rings of `sampleCount` Vector3 `points`, with `alpha` 0 on rings that miss it.
  */
 export async function sampleContourRings( names, ringCount, sampleCount ) {
-	const draco = new DRACOLoader().setDecoderPath( '/draco/' )
-	const loader = new GLTFLoader().setDRACOLoader( draco )
-	const gltfs = await Promise.all( names.map( name => loader.loadAsync( `/models/${name}.glb` ) ) )
-	draco.dispose()
+	const manager = stage3d.loadingManager()
+	const draco = new DRACOLoader( manager ).setDecoderPath( '/draco/' )
+	const loader = new GLTFLoader( manager ).setDRACOLoader( draco )
+	// Leaving Venus aborts the downloads, and the decoder stops either way.
+	const gltfs = await Promise.all( names.map( name => loader.loadAsync( `/models/${name}.glb` ) ) ).finally( () => draco.dispose() )
 
 	const models = gltfs.map( ( { scene } ) => ( { scene, ...centerAndScaleModel( scene, MODEL_SIZE ) } ) )
 	const outerRadius = Math.max( ...models.map( model => model.outerRadius ) )
