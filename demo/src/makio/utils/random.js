@@ -26,15 +26,23 @@ export const shuffleArray = ( a ) => {
 
 export const resetRandom = () => ( fxrand = initRandom() )
 
-function generateSeed() {
-	const seedFromURL = new URLSearchParams( window.location.search ).get( 'fxseed' )
-	if ( seedFromURL ) return seedFromURL
+/** Start the sequence again from `seed`: the same seed draws the same numbers every time. */
+export const seedRandom = ( seed ) => ( fxrand = initRandom( seed ) )
+
+/** A new seed, of the kind fxhash gives: 'oo' and 49 characters of its alphabet. */
+export function newSeed() {
 	return ( 'oo' + Array( 49 )	.fill( 0 ).map( ( _ ) => alphabet[( Math.random() * alphabet.length ) | 0] ).join( '' ) )
 }
 
-function initRandom() {
+function generateSeed() {
+	const seedFromURL = new URLSearchParams( window.location.search ).get( 'fxseed' )
+	if ( seedFromURL ) return seedFromURL
+	return newSeed()
+}
+
+function initRandom( seed = fxseed ) {
 	let b58dec = ( str ) => [...str].reduce( ( p, c ) => ( p * alphabet.length + alphabet.indexOf( c ) ) | 0, 0 )
-	let fxhashTrunc = fxseed.slice( 2 )
+	let fxhashTrunc = seed.slice( 2 )
 	let regex = new RegExp( '.{' + ( ( fxhashTrunc.length / 4 ) | 0 ) + '}', 'g' )
 	let hashes = fxhashTrunc.match( regex ).map( ( h ) => b58dec( h ) )
 	let sfc32 = ( a, b, c, d ) => {

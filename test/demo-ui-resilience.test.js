@@ -140,13 +140,54 @@ test( 'the shadow showcase keeps debug helpers out of the composition', async ()
 } )
 
 test( 'Rice Field keeps per-instance storage mappable to WebGL2 instanced attributes', async () => {
-	const source = await read( 'demo/src/demos/ricefield.js' )
+	const [source, shading, planting, village] = await Promise.all( [
+		read( 'demo/src/demos/ricefield.js' ),
+		read( 'demo/src/utils/ricefieldShading.js' ),
+		read( 'demo/src/utils/ricefieldPlanting.js' ),
+		read( 'demo/src/utils/ricefieldVillage.js' ),
+	] )
 
 	// Plain StorageBufferAttribute reads compile to nothing on the WebGL2 backend,
 	// which silently drops every stalk; the instanced variant maps to attributes.
-	assert.doesNotMatch( source, /new StorageBufferAttribute\(/ )
-	assert.match( source, /new StorageInstancedBufferAttribute\( stalks\.length, 2 \)/ )
-	assert.match( source, /new StorageInstancedBufferAttribute\( stalks\.length, 4 \)/ )
+	for ( const code of [source, planting] ) assert.doesNotMatch( code, /new StorageBufferAttribute\(/ )
+	assert.match( planting, /new StorageInstancedBufferAttribute\( capacity, 4 \)/ )
+	assert.match( planting, /new StorageInstancedBufferAttribute\( capacity, 2 \)/ )
+	// An instanced attribute is read at the instance being drawn, whatever index the node asks
+	// for: a second line reading the same buffers from an offset drew the first stalks again on
+	// WebGL2 and left the far paddies bare. Each planting has its own buffers, and the line the
+	// water mirrors draws the first stalks of them, which the planting lists first.
+	for ( const code of [source, shading] ) assert.doesNotMatch( code, /\.element\( (?!instanceIndex \))/ )
+	assert.match( source, /this\.blades = stage3d\.own\( createPlanting\( / )
+	assert.match( source, /this\.tufts = stage3d\.own\( createPlanting\( / )
+	assert.match( source, /\.instances\( rice\.mirrored \)/ )
+	assert.match( planting, /new Float32Array\( mirrored\.concat\( others \) \)/ )
+	// The rice keeps off the ground the village takes. Read in the compute pass as a
+	// uniformArray, that ground never reached WebGL2, and the rice grew through every mound.
+	// The planting now leaves those stalks out of its buffers, on the CPU, for both backends.
+	assert.doesNotMatch( village, /uniformArray\(|\bLoop\(/ )
+	assert.match( planting, /if \( isTaken\?\.\( x, z \) \) continue/ )
+	assert.match( source, /rice\.plant\( village\.visible \? ground\.isTaken : null \)/ )
+	assert.doesNotMatch( shading, /ground\.covers\( instanceTransform/ )
+	const cut = source.slice( source.indexOf( '\n\tcutRice(' ), source.indexOf( '\n\tcreateControls()' ) )
+	assert.doesNotMatch( cut, /covers\(|ground|village/ )
+} )
+
+test( 'Rice Field shadows stay soft and free of grain', async () => {
+	const [village, looks] = await Promise.all( [
+		read( 'demo/src/utils/ricefieldVillage.js' ),
+		read( 'demo/src/utils/ricefieldVillageLooks.js' ),
+	] )
+	const start = looks.indexOf( 'export const softShadow' )
+	assert.notEqual( start, -1, 'softShadow should remain statically inspectable' )
+	const filter = looks.slice( start, looks.indexOf( '\n} )\n', start ) )
+
+	// three's PCF filter turns its taps by a noise per pixel: on a painted wall that read as a
+	// woven hatch. The village filters its shadow with even taps instead.
+	assert.match( village, /filterNode: softShadow\( this\.textures\.paint \)/ )
+	assert.match( filter, /\.compare\( shadowCoord\.z \)/ )
+	assert.doesNotMatch( filter, /interleavedGradientNoise|vogelDiskSample/ )
+	// Under so low a sun, flat ground that casts a shadow shadows itself in stripes.
+	assert.match( village, /castShadow: !\['grass', 'earth', 'blade'\]\.includes\( name \)/ )
 } )
 
 test( 'Rice Field grows each new village into the lines of the one before', async () => {
@@ -159,28 +200,31 @@ test( 'Rice Field grows each new village into the lines of the one before', asyn
 		assert.notEqual( from, -1, `${start} should remain statically inspectable` )
 		return village.slice( from, village.indexOf( end, from ) )
 	}
-	const grow = section( '\n\tgrow() {', '\n\tdispose() {' )
+	const grow = section( '\n\tgrow( seed = newSeed() ) {', '\n\tdispose() {' )
 	const surfaces = section( '\nclass Surfaces {', '\n}\n' )
 	const strokes = section( '\nclass Strokes {', '\n}\n' )
 
 	// Disposing the village and building its lines again compiled about 30 pipelines per press.
-	assert.match( source, /newVillage = \(\) => this\.village\.grow\(\)/ )
+	assert.match( source, /newVillage = \(\) => \{\n\t\tthis\.village\.grow\(\)\n\t\tthis\.announce\(\)\n\t\tthis\.showVillage\( true \)\n\t\}/ )
+	// One seed, one village: a village worth keeping is found again by the seed it announced.
+	assert.match( grow, /seedRandom\( seed \)\n\t\tthis\.seed = seed/ )
+	assert.match( source, /console\.info\( `\[ricefield\] village seed \$\{this\.village\.seed\}/ )
 	assert.match( grow, /batch\.clear\(\)/ )
 	assert.match( grow, /batch\.update\( this, looks\[name\] \)/ )
 	assert.doesNotMatch( grow, /dispose\(|new MeshLine\(|createSmoke\(/ )
 	assert.match( surfaces, /if \( this\.line \) this\.line\.lines\( this\.lines, this\.closed \)/ )
 	assert.match( strokes, /if \( this\.line \) this\.line\.lines\( this\.lines \)\.vertexColors\( new Float32Array\( this\.colors \) \)/ )
-	assert.match( grow, /smoke\.lines\( vents\.map\(/ )
+	assert.match( grow, /smoke\.lines\( vents\.flatMap\(/ )
 	// The refill reads only what this village added: clear() empties every list, and strokes stay
 	// Float32Arrays, which the library takes without copying them on every lines() call.
 	assert.match( surfaces, /for \( const list of \[this\.lines, this\.closed, this\.widths, this\.banks, this\.tapers\] \) list\.length = 0/ )
-	assert.match( strokes, /for \( const list of \[this\.lines, this\.widths, this\.colors\] \) list\.length = 0/ )
+	assert.match( strokes, /for \( const list of \[this\.lines, this\.widths, this\.profiles, this\.colors\] \) list\.length = 0/ )
 	assert.match( strokes, /this\.lines\.push\( new Float32Array\( points\.flat\(\) \) \)/ )
 	// The next village may have no wall of a look, or no chimney: what the one before drew has to go.
 	assert.match( surfaces, /if \( this\.line \) this\.line\.visible = this\.lines\.length > 0/ )
 	assert.match( grow, /smoke\.visible = vents\.length > 0/ )
 	// A dynamic line keeps its buffers when the next village has another point count.
-	for ( const code of [surfaces, strokes, section( '\nfunction createSmoke() {', '\n}\n' )] ) {
+	for ( const code of [surfaces, strokes, section( '\nfunction createSmoke( paint ) {', '\n}\n' )] ) {
 		assert.match( code, /new MeshLine\(\)\n(?:\t+(?:\/\/.*|\.\w+\(.*\))\n)*\t+\.dynamic\( true \)/ )
 	}
 } )

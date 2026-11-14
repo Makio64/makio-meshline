@@ -2,33 +2,34 @@
  * Ricefield shading: the wind field every stalk samples, and the colors of the rice and its bunds.
  * None of it is MeshLine API. The demo only hands these nodes to its hooks.
  */
-import { abs, cameraPosition, clamp, color, dot, float, Fn, fract, instanceIndex, max, mix, normalize, positionWorld, pow, reflect, sin, smoothstep, storage, texture, time, vec2, vec3, vec4 } from 'three/tsl'
+import { abs, cameraPosition, clamp, color, dot, float, Fn, fract, instanceIndex, length, max, min, mix, normalize, positionWorld, pow, reflect, sin, smoothstep, storage, texture, time, vec2, vec3, vec4 } from 'three/tsl'
 
-import { SUN_DIRECTION, SUN_GLOW, WIND_DIRECTION } from '@/utils/ricefieldScenery'
+import { FIELD_HEIGHT, FIELD_WIDTH, MAX_THINNING, RICE_DETAIL, RICE_FALLOFF } from '@/utils/ricefieldLand'
+import { STALK_HEIGHT } from '@/utils/ricefieldPlanting'
+import { groundMist, mistOver, SUN_DIRECTION, SUN_GLOW, WIND_DIRECTION } from '@/utils/ricefieldScenery'
 
-export const FIELD_WIDTH = 64
-export const FIELD_HEIGHT = 64
-export const STALK_HEIGHT = 3
+// The water mirrors fewer stalks than stand in it, each a plain spike this much wider.
+const MIRRORED_WIDTH = 2.8
 
-export function riceNodes( transformBuffer, scaleBuffer, noiseTexture ) {
+/**
+ * What every stalk of a planting shares along its length, read from the two storage buffers
+ * of the planting (see createPlanting() in ricefieldPlanting.js). What a stalk keeps for
+ * good comes ready from there: only the wind is worked out here, for every vertex.
+ */
+export function riceNodes( { transformBuffer, stateBuffer }, noiseTexture ) {
 	// These values are invariant for the current/previous/next samples that
 	// MeshLine evaluates for each vertex. Share them so wind and storage reads
 	// are emitted once instead of three times in the vertex shader.
 	const instanceTransform = storage( transformBuffer ).element( instanceIndex ).toVar( 'riceInstanceTransform' )
-	const instanceState = storage( scaleBuffer ).element( instanceIndex ).toVar( 'riceInstanceState' )
+	const instanceState = storage( stateBuffer ).element( instanceIndex ).toVar( 'riceInstanceState' )
 	const storageScale = instanceState.x
-	const parcelDarkness = instanceState.y
 	const finalScale = instanceTransform.w.mul( storageScale ).toVar( 'riceFinalScale' )
 	const scaleInfluence = smoothstep( 0.55, 1, finalScale ).toVar( 'riceScaleInfluence' )
 	const colorVariation = fract( sin( float( instanceIndex ).mul( 12.9898 ) ).mul( 43758.5453 ) ).toVar( 'riceColorVariation' )
-	// Static low-frequency noise creates broad, coherent green patches. Unlike
-	// the wind sample below, this UV never moves, so each parcel keeps its tint.
-	const fieldTintUV = vec2(
-		instanceTransform.x.div( FIELD_WIDTH ).mul( 2.15 ).add( 0.37 ),
-		instanceTransform.z.div( FIELD_HEIGHT ).mul( 1.75 ).add( 0.19 )
-	).toVar( 'riceFieldTintUV' )
-	const fieldTintSample = texture( noiseTexture, fieldTintUV ).rgb.toVar( 'riceFieldTintSample' )
-	const fieldTint = smoothstep( 0.32, 0.68, fieldTintSample.r.mul( 0.75 ).add( fieldTintSample.g.mul( 0.25 ) ) ).toVar( 'riceFieldTint' )
+	// From afar the plain is a patchwork of greens and golds, painted like the village: each
+	// stalk carries its place in it, from green to gold, and how light or dark it stands there.
+	const fieldTint = instanceTransform.y
+	const shade = instanceState.y
 
 	// Domain-warped two-octave wind field: advect a coarse noise layer along
 	// WIND_DIRECTION and use it to warp a finer layer and the gust phase so
@@ -53,23 +54,53 @@ export function riceNodes( transformBuffer, scaleBuffer, noiseTexture ) {
 	const gustWave = sin( gustAlong.mul( 0.21 ).add( gustPhaseWarp ).sub( time.mul( 1.75 ) ) ).mul( 0.5 ).add( 0.5 )
 	const gustEnvelope = smoothstep( 0.24, 0.78, windPrimary.b.mul( 0.55 ).add( windSecondary.r.mul( 0.45 ) ) )
 	const gust = pow( gustWave, 2.2 ).mul( gustEnvelope ).toVar( 'riceGust' )
-	const widthMultiplier = smoothstep( 0.1, 1, storageScale ).mul( 0.7 ).add( 0.3 )
+	// Level of detail: far from the middle the rice is planted further apart, see thinningAt(),
+	// and a stalk is drawn wider: one line then stands for a tuft. It stays a little slimmer
+	// than the gap it fills, or it would read as a cone: the canopy on the water fills the rest.
+	const fromMiddle = length( instanceTransform.xz ).toVar( 'riceFromMiddle' )
+	const thinning = min( max( fromMiddle.sub( RICE_DETAIL ), 0 ).div( RICE_FALLOFF ).pow( 2 ).add( 1 ), MAX_THINNING )
+	const widthMultiplier = smoothstep( 0.1, 1, storageScale ).mul( 0.7 ).add( 0.3 ).mul( thinning.pow( 0.75 ) )
+	const mist = mistOver( fromMiddle ).toVar( 'riceMist' )
 
-	return { colorVariation, fieldTint, fieldTintSample, finalScale, gust, gustAlong, instanceTransform, parcelDarkness, scaleInfluence, widthMultiplier, windDirection, windSecondary, windStrength }
+	return { colorVariation, fieldTint, finalScale, gust, gustAlong, instanceTransform, mist, scaleInfluence, shade, widthMultiplier, windDirection, windSecondary, windStrength }
+}
+
+/** A blade at `progress` along it: lush paddy greens at the root and body, warming toward ripe chartreuse-gold only near the tip. */
+function bladeColor( fieldTint, progress ) {
+	const rootColor = mix( color( 0x0D2416 ), color( 0x202A0B ), fieldTint )
+	const bodyColor = mix( color( 0x235E33 ), color( 0x5A781E ), fieldTint )
+	const tipColor = mix( color( 0x629644 ), color( 0xB5A438 ), fieldTint )
+	const bladeBody = mix( rootColor, bodyColor, smoothstep( 0, 0.55, progress ) )
+	return mix( bladeBody, tipColor, smoothstep( 0.56, 1, progress ) )
+}
+
+/** `rgb` at a stalk, melting into the same mist as the water it stands in. `toStalk` looks from the eye to it. */
+const misted = ( rgb, toStalk, mist, alpha ) => vec4( mix( rgb, groundMist( toStalk ), mist ), alpha )
+
+/**
+ * The rice the water mirrors: an even share of the stalks, drawn wider, standing still and
+ * in the colors of a calm. A reflection is seen through ripples, so it needs no more, and
+ * the vertex shader of these stalks reads no texture at all. Returns the hooks of that line.
+ */
+export function mirroredRiceFns( rice ) {
+	const { fieldTint, finalScale, instanceTransform, mist, shade, widthMultiplier } = rice
+	return {
+		positionFn: Fn( ( [position] ) => vec3( instanceTransform.x, position.y.mul( finalScale ), instanceTransform.z ) ),
+		widthFn: Fn( ( [width] ) => width.mul( widthMultiplier ).mul( MIRRORED_WIDTH ) ),
+		colorFn: Fn( ( [lineColor, progress, side] ) => {
+			const stalkPosition = vec3( instanceTransform.x, progress.mul( STALK_HEIGHT ).mul( finalScale ), instanceTransform.z )
+			const toStalk = stalkPosition.sub( cameraPosition ).normalize()
+			return misted( bladeColor( fieldTint, progress ).mul( side.mul( 0.075 ).add( 0.925 ) ).mul( shade ), toStalk, mist, lineColor.a )
+		} ),
+	}
 }
 
 export function stalkColorFn( rice, isUltra ) {
-	const { colorVariation, fieldTint, fieldTintSample, finalScale, gust, instanceTransform, parcelDarkness, scaleInfluence, windDirection, windSecondary, windStrength } = rice
+	const { fieldTint, finalScale, gust, instanceTransform, mist, scaleInfluence, shade, windDirection, windSecondary, windStrength } = rice
 	const sunDirection = vec3( SUN_DIRECTION )
 
 	return Fn( ( [lineColor, progress, side] ) => {
-		// Lush paddy greens at the root and body, warming toward ripe
-		// chartreuse-gold only near the upper tips.
-		const rootColor = mix( color( 0x0D2416 ), color( 0x202A0B ), fieldTint )
-		const bodyColor = mix( color( 0x235E33 ), color( 0x5A781E ), fieldTint )
-		const tipColor = mix( color( 0x629644 ), color( 0xB5A438 ), fieldTint )
-		const bladeBody = mix( rootColor, bodyColor, smoothstep( 0, 0.55, progress ) )
-		const bladeBase = mix( bladeBody, tipColor, smoothstep( 0.56, 1, progress ) )
+		const bladeBase = bladeColor( fieldTint, progress )
 
 		// Calm troughs between gusts reveal deeper emerald-olive canopy shadow,
 		// while passing gusts bend the upper blades into warm lime and amber-gold.
@@ -86,11 +117,7 @@ export function stalkColorFn( rice, isUltra ) {
 		const windColorMix = clamp( activeGust.mul( smoothstep( 0.22, 0.9, progress ) ).mul( 0.95 ), 0, 0.82 )
 		const windShifted = mix( withTrough, windPalette, windColorMix )
 
-		const sideShade = side.mul( 0.075 ).add( 0.925 )
-		const parcelShade = parcelDarkness.mul( 0.18 ).add( 0.82 )
-		const noiseShade = fieldTintSample.b.mul( 0.12 ).add( 0.9 )
-		const stalkShade = colorVariation.mul( 0.06 ).add( 0.97 )
-		const shaded = windShifted.mul( sideShade ).mul( parcelShade ).mul( noiseShade ).mul( stalkShade )
+		const shaded = windShifted.mul( side.mul( 0.075 ).add( 0.925 ) ).mul( shade )
 
 		// Subtle warm rim shimmer on the steepest gust crests and backlit tips.
 		const stalkPosition = vec3( instanceTransform.x, progress.mul( STALK_HEIGHT ).mul( finalScale ), instanceTransform.z )
@@ -102,7 +129,7 @@ export function stalkColorFn( rice, isUltra ) {
 			.mul( scaleInfluence )
 		const lit = shaded.add( color( 0xFFBF5E ).mul( crestRim ) )
 
-		if ( !isUltra ) return vec4( lit, lineColor.a )
+		if ( !isUltra ) return misted( lit, viewVec.negate(), mist, lineColor.a )
 
 		// ULTRA HD: Anisotropic Kajiya-Kay leaf sheen, backlit subsurface
 		// translucency (SSS), warm water-surface bounce light, and waterline AO.
@@ -140,20 +167,26 @@ export function stalkColorFn( rice, isUltra ) {
 			.add( sssColor.mul( sss ) )
 			.add( color( 0xFFE3A8 ).mul( anisoSpec ) )
 
-		return vec4( ultraLit, lineColor.a )
+		return misted( ultraLit, viewVec.negate(), mist, lineColor.a )
 	} )
 }
 
-// ULTRA HD: Shade paddy bunds as damp earthen dykes with soil grain and a wet
-// specular glint facing the low sun.
-export const bundColorFn = noiseTexture => Fn( ( [baseColor, , side] ) => {
+/** A bund ends where the village takes the ground: for `.discardFn( fn )`. */
+export const bundCutFn = ground => Fn( () => ground.covers( positionWorld.xz ).greaterThan( 0.5 ) )
+
+// The bunds fade into the mist with the plain. ULTRA HD also shades them as damp earthen
+// dykes, with soil grain and a wet specular glint facing the low sun.
+export const bundColorFn = ( noiseTexture, isUltra ) => Fn( ( [baseColor, , side] ) => {
+	const toEye = normalize( cameraPosition.sub( positionWorld ) )
+	const misted = rgb => vec4( mix( rgb, groundMist( toEye.negate() ), mistOver( length( positionWorld.xz ) ) ), baseColor.a )
+	if ( !isUltra ) return misted( baseColor.rgb )
+
 	const soilSample = texture( noiseTexture, positionWorld.xz.mul( 0.14 ) ).rgb
 	const dryEarth = mix( color( 0x5E4328 ), color( 0x9A7244 ), soilSample.r )
 	const dampEdge = mix( dryEarth, color( 0x2E1F12 ), pow( abs( side ), 1.4 ).mul( 0.65 ) )
 	const crownNormal = normalize( vec3( side.mul( 0.35 ), float( 1 ), side.mul( 0.2 ) ) )
-	const toEye = normalize( cameraPosition.sub( positionWorld ) )
 	const wetGlint = pow( max( dot( reflect( toEye.negate(), crownNormal ), vec3( SUN_DIRECTION ) ), 0 ), 36 )
 		.mul( soilSample.g.mul( 0.7 ).add( 0.3 ) )
 		.mul( 0.55 )
-	return vec4( dampEdge.add( color( SUN_GLOW ).mul( wetGlint ) ), baseColor.a )
+	return misted( dampEdge.add( color( SUN_GLOW ).mul( wetGlint ) ) )
 } )
