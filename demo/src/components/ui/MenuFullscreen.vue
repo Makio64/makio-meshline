@@ -19,17 +19,40 @@
 		<aside ref="panel" class="panel">
 			<header ref="menuHeader" class="header">
 				<h1 id="examples-menu-title" class="title">Makio MeshLine</h1>
-				<input
-					id="examples-search"
-					ref="search"
-					v-model="query"
-					class="search"
-					type="search"
-					placeholder="Search… (/)"
-					aria-label="Search demos or APIs"
-					autocomplete="off"
-					spellcheck="false"
-				>
+				<label ref="searchField" class="searchField" :class="{ filled: query }">
+					<svg class="searchIcon" viewBox="0 0 16 16" aria-hidden="true">
+						<circle cx="7" cy="7" r="4.75" />
+						<path d="m10.5 10.5 3 3" />
+					</svg>
+					<input
+						id="examples-search"
+						ref="search"
+						v-model="query"
+						class="search"
+						type="search"
+						placeholder="Search demos"
+						aria-label="Search demos or APIs"
+						aria-keyshortcuts="/"
+						autocomplete="off"
+						spellcheck="false"
+					>
+					<Transition name="pop">
+						<kbd v-if="!query" class="searchKey" aria-hidden="true">/</kbd>
+					</Transition>
+					<Transition name="pop">
+						<button
+							v-if="query"
+							type="button"
+							class="searchClear"
+							aria-label="Clear search"
+							title="Clear (Esc)"
+							@pointerdown.prevent
+							@click="clearSearch"
+						>
+							<svg viewBox="0 0 10 10" aria-hidden="true"><path d="m2 2 6 6M8 2 2 8" /></svg>
+						</button>
+					</Transition>
+				</label>
 			</header>
 
 			<main class="content" aria-label="Example gallery">
@@ -138,9 +161,13 @@ export default {
 		close() {
 			menuOpen.value = false
 		},
+		clearSearch() {
+			this.query = ''
+			this.$refs.search?.focus()
+		},
 		stopAnimations() {
-			const { root, panel, link, sectionTitle, footer, menuHeader } = this.$refs
-			const targets = [root, panel, menuHeader, link, sectionTitle, footer]
+			const { root, panel, link, sectionTitle, footer, menuHeader, searchField } = this.$refs
+			const targets = [root, panel, menuHeader, searchField, link, sectionTitle, footer]
 			targets.forEach( target => utils.remove( target ) )
 		},
 		prefersReducedMotion() {
@@ -156,7 +183,7 @@ export default {
 			document.querySelector( '.BurgerButton' )?.focus( { preventScroll: true } )
 		},
 		show() {
-			const { root, panel, footer, menuHeader } = this.$refs
+			const { root, panel, footer, menuHeader, searchField } = this.$refs
 			const links = this.$refs.link || []
 			const titles = this.$refs.sectionTitle || []
 			this.currentId = currentDemoId()
@@ -169,7 +196,7 @@ export default {
 			root.style.visibility = 'visible'
 
 			if ( this.prefersReducedMotion() ) {
-				utils.set( [root, panel, menuHeader, footer, ...titles], { opacity: 1, x: 0 } )
+				utils.set( [root, panel, menuHeader, searchField, footer, ...titles], { opacity: 1, x: 0 } )
 				utils.set( links, { opacity: 1, y: 0 } )
 				this.$nextTick( this.focusCurrentLink )
 				return
@@ -181,6 +208,8 @@ export default {
 			animate( root, { opacity: [0, 1], duration: 0.2, ease: 'outQuad' } )
 			animate( panel, { opacity: [0, 1], x: [24, 0], duration: 0.3, ease: 'outExpo' } )
 			animate( [menuHeader, footer], { opacity: [0, 1], duration: 0.32, delay: 0.04, ease: 'outQuad' } )
+			// The search trails the sheet a little, so it settles beside the close button.
+			animate( searchField, { x: [14, 0], duration: 0.55, delay: 0.04, ease: 'outExpo' } )
 			animate( titles, { opacity: [0, 1], delay: stagger( 0.03, { start: 0.05 } ), duration: 0.32, ease: 'outQuad' } )
 			animate( links, {
 				opacity: [0, 1],
@@ -219,7 +248,9 @@ export default {
 		onKeyDown( key, event ) {
 			if ( key === 'Escape' && this.isOpen ) {
 				event?.preventDefault()
-				this.close()
+				// First Escape empties a typed search, the next one closes.
+				if ( this.query && document.activeElement === this.$refs.search ) this.clearSearch()
+				else this.close()
 				return
 			}
 			if ( event?.metaKey || event?.ctrlKey || event?.altKey || isTyping( event?.target ) ) return
@@ -234,7 +265,7 @@ export default {
 		onMenuKeyDown( event ) {
 			if ( event.key !== 'Tab' ) return
 
-			const focusable = [...this.$refs.root.querySelectorAll( 'input, a[href]' )]
+			const focusable = [...this.$refs.root.querySelectorAll( 'input, button, a[href]' )]
 				.filter( element => element.getClientRects().length > 0 )
 			if ( focusable.length === 0 ) return
 
@@ -312,46 +343,184 @@ export default {
 	-webkit-backdrop-filter blur(22px)
 	overflow hidden
 
+// The close button (BurgerButton.cross) is 32px, centred on this row and flush with the
+// cards' right edge: 42px = its 32px + an 8px gap + the 2px content inset.
+// 45px = a 44px row centred at 22px, plus the hairline.
 .header
 	box-sizing border-box
 	min-width 0
-	height 44px
+	height 45px
 	display flex
 	align-items center
 	justify-content space-between
 	gap 10px
-	padding 0 52px 0 2px
+	padding 0 42px 0 2px
 	margin-bottom 6px
 	border-bottom 1px solid var(--hair)
 
 .title
+	flex none
 	margin 0
 	font 600 13.5px/1.1 'Inter', sans-serif
 	letter-spacing -.015em
 	color var(--ink)
 	white-space nowrap
+	transition color .25s ease
+
+.header:focus-within .title
+	color var(--ink-2)
+
+.searchField
+	--ease-out cubic-bezier(.16, 1, .3, 1)
+	--spring cubic-bezier(.34, 1.56, .64, 1)
+	position relative
+	box-sizing border-box
+	flex 0 1 150px
+	min-width 0
+	height 32px
+	display flex
+	align-items center
+	border 1px solid var(--hair-2)
+	border-radius 999px
+	background rgba(255, 255, 255, .04)
+	color var(--ink-3)
+	cursor text
+	transition flex-grow .45s var(--ease-out), border-color .2s ease, background .2s ease, box-shadow .3s ease, color .2s ease
+
+	&:hover
+		border-color rgba(255, 255, 255, .3)
+		background rgba(255, 255, 255, .065)
+		color var(--ink-2)
+
+		.searchIcon
+			transform rotate(-12deg) scale(1.08)
+
+		.searchKey
+			border-color rgba(255, 255, 255, .3)
+			color var(--ink-2)
+
+	// Focused or holding a query: grow into the free room beside the title.
+	&:focus-within,
+	&.filled
+		flex-grow 1
+
+	&:focus-within
+		border-color rgba(255, 255, 255, .5)
+		background rgba(255, 255, 255, .08)
+		box-shadow 0 0 0 3px rgba(255, 255, 255, .07)
+		color var(--ink)
+
+		.searchIcon
+			transform none
+
+		.searchKey
+			opacity 0
+			transform scale(.7)
+
+.searchIcon
+	position absolute
+	left 11px
+	width 14px
+	height 14px
+	fill none
+	stroke currentColor
+	stroke-width 1.6
+	stroke-linecap round
+	pointer-events none
+	transition transform .4s var(--spring)
 
 .search
 	appearance none
 	box-sizing border-box
-	flex 0 1 152px
+	width 100%
+	height 100%
 	min-width 0
-	height 30px
-	padding 0 11px
-	border 1px solid var(--hair-2)
-	border-radius 999px
-	background rgba(255, 255, 255, .04)
+	padding 0 28px 0 31px
+	border 0
+	border-radius inherit
+	background transparent
 	color var(--ink)
 	font 400 12px 'Inter', sans-serif
-	transition border-color .18s ease, background .18s ease
+	outline none
+	cursor inherit
 
 	&::placeholder
 		color var(--ink-3)
+		transition color .2s ease
 
-	&:focus
-		border-color rgba(255, 255, 255, .45)
-		background rgba(255, 255, 255, .07)
-		outline none
+	&:focus::placeholder
+		color rgba(244, 245, 247, .32)
+
+	&::-webkit-search-cancel-button,
+	&::-webkit-search-decoration
+		-webkit-appearance none
+		display none
+
+.searchKey
+	position absolute
+	right 6px
+	top 50%
+	box-sizing border-box
+	width 18px
+	height 18px
+	margin-top -9px
+	display grid
+	place-items center
+	border 1px solid var(--hair-2)
+	border-radius 5px
+	background rgba(255, 255, 255, .04)
+	color var(--ink-3)
+	font 500 10.5px/1 'Inter', sans-serif
+	pointer-events none
+	transition opacity .18s ease, transform .3s var(--spring), border-color .2s ease, color .2s ease
+
+.searchClear
+	position absolute
+	right 5px
+	top 50%
+	width 20px
+	height 20px
+	margin-top -10px
+	display grid
+	place-items center
+	padding 0
+	border 0
+	border-radius 50%
+	appearance none
+	background rgba(255, 255, 255, .1)
+	color var(--ink-2)
+	cursor pointer
+	transition background .18s ease, color .18s ease, transform .4s var(--spring)
+
+	svg
+		width 8px
+		height 8px
+		fill none
+		stroke currentColor
+		stroke-width 1.6
+		stroke-linecap round
+
+	&:hover
+		background rgba(255, 255, 255, .2)
+		color #fff
+		transform rotate(90deg)
+
+	&:active
+		transform rotate(90deg) scale(.86)
+		transition-duration .18s, .18s, .1s
+
+	&:focus-visible
+		outline 2px solid var(--ink)
+		outline-offset 1px
+
+.pop-enter-active,
+.pop-leave-active
+	transition opacity .18s ease, transform .32s var(--spring)
+
+.pop-enter-from,
+.pop-leave-to
+	opacity 0
+	transform scale(.5)
 
 .content
 	min-width 0
@@ -526,17 +695,24 @@ export default {
 		border-left 0
 		padding calc(10px + var(--sait, 0px)) calc(12px + var(--sair, 0px)) calc(10px + var(--saib, 0px)) calc(12px + var(--sail, 0px))
 
-	.header
-		padding-right 46px
-
 @media (prefers-reduced-motion: reduce)
-	.search,
+	.title,
+	.searchField,
+	.searchIcon,
+	.searchKey,
+	.searchClear,
+	.search::placeholder,
+	.pop-enter-active,
+	.pop-leave-active,
 	.card,
 	.card img,
 	.footer nav a
 		transition none
 
 	.card:hover img,
-	.card:focus-visible img
+	.card:focus-visible img,
+	.searchField:hover .searchIcon,
+	.searchClear:hover,
+	.searchClear:active
 		transform none
 </style>
