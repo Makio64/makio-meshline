@@ -1,9 +1,15 @@
 /**
- * A standalone app's first frame, sooner, with the startup tricks of the ultra-msdf-threejs gallery.
+ * A standalone or gallery app's first frame, sooner, with the startup tricks of ultra-text / ultra-msdf-threejs.
  *
  * - Shader compaction: the WGSL keeps every instruction and compiles faster (wgslCompact.js).
  * - Recorded pipelines: compiled from the moment the device exists, while the app is still
  *   building its scene, and shared with the app's own identical requests (pipelineRecording.js).
+ * - WebKit cold-start lanes & unmapped uploads: background worker lane warms Metal's shared
+ *   GPU-process cache from the tail while unmapped `writeBuffer` uploads avoid blocking on
+ *   `getMappedRange` behind queued shader compiles (webkitStartup.js).
+ * - Windows Dawn/D3D12 concurrency, shader-module deduplication & transfer warm-up: multi-core
+ *   `WorkerTaskPool` DXC concurrency, persistent `GPUShaderModule` caching, chunked Tint WGSL
+ *   pre-warming, and async mipmap transfer pipeline warm-up (windowsStartup.js).
  * - Parallel compiles: until the first complete frame, three creates render pipelines with the
  *   asynchronous API, which compiles them side by side instead of one after another on the GPU
  *   process. A draw waits for its pipeline, so the canvas stays hidden until a frame has every one.
@@ -14,13 +20,23 @@
  */
 import { WebGPUBackend } from 'three/webgpu'
 
-import { pipelineFingerprint, precompileRecording, recordingForDevice, sharePipelineCompiles } from './pipelineRecording'
-import { compactShaders } from './wgslCompact'
+import { pipelineFingerprint, precompileRecording, recordingForDevice, sharePipelineCompiles } from './pipelineRecording.js'
+import { shouldUploadWithoutMapping, startCompileLanes, uploadWithoutMapping, yieldByTasks, yieldStartup } from './webkitStartup.js'
+import { compactShaders } from './wgslCompact.js'
+import { cacheShaderModules, isWindowsPlatform, resolvePipelineConcurrency, warmShaderModulesInChunks } from './windowsStartup.js'
+
+export { yieldStartup }
 
 const state = {
 	installed: false,
+	finished: false,
+	capturing: false,
 	recording: null,
 	scope: null,
+	shaderCache: null,
+	shaderWarm: null,
+	lanes: null,
+	unmappedUpload: null,
 	precompile: null,
 	pending: [],
 	requested: 0,
@@ -60,10 +76,12 @@ export function installFastStart( { recording, onProgress } = {} ) {
 	if ( state.installed || typeof navigator === 'undefined' ) return
 	state.installed = true
 	state.onProgress = onProgress ?? null
-	const capturing = globalThis.__pipelineCapture !== undefined
-	state.recording = recording && !capturing && navigator.gpu
+	state.capturing = globalThis.__pipelineCapture !== undefined
+	state.recording = recording && !state.capturing && navigator.gpu
 		? fetch( recording ).then( response => response.ok ? response.json() : null ).catch( () => null )
 		: Promise.resolve( null )
+
+	yieldByTasks()
 
 	// Kept for good: the WGSL must not change between startup and later pipelines.
 	compactShaders()
@@ -103,61 +121,105 @@ export function installFastStart( { recording, onProgress } = {} ) {
 function onDevice( device ) {
 	// What a recording made now will be played on.
 	if ( globalThis.__pipelineCapture ) globalThis.__pipelineCapture.fingerprint = pipelineFingerprint( device )
-	state.scope = sharePipelineCompiles( device )
+	if ( state.finished ) return
+	const concurrency = resolvePipelineConcurrency()
+	if ( !state.capturing ) {
+		state.shaderCache = cacheShaderModules( device )
+		// Install compile lanes inside sharePipelineCompiles so deduplicated unique requests mirror once.
+		state.lanes = startCompileLanes( device )
+		state.unmappedUpload = uploadWithoutMapping( device, shouldUploadWithoutMapping() )
+	}
+	state.scope = sharePipelineCompiles( device, { limit: concurrency.share } )
 	state.device = true
 	report()
 	state.recording.then( recording => {
+		if ( state.finished ) return
 		const usable = recordingForDevice( recording, device )
 		if ( !usable || !state.scope ) return
 		const { scope } = state
+		state.lanes?.preload( usable )
 		state.recorded = usable.pipelines.length
 		state.precompile = precompileRecording( device, usable, {
+			concurrency: concurrency.precompile,
 			request: issue => scope.as( 'recording', issue ),
 			onSettle: () => {
 				state.recordedDone++
 				report()
 			},
 		} )
+		if ( !state.capturing && isWindowsPlatform() ) {
+			state.shaderWarm = warmShaderModulesInChunks( device, usable.shaders )
+		}
 	} )
 }
 
 const nextFrame = () => new Promise( done => requestAnimationFrame( done ) )
+
+function refreshStaticShadows( scene ) {
+	if ( !scene?.traverse ) return
+	scene.traverse( object => {
+		if ( object.isLight && object.castShadow && object.shadow && object.shadow.autoUpdate === false ) {
+			object.shadow.needsUpdate = true
+		}
+	} )
+}
 
 /**
  * Resolves once the renderer has drawn a frame with every pipeline it asked for and the GPU has
  * finished it; rejects when one failed to compile. From then on, pipelines are created as three
  * creates them, and the recording is let go.
  */
-export async function firstCompleteFrame( renderer ) {
-	const backend = renderer.backend
+export async function firstCompleteFrame( renderer, options = {} ) {
+	const renderFrame = typeof options === 'function' ? options : options?.render
+	const scene = options?.scene ?? null
+	const backend = renderer?.backend
 	state.scene = true
 	report()
 	try {
-		if ( backend.isWebGPUBackend ) {
+		if ( backend?.isWebGPUBackend ) {
+			if ( renderer._transferWarmPromise ) {
+				await renderer._transferWarmPromise
+			}
+			if ( renderFrame && state.requested === 0 ) {
+				renderFrame()
+			}
 			for ( ;; ) {
 				const requested = state.requested
-				await Promise.all( state.pending.splice( 0 ) )
-				// Two frames: at least one renders whole after the wait, and may ask for more.
-				await nextFrame()
-				await nextFrame()
+				if ( state.pending.length ) {
+					await Promise.all( state.pending.splice( 0 ) )
+					refreshStaticShadows( scene )
+				}
+				if ( renderFrame ) {
+					renderFrame()
+				} else {
+					await nextFrame()
+					await nextFrame()
+				}
 				if ( state.requested === requested && state.pending.length === 0 ) break
 			}
 			for ( const pipeline of state.created ) {
-				if ( backend.get( pipeline ).error ) throw new Error( 'A render pipeline failed to compile.' )
+				if ( backend.get( pipeline )?.error ) throw new Error( 'A render pipeline failed to compile.' )
 			}
 			await backend.device.queue.onSubmittedWorkDone()
+		} else if ( renderFrame ) {
+			renderFrame()
+			await nextFrame()
 		} else {
 			await nextFrame()
 			await nextFrame()
 		}
 	} finally {
-		finish()
+		finishFastStart()
 	}
 }
 
-function finish() {
+export function finishFastStart() {
+	if ( state.finished ) return
+	state.finished = true
 	state.restore?.()
 	state.restore = null
+	state.shaderWarm?.cancel()
+	state.shaderWarm = null
 	const usage = state.scope?.usage( 'recording' )
 	if ( import.meta.env.DEV && usage && usage.recording > usage.both ) {
 		console.warn( `[fast start] ${usage.recording - usage.both} of ${usage.recording} recorded pipelines went unused: record them again (scripts/capture-pipelines.mjs)` )
@@ -165,8 +227,12 @@ function finish() {
 	globalThis.__fastStart = { pipelines: state.requested, ...usage }
 	state.onProgress = null
 	state.precompile?.release()
+	state.precompile = null
 	state.scope?.close()
 	state.scope = null
-	state.precompile = null
+	state.unmappedUpload?.unwrap()
+	state.unmappedUpload = null
+	state.lanes?.dispose()
+	state.lanes = null
 	state.created.clear()
 }

@@ -42,7 +42,7 @@ import stage from '@/makio/core/stage'
 import stage3d from '@/makio/three/stage3d'
 import { describeDemoFailure } from '@/utils/demoFailure'
 
-import { firstCompleteFrame, installFastStart } from './fastStart'
+import { finishFastStart, firstCompleteFrame, installFastStart } from './fastStart'
 import { adoptLoader } from './loader'
 
 // One demo of the gallery as an app of its own, under the brand and author pills.
@@ -58,6 +58,7 @@ const props = defineProps( {
 // Before the demo creates its renderer. The loader (index.html) follows the compiles.
 const loader = adoptLoader( document.getElementById( 'standalone-loader' ) )
 installFastStart( { recording: props.pipelines, onProgress: loader.set } )
+stage3d.warm().catch( () => {} )
 
 // How long the brand says "Soon" when clicked, in milliseconds.
 const TEASE = 1400
@@ -103,6 +104,7 @@ const fail = error => {
 	if ( disposed || failure.value ) return
 	console.error( `[${props.name}]`, error )
 	failure.value = describeDemoFailure( ready.value ? 'render' : 'init', error, stage3d.backend )
+	finishFastStart()
 	loader.leave()
 	dispose()
 }
@@ -117,7 +119,12 @@ onMounted( async () => {
 	window.addEventListener( 'error', onError )
 	window.addEventListener( 'unhandledrejection', onError )
 	try {
-		await example.init()
+		stage3d.initializing = true
+		try {
+			await example.init()
+		} finally {
+			stage3d.initializing = false
+		}
 		if ( disposed ) return
 		if ( example.update ) stage3d.listen( stage.onUpdate, example.update )
 		if ( example.onResize ) stage3d.listen( stage.onResize, example.onResize )
@@ -129,7 +136,7 @@ onMounted( async () => {
 			if ( info.reason !== 'destroyed' ) fail( new Error( info.message || 'The GPU device was lost.' ) )
 		} )
 		// The canvas, hint and controls show with the first frame that has everything in it.
-		await firstCompleteFrame( stage3d.renderer )
+		await firstCompleteFrame( stage3d.renderer, { render: stage3d.update, scene: stage3d.scene } )
 		if ( disposed ) return
 		document.documentElement.dataset.ready = ''
 		ready.value = true

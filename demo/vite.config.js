@@ -1,5 +1,7 @@
+import { createRequire } from 'node:module'
+import path from 'node:path'
+
 import vue from '@vitejs/plugin-vue'
-import path from 'path'
 import AutoImport from 'unplugin-auto-import/vite'
 // Allow to auto import the components, making the code much more clean and light
 import Components from 'unplugin-vue-components/vite'
@@ -10,8 +12,10 @@ import { qrcode } from 'vite-plugin-qrcode'
 
 import demoSeo from './seo.js'
 
+const three = path.resolve( createRequire( import.meta.url ).resolve( 'three' ), '../..' )
+
 // https://vitejs.dev/config/
-export default defineConfig( {
+export default defineConfig( ( { command } ) => ( {
 	plugins: [
 		mkcert(),
 		Components( {
@@ -63,9 +67,16 @@ export default defineConfig( {
 	base: process.env.NODE_ENV === 'production' ? '/' : '/',
 	resolve: {
 		dedupe: ['three'],
-		alias: {
-			'@': path.resolve( import.meta.dirname, './src' ),
-		},
+		alias: [
+			{ find: '@', replacement: path.resolve( import.meta.dirname, './src' ) },
+			// Built from three's sources so unused modules tree-shake cleanly, with a renderer
+			// that downloads the WebGL2 backend only when WebGPU is unavailable or `?webgl` is asked for.
+			...( command === 'build' ? [
+				{ find: /^three\/webgpu$/, replacement: path.resolve( import.meta.dirname, './src/standalone/threeWebGPU.js' ) },
+				{ find: /^three\/tsl$/, replacement: path.join( three, 'src/nodes/TSL.js' ) },
+				{ find: /^three$/, replacement: path.join( three, 'src/Three.Core.js' ) },
+			] : [] ),
+		],
 		extensions: ['.mjs', '.js', '.ts', '.jsx', '.tsx', '.json', '.vue', '.styl'],
 	},
 	server: {
@@ -73,4 +84,4 @@ export default defineConfig( {
 		port: 3000,
 		strictPort: false
 	},
-} )
+} ) )

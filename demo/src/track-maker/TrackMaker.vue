@@ -1,10 +1,13 @@
 <template>
-	<StandaloneApp class="TrackMaker" :demo="SurfaceRoadExample" name="track maker" />
+	<StandaloneApp class="TrackMaker" :demo="SurfaceRoadExample" name="track maker" :pipelines="pipelines" />
 </template>
 
 <script setup>
 import SurfaceRoadExample from '@/demos/surfaceRoad'
 import StandaloneApp from '@/standalone/StandaloneApp.vue'
+
+// Recorded by `pnpm capture:track-maker`: record it again after a change to the demo's shaders.
+import pipelines from './pipelines.json?url'
 </script>
 
 <style lang="stylus">

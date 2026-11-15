@@ -12,4 +12,6 @@ export default standaloneConfig( 'track-maker', [
 	'textures/noises/perlin/rgb-256x256.png',
 	'textures/road-cockpit.png',
 	...sounds,
-] )
+], {
+	preload: [{ href: '/textures/noises/perlin/rgb-256x256.png', as: 'image', fetchpriority: 'high' }],
+} )

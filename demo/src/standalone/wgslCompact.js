@@ -1,73 +1,24 @@
 /**
- * WGSL rewrites that keep every instruction and shorten the native compile, ported from the
- * ultra-msdf-threejs gallery (demo/wgsl-locals.ts, wgsl-functions.ts, gallery-node-builder.ts).
+ * WGSL rewrites that keep every instruction and shorten the native compile on Metal and Windows
+ * D3D12 (Tint -> HLSL -> DXC), extended from ultra-msdf-threejs.
  *
- * - Entry-only privates: three declares every generated variable as a module-scope
- *   `var<private>`. For Metal, Tint routes each one through a member of a per-invocation struct,
- *   which the driver compiler then unpicks. Those only the entry point uses become its locals:
- *   both are per-invocation and zero-initialised.
- * - Stable helper names: three names anonymous TSL helpers `fn0`, `fn1`... in module execution
- *   order, so an unrelated `Fn()` added anywhere renames them in every shader. Numbered by
- *   declaration order inside each shader instead, a recorded pipeline manifest keeps matching.
- * - Stable stage identifiers: `nodeUniform` and `nodeConst` counters run across both stages, so
- *   identical stage programs differ by name. Renumbered by first appearance within each stage.
+ * - Unused subgroup boilerplate: Three.js adds `enable subgroups;` + `@builtin( subgroup_size )`
+ *   to every TSL compute shader when the device supports `subgroups`, even when unused. Stripping
+ *   unused subgroup declarations avoids DXC SM 6.0 WaveGetLaneCount() setup and keeps recorded
+ *   compute shaders portable across GPUs with or without `subgroups`.
+ * - Entry-only privates: Three.js declares generated variables as module-scope `var<private>`.
+ *   Tint emits module-scope `static` globals in HLSL (and a per-invocation struct in MSL), forcing
+ *   DXC's `always_inline` + global SROA passes to analyze cross-helper alias sets. Moving variables
+ *   only the entry point uses (accounting for `.swizzle` members and shadowed helper parameters or
+ *   locals) turns them into plain entry-point locals.
+ * - Stable helper names & canonical helper order: anonymous `fn<N>` helpers are numbered per stage
+ *   and pure helper blocks in `// codes` are sorted deterministically so shared TSL helper order
+ *   jitter (such as `GTAONode` across passes) never compiles duplicate shaders or misses recordings.
+ * - Stable stage identifiers: `nodeUniform` and `nodeConst` counters are numbered per stage.
  */
 import { WebGPUBackend } from 'three/webgpu'
 
-//---------------------------------------------------------- ENTRY-ONLY PRIVATES
-const FUNCTION_HEADER = /(^|\n)\s*fn\s+(\w+)\s*\(/g
-const PRIVATE_DECLARATION = /^var<private>\s+(\w+)\s*:([^;]*);[ \t]*\r?\n?/gm
-const IDENTIFIER = /\b[A-Za-z_]\w*/g
-
-function functionSpans( code ) {
-	const spans = []
-	FUNCTION_HEADER.lastIndex = 0
-	let header
-	while ( ( header = FUNCTION_HEADER.exec( code ) ) ) {
-		const open = code.indexOf( '{', FUNCTION_HEADER.lastIndex )
-		if ( open < 0 ) break
-		let depth = 0
-		let index = open
-		for ( ; index < code.length; index++ ) {
-			const char = code[index]
-			if ( char === '{' ) depth++
-			else if ( char === '}' && --depth === 0 ) break
-		}
-		if ( depth !== 0 ) return []
-		spans.push( { name: header[2], start: header.index, open, end: index + 1 } )
-		FUNCTION_HEADER.lastIndex = index + 1
-	}
-	return spans
-}
-
-/** Moves the `var<private>` declarations only the entry function uses into it. */
-export function localizeEntryPrivates( code, entry = 'main' ) {
-	if ( !code.includes( 'var<private>' ) ) return code
-	const declarations = [...code.matchAll( PRIVATE_DECLARATION )]
-	if ( declarations.length === 0 ) return code
-	const spans = functionSpans( code )
-	const main = spans.find( span => span.name === entry )
-	if ( !main ) return code
-	// A helper's use needs the global; a parameter of the same name would clash with the local.
-	const excluded = new Set()
-	for ( const span of spans ) {
-		const limit = span === main ? span.open : span.end
-		IDENTIFIER.lastIndex = span.start
-		let match
-		while ( ( match = IDENTIFIER.exec( code ) ) && match.index < limit ) excluded.add( match[0] )
-	}
-	const moved = new Map()
-	for ( const [, name, type] of declarations ) {
-		if ( !excluded.has( name ) ) moved.set( name, type.trim() )
-	}
-	if ( moved.size === 0 ) return code
-	const locals = [...moved].map( ( [name, type] ) => `\tvar ${name} : ${type};\n` ).join( '' )
-	// Insert first, at the recorded brace: removing declarations only shortens earlier text.
-	const withLocals = `${code.slice( 0, main.open + 1 )}\n${locals}${code.slice( main.open + 1 )}`
-	return withLocals.replace( PRIVATE_DECLARATION, ( line, name ) => moved.has( name ) ? '' : line )
-}
-
-//---------------------------------------------------------- STABLE HELPER NAMES
+//---------------------------------------------------------- TOKENIZER
 // Token kinds. BAD: an unterminated block comment or a non-ASCII token, and the code stays as it is.
 const END = 0
 const IDENT = 1
@@ -156,6 +107,175 @@ function next() {
 	}
 }
 
+//---------------------------------------------------------- UNUSED SUBGROUPS
+const SUBGROUP_DIRECTIVE = /^[ \t]*enable\s+subgroups\s*;[ \t]*\r?\n?/m
+const SUBGROUP_TRAILING_PARAM = /,\s*@builtin\(\s*subgroup_size\s*\)\s*(\w+)\s*:\s*u32\b/
+const SUBGROUP_ONLY_PARAM = /@builtin\(\s*subgroup_size\s*\)\s*(\w+)\s*:\s*u32\s*,?/
+const SUBGROUP_BUILTINS = /\b(?:subgroup\w*|quadBroadcast|quadSwap\w*)\b/
+
+/** Strips Three.js's automatic `enable subgroups;` + `@builtin( subgroup_size )` when unused. */
+export function stripUnusedSubgroups( source ) {
+	if ( !source.includes( 'enable subgroups' ) ) return source
+	if ( !SUBGROUP_DIRECTIVE.test( source ) ) return source
+	let stripped = source.replace( SUBGROUP_DIRECTIVE, '' )
+	let paramName = null
+	const trailing = SUBGROUP_TRAILING_PARAM.exec( stripped )
+	if ( trailing ) {
+		paramName = trailing[1]
+		stripped = stripped.replace( SUBGROUP_TRAILING_PARAM, '' )
+	} else {
+		const single = SUBGROUP_ONLY_PARAM.exec( stripped )
+		if ( single ) {
+			paramName = single[1]
+			stripped = stripped.replace( SUBGROUP_ONLY_PARAM, '' )
+		}
+	}
+	if ( SUBGROUP_BUILTINS.test( stripped ) ) return source
+	if ( paramName && new RegExp( `\\b${paramName}\\b` ).test( stripped ) ) return source
+	return stripped
+}
+
+//---------------------------------------------------------- ENTRY-ONLY PRIVATES
+const FUNCTION_HEADER = /(^|\n)\s*fn\s+(\w+)\s*\(/g
+const PRIVATE_DECLARATION = /^var<private>\s+(\w+)\s*:([^;=]*);[ \t]*\r?\n?/gm
+const PARAM_NAME = /\b([A-Za-z_]\w*)\s*:/g
+
+function functionSpans( source ) {
+	const spans = []
+	FUNCTION_HEADER.lastIndex = 0
+	let header
+	while ( ( header = FUNCTION_HEADER.exec( source ) ) ) {
+		const open = source.indexOf( '{', FUNCTION_HEADER.lastIndex )
+		if ( open < 0 ) break
+		let depth = 0
+		let index = open
+		for ( ; index < source.length; index++ ) {
+			const char = source[index]
+			if ( char === '{' ) depth++
+			else if ( char === '}' && --depth === 0 ) break
+		}
+		if ( depth !== 0 ) return []
+		const fnStart = source.indexOf( 'fn', header.index )
+		spans.push( { name: header[2], start: fnStart, open, end: index + 1 } )
+		FUNCTION_HEADER.lastIndex = index + 1
+	}
+	return spans
+}
+
+function parameterNames( headerText ) {
+	const parenOpen = headerText.indexOf( '(' )
+	if ( parenOpen < 0 ) return []
+	const arrow = headerText.lastIndexOf( '->' )
+	const slice = headerText.slice( parenOpen + 1, arrow >= 0 ? arrow : headerText.length )
+	const names = []
+	PARAM_NAME.lastIndex = 0
+	let match
+	while ( ( match = PARAM_NAME.exec( slice ) ) ) names.push( match[1] )
+	return names
+}
+
+/** Reads declared name after `var`, `let` or `const` (including `var<function> name`). */
+function readDeclaredName() {
+	const save = pos
+	let kind = next()
+	if ( kind === PUNCT && code.charCodeAt( start ) === 60 ) {
+		let angle = 1
+		while ( angle > 0 ) {
+			kind = next()
+			if ( kind === END || kind === BAD ) { pos = save; return null }
+			if ( kind === PUNCT ) {
+				const ch = code.charCodeAt( start )
+				if ( ch === 60 ) angle++
+				else if ( ch === 62 ) angle--
+			}
+		}
+		kind = next()
+	}
+	if ( kind === IDENT ) {
+		return code.slice( start, end )
+	}
+	pos = save
+	return null
+}
+
+/**
+ * Collects unshadowed variable references inside a helper body (`isMain === false`),
+ * or top-level declared names inside the entry body (`isMain === true`), into `excluded`.
+ * Returns `false` if tokenization encounters malformed input.
+ */
+function scanFunctionBody( source, span, isMain, excluded ) {
+	const shadowed = isMain ? null : new Set( parameterNames( source.slice( span.start, span.open ) ) )
+	code = source
+	length = span.end - 1
+	pos = span.open + 1
+	let depth = 1
+	let previousDot = false
+	let pendingShadow = null
+	try {
+		for ( let kind = next(); kind !== END; kind = next() ) {
+			if ( kind === BAD ) return false
+			const s = start
+			const e = end
+			if ( kind === PUNCT ) {
+				const ch = code.charCodeAt( s )
+				if ( ch === 123 ) depth++
+				else if ( ch === 125 ) {
+					depth--
+					if ( depth <= 0 ) break
+				} else if ( ch === 59 && depth === 1 && pendingShadow !== null ) {
+					shadowed?.add( pendingShadow )
+					pendingShadow = null
+				}
+				previousDot = ch === 46
+				continue
+			}
+			const word = code.slice( s, e )
+			if ( !previousDot && depth === 1 && ( word === 'var' || word === 'let' || word === 'const' ) ) {
+				const decl = readDeclaredName()
+				if ( decl ) {
+					if ( isMain ) excluded.add( decl )
+					else pendingShadow = decl
+				}
+				previousDot = false
+				continue
+			}
+			if ( !isMain && !previousDot && !shadowed.has( word ) ) {
+				excluded.add( word )
+			}
+			previousDot = false
+		}
+		return true
+	} finally {
+		code = ''
+	}
+}
+
+/** Moves the `var<private>` declarations only the entry function uses into it. */
+export function localizeEntryPrivates( source, entry = 'main' ) {
+	if ( !source.includes( 'var<private>' ) ) return source
+	const declarations = [...source.matchAll( PRIVATE_DECLARATION )]
+	if ( declarations.length === 0 ) return source
+	const spans = functionSpans( source )
+	const main = spans.find( span => span.name === entry )
+	if ( !main ) return source
+
+	const excluded = new Set( parameterNames( source.slice( main.start, main.open ) ) )
+	for ( const span of spans ) {
+		if ( !scanFunctionBody( source, span, span === main, excluded ) ) return source
+	}
+
+	const moved = new Map()
+	for ( const [, name, type] of declarations ) {
+		if ( !excluded.has( name ) ) moved.set( name, type.trim() )
+	}
+	if ( moved.size === 0 ) return source
+	const locals = [...moved].map( ( [name, type] ) => `\tvar ${name} : ${type};\n` ).join( '' )
+	// Insert first, at the recorded brace: removing declarations only shortens earlier text.
+	const withLocals = `${source.slice( 0, main.open + 1 )}\n${locals}${source.slice( main.open + 1 )}`
+	return withLocals.replace( PRIVATE_DECLARATION, ( line, name ) => moved.has( name ) ? '' : line )
+}
+
+//---------------------------------------------------------- STABLE HELPER NAMES
 /** `fn<digits>` exactly. */
 function isFnName( s, e ) {
 	if ( e - s < 3 || code.charCodeAt( s ) !== 102 || code.charCodeAt( s + 1 ) !== 110 ) return false
@@ -256,6 +376,50 @@ export function stabilizeFunctionNames( source ) {
 	}
 }
 
+//---------------------------------------------------------- CANONICAL HELPER ORDER
+const CODES_MARKER = '// codes\n'
+const STAGE_ENTRY = /@(?:vertex|fragment|compute)\b/
+
+/**
+ * Sorts pure helper `fn` declarations in Three.js's `// codes` section by name. WGSL module-scope
+ * functions are order-independent, so canonicalizing their order prevents duplicate shader compiles
+ * when shared TSL helpers (e.g. `tsl_mod_float` vs `tsl_clampWrapping_float` in GTAO) register in
+ * different orders across passes.
+ */
+export function canonicalizeHelperOrder( source ) {
+	const codesIndex = source.indexOf( CODES_MARKER )
+	if ( codesIndex < 0 ) return source
+	const bodyStart = codesIndex + CODES_MARKER.length
+	const entryIndex = source.search( STAGE_ENTRY )
+	if ( entryIndex <= bodyStart ) return source
+
+	const region = source.slice( bodyStart, entryIndex )
+	const spans = functionSpans( region )
+	if ( spans.length < 2 ) return source
+
+	let cursor = 0
+	for ( const span of spans ) {
+		if ( region.slice( cursor, span.start ).trim() !== '' ) return source
+		cursor = span.end
+	}
+	if ( region.slice( cursor ).trim() !== '' ) return source
+
+	let alreadySorted = true
+	for ( let i = 1; i < spans.length; i++ ) {
+		if ( spans[i - 1].name > spans[i].name ) {
+			alreadySorted = false
+			break
+		}
+	}
+	if ( alreadySorted ) return source
+
+	const leading = region.slice( 0, spans[0].start )
+	const trailing = region.slice( cursor )
+	const sorted = [...spans].sort( ( a, b ) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0 )
+	const joined = sorted.map( span => region.slice( span.start, span.end ).trim() ).join( '\n\n' )
+	return `${source.slice( 0, bodyStart )}${leading}${joined}${trailing}${source.slice( entryIndex )}`
+}
+
 //---------------------------------------------------------- STABLE STAGE IDENTIFIERS
 function renumber( text, pattern, name ) {
 	const ids = new Map()
@@ -272,7 +436,7 @@ export function stabilizeStageIdentifiers( source ) {
 	let result = source
 	if ( result.includes( 'nodeUniform' ) ) result = renumber( result, /\bnodeUniform(\d+)(_sampler|Struct)?\b/g, 'nodeUniform' )
 	if ( result.includes( 'VERTEX_nodeConst' ) ) result = renumber( result, /\bVERTEX_nodeConst(\d+)\b/g, 'VERTEX_nodeConst' )
-	const main = result.search( /@(?:vertex|fragment|compute)\s+fn\s+main\b/ )
+	const main = result.search( /@(?:vertex|fragment|compute)\s+(?:@\w+\([^)]*\)\s*)*fn\s+main\b/ )
 	if ( main >= 0 && result.includes( 'nodeConst', main ) ) result = result.slice( 0, main ) + renumber( result.slice( main ), /\bnodeConst(\d+)\b/g, 'nodeConst' )
 	return result
 }
@@ -285,7 +449,15 @@ const COMPACTED_LIMIT = 256
 export function compactWGSL( source ) {
 	let result = compacted.get( source )
 	if ( result === undefined ) {
-		result = stabilizeStageIdentifiers( stabilizeFunctionNames( localizeEntryPrivates( source ) ) )
+		result = stabilizeStageIdentifiers(
+			canonicalizeHelperOrder(
+				stabilizeFunctionNames(
+					localizeEntryPrivates(
+						stripUnusedSubgroups( source )
+					)
+				)
+			)
+		)
 		if ( compacted.size >= COMPACTED_LIMIT ) compacted.clear()
 		compacted.set( source, result )
 	}
@@ -293,8 +465,8 @@ export function compactWGSL( source ) {
 }
 
 /**
- * Makes every WebGPU backend compact the vertex and fragment stages it builds; compute shaders stay
- * as three writes them. Install before the first material is built. Returns the undo.
+ * Makes every WebGPU backend compact the vertex, fragment and compute stages it builds.
+ * Install before the first material is built. Returns the undo.
  */
 export function compactShaders() {
 	const prototype = WebGPUBackend.prototype
@@ -306,6 +478,7 @@ export function compactShaders() {
 			buildCode()
 			if ( builder.vertexShader ) builder.vertexShader = compactWGSL( builder.vertexShader )
 			if ( builder.fragmentShader ) builder.fragmentShader = compactWGSL( builder.fragmentShader )
+			if ( builder.computeShader ) builder.computeShader = compactWGSL( builder.computeShader )
 		}
 		return builder
 	}

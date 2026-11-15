@@ -14,6 +14,9 @@
  */
 import { REVISION } from 'three/webgpu'
 
+import { isWebKitBrowser } from './webkitStartup.js'
+import { stripUnusedSubgroups } from './wgslCompact.js'
+
 /** Device features that change three's WGSL, its layouts or its formats. */
 const SHADER_FEATURES = [
 	'core-features-and-limits',
@@ -25,22 +28,146 @@ const SHADER_FEATURES = [
 	'rg11b10ufloat-renderable',
 ]
 
+const TIER1_FORMATS = new Set( [
+	'r16unorm',
+	'r16snorm',
+	'rg16unorm',
+	'rg16snorm',
+	'rgba16unorm',
+	'rgba16snorm',
+] )
+
+const UNIFORMITY_DIAGNOSTIC = /^[ \t]*diagnostic\(\s*off\s*,\s*derivative_uniformity\s*\)\s*;[ \t]*\r?\n?/gm
+
+function pipelineUsesFormat( pipelines, predicate ) {
+	for ( const entry of pipelines ) {
+		const desc = entry?.descriptor
+		if ( !desc ) continue
+		if ( desc.depthStencil?.format && predicate( desc.depthStencil.format ) ) return true
+		const targets = desc.fragment?.targets
+		if ( Array.isArray( targets ) ) {
+			for ( const target of targets ) {
+				if ( target?.format && predicate( target.format ) ) return true
+			}
+		}
+		const bgls = desc.layout?.bindGroupLayouts
+		if ( Array.isArray( bgls ) ) {
+			for ( const bgl of bgls ) {
+				if ( !Array.isArray( bgl?.entries ) ) continue
+				for ( const binding of bgl.entries ) {
+					if ( binding?.storageTexture?.format && predicate( binding.storageTexture.format ) ) return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 /** What a recording depends on beyond its entries: equal on the recording and the playing device. */
-export function pipelineFingerprint( device ) {
+export function pipelineFingerprint( device, {
+	nav = globalThis.navigator,
+	gpu = globalThis.navigator?.gpu,
+} = {} ) {
 	return {
 		three: REVISION,
 		features: SHADER_FEATURES.filter( name => device.features.has( name ) ),
-		canvasFormat: navigator.gpu.getPreferredCanvasFormat(),
+		canvasFormat: gpu?.getPreferredCanvasFormat?.() ?? 'bgra8unorm',
 		maxUniformBufferBindingSize: device.limits.maxUniformBufferBindingSize,
 		// three opens fragment shaders with a uniformity diagnostic, except in Firefox.
-		uniformityDiagnostic: !/Firefox|Deno/.test( navigator.userAgent ),
+		uniformityDiagnostic: !/Firefox|Deno/.test( nav?.userAgent ?? '' ),
 	}
 }
 
-/** The recording when it was made for this device, else null. A malformed one is never trusted. */
-export function recordingForDevice( recording, device ) {
-	if ( recording?.version !== 1 || !Array.isArray( recording.shaders ) || !Array.isArray( recording.pipelines ) ) return null
-	return JSON.stringify( recording.fingerprint ) === JSON.stringify( pipelineFingerprint( device ) ) ? recording : null
+/**
+ * Returns a recording compatible with `device` (adapting unused optional features, Firefox
+ * uniformity diagnostics, WebKit core mode, and `bgra8unorm` -> `rgba8unorm` swapchains across
+ * macOS Metal, Windows D3D12, Firefox wgpu, and Vulkan), or `null` if incompatible.
+ */
+export function recordingForDevice( recording, device, {
+	nav = globalThis.navigator,
+	gpu = globalThis.navigator?.gpu,
+	search = globalThis.location?.search ?? '',
+} = {} ) {
+	if (
+		recording?.version !== 1 ||
+		!recording.fingerprint ||
+		!Array.isArray( recording.shaders ) ||
+		!Array.isArray( recording.pipelines )
+	) {
+		return null
+	}
+	const recFp = recording.fingerprint
+	if ( recFp.three !== REVISION || !Array.isArray( recFp.features ) ) return null
+
+	const current = pipelineFingerprint( device, { nav, gpu } )
+	if ( JSON.stringify( recFp ) === JSON.stringify( current ) ) return recording
+
+	const recUbo = recFp.maxUniformBufferBindingSize
+	const devUbo = current.maxUniformBufferBindingSize
+	if ( recUbo !== devUbo && !( recUbo >= 65536 && devUbo >= 65536 ) ) return null
+
+	const recFeatures = new Set( recFp.features )
+	const devFeatures = new Set( current.features )
+
+	const recCore = recFeatures.has( 'core-features-and-limits' )
+	const devCore = devFeatures.has( 'core-features-and-limits' ) || isWebKitBrowser( nav, search )
+	if ( recCore !== devCore ) return null
+
+	if ( recFeatures.has( 'float32-filterable' ) !== devFeatures.has( 'float32-filterable' ) ) return null
+
+	let shaders = recording.shaders
+	let pipelines = recording.pipelines
+
+	if ( !devFeatures.has( 'clip-distances' ) && shaders.some( s => /\benable\s+clip_distances\b/.test( s ) ) ) {
+		return null
+	}
+	if ( !devFeatures.has( 'depth32float-stencil8' ) && pipelineUsesFormat( pipelines, f => f === 'depth32float-stencil8' ) ) {
+		return null
+	}
+	if ( !devFeatures.has( 'rg11b10ufloat-renderable' ) && pipelineUsesFormat( pipelines, f => f === 'rg11b10ufloat' ) ) {
+		return null
+	}
+	if ( !devFeatures.has( 'texture-formats-tier1' ) && pipelineUsesFormat( pipelines, f => TIER1_FORMATS.has( f ) ) ) {
+		return null
+	}
+
+	if ( !devFeatures.has( 'subgroups' ) ) {
+		let changed = false
+		const nextShaders = shaders.map( s => {
+			if ( !s.includes( 'enable subgroups' ) ) return s
+			const stripped = stripUnusedSubgroups( s )
+			if ( stripped !== s ) changed = true
+			return stripped
+		} )
+		if ( nextShaders.some( s => /\benable\s+subgroups\b/.test( s ) ) ) return null
+		if ( changed ) shaders = nextShaders
+	}
+
+	if ( !recFp.uniformityDiagnostic && current.uniformityDiagnostic ) return null
+	if ( recFp.uniformityDiagnostic && !current.uniformityDiagnostic ) {
+		shaders = shaders.map( s => s.replace( UNIFORMITY_DIAGNOSTIC, '' ) )
+	}
+
+	if ( recFp.canvasFormat !== current.canvasFormat ) {
+		if ( !( recFp.canvasFormat === 'bgra8unorm' && current.canvasFormat === 'rgba8unorm' ) ) return null
+		pipelines = pipelines.map( entry => {
+			const targets = entry?.descriptor?.fragment?.targets
+			if ( !Array.isArray( targets ) || !targets.some( t => t?.format === 'bgra8unorm' ) ) return entry
+			return {
+				...entry,
+				descriptor: {
+					...entry.descriptor,
+					fragment: {
+						...entry.descriptor.fragment,
+						targets: targets.map( t => t?.format === 'bgra8unorm' ? { ...t, format: 'rgba8unorm' } : t ),
+					},
+				},
+			}
+		} )
+	}
+
+	if ( shaders === recording.shaders && pipelines === recording.pipelines ) return recording
+	return { ...recording, fingerprint: current, shaders, pipelines }
 }
 
 //---------------------------------------------------------- SHARING
@@ -133,8 +260,23 @@ export function sharePipelineCompiles( device, { limit = 6 } = {} ) {
 			existing.requesters.add( origin )
 			return existing.promise
 		}
-		const promise = new Promise( ( done, fail ) => queue.push( { name, descriptor: copyDescriptor( descriptor ), done, fail } ) )
-		next()
+		const copy = copyDescriptor( descriptor )
+		const urgent = typeof descriptor?.label === 'string' && descriptor.label.startsWith( 'mipmap-' )
+		const promise = new Promise( ( done, fail ) => {
+			const entry = { name, descriptor: copy, done, fail }
+			if ( urgent ) queue.unshift( entry )
+			else queue.push( entry )
+		} )
+		if ( urgent && running >= limit ) {
+			const { name: urgentName, descriptor: urgentDesc, done, fail } = queue.shift()
+			running++
+			call( urgentName, urgentDesc ).then( done, fail ).finally( () => {
+				running--
+				next()
+			} )
+		} else {
+			next()
+		}
 		pipelines.set( key, { promise, requesters: new Set( [origin] ) } )
 		return promise
 	}

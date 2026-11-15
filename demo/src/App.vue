@@ -2,7 +2,7 @@
 	<div class="view">
 		<TinyRouter v-if="basicLoaded" :routes="routes" :redirects="redirects" />
 		<BurgerButton v-if="!hideMenu" color="white" spacing="10" />
-		<MenuFullscreen v-if="!hideMenu" />
+		<AsyncMenuFullscreen v-if="( menuReady || menuOpen ) && !hideMenu" />
 	</div>
 </template>
 
@@ -12,12 +12,42 @@ import { defineAsyncComponent, markRaw } from 'vue'
 import { TinyRouter } from 'vue-tiny-router'
 import { loadTranslations } from 'vue-tiny-translation'
 
+import { resolveDemoMeta } from '@/demoMeta'
+import stage3d from '@/makio/three/stage3d'
+import { finishFastStart, firstCompleteFrame, installFastStart } from '@/standalone/fastStart'
+import { adoptLoader } from '@/standalone/loader'
 import { contentLoaded, menuOpen } from '@/store'
 
 import { detectLang } from './makio/utils/detect'
 engine.timeUnit = 's'
 
-const ExampleView = markRaw( defineAsyncComponent( () => import( '@/ExampleView' ) ) )
+// Kick off device warm-up, translations, ExampleView chunk and the initial demo chunk in parallel at boot.
+let loader = { set() {}, leave() {} }
+let translationsPromise = null
+if ( typeof window !== 'undefined' ) {
+	const loaderElement = document.getElementById( 'standalone-loader' )
+	if ( new URL( location.href ).searchParams.has( 'noUI' ) ) {
+		loaderElement?.remove()
+	} else {
+		loader = adoptLoader( loaderElement )
+	}
+	installFastStart( { onProgress: loader.set } )
+	stage3d.warm().catch( () => {} )
+
+	translationsPromise = loadTranslations( '/translations/' + detectLang( ['en', 'fr'] ) + '.json' )
+	const pathname = window.location.pathname
+	let initialId = null
+	if ( pathname === '/' ) initialId = 'basic'
+	else if ( pathname === '/sandbox' ) initialId = 'sandbox'
+	else if ( pathname.startsWith( '/examples/' ) ) initialId = pathname.slice( '/examples/'.length ).split( '/' )[0]
+	if ( initialId ) {
+		( resolveDemoMeta( initialId ) || resolveDemoMeta( 'basic' ) )?.load?.()?.catch( () => {} )
+	}
+}
+
+const exampleViewPromise = import( '@/ExampleView' )
+const ExampleView = markRaw( defineAsyncComponent( () => exampleViewPromise ) )
+const AsyncMenuFullscreen = markRaw( defineAsyncComponent( () => import( '@/components/ui/MenuFullscreen.vue' ) ) )
 
 const VISITED_KEY = 'meshline-demo-visited'
 
@@ -37,18 +67,36 @@ export default {
 	data() {
 		return {
 			basicLoaded: false,
+			menuReady: false,
+			initialBootDone: false,
 			// `/` redirects to the first demo; deep links skip the welcome gallery.
 			landedOnRoot: window.location.pathname === '/',
 		}
 	},
 	watch: {
-		contentLoaded( loaded ) {
-			if ( loaded && this.landedOnRoot && !this.hideMenu && isFirstVisit() ) menuOpen.value = true
+		async contentLoaded( loaded ) {
+			if ( !loaded ) return
+			if ( !this.initialBootDone ) {
+				this.initialBootDone = true
+				await this.$nextTick()
+				if ( stage3d.renderer && !document.querySelector( '.DemoFailure' ) ) {
+					await firstCompleteFrame( stage3d.renderer, { render: stage3d.update, scene: stage3d.scene } )
+				} else {
+					finishFastStart()
+				}
+				document.documentElement.dataset.ready = ''
+				loader.leave()
+				this.menuReady = true
+			}
+			if ( this.landedOnRoot && !this.hideMenu && isFirstVisit() ) menuOpen.value = true
 		},
 	},
 	computed: {
 		hideMenu() {
 			return new URL( location.href ).searchParams.has( 'noUI' )
+		},
+		menuOpen() {
+			return menuOpen.value
 		},
 		routes() {
 			return [
@@ -73,12 +121,13 @@ export default {
 		if ( window.top === window && ( document.modelContext || navigator.modelContext ) ) {
 			import( '@/webmcp/index.js' ).then( ( { setupWebMcp } ) => setupWebMcp() )
 		}
-		await loadTranslations( '/translations/' + detectLang( ['en', 'fr'] ) + '.json' )
+		await ( translationsPromise ?? loadTranslations( '/translations/' + detectLang( ['en', 'fr'] ) + '.json' ) )
 		this.basicLoaded = true
 	},
 	components: {
-		TinyRouter
-	}
+		AsyncMenuFullscreen,
+		TinyRouter,
+	},
 }
 </script>
 

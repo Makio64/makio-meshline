@@ -95,7 +95,12 @@ export default {
 			this.example = markRaw( new Demo() )
 			// Only from here is a global error this demo's: before, it most likely came from the demo being left.
 			this.installGlobalFailureSignals()
-			await this.example.init()
+			stage3d.initializing = true
+			try {
+				await this.example.init()
+			} finally {
+				stage3d.initializing = false
+			}
 			if ( this.hasDisposed ) return
 			this.isInitialized = true
 			this.bindRendererFailureSignals()

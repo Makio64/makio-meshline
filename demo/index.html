@@ -76,9 +76,71 @@
     <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"></noscript>
+    <style>
+      html:not([data-ready]) { background: #0e0d0b; }
+      html:not([data-ready]) .three,
+      html:not([data-ready]) body > .DemoHint,
+      html:not([data-ready]) body > .DemoControls { visibility: hidden; }
+      .StandaloneLoader {
+        position: fixed;
+        inset: 0;
+        z-index: 40;
+        display: grid;
+        place-content: center;
+        grid-template-columns: min(280px, calc(100% - 48px));
+        gap: 11px;
+        background: #0e0d0b;
+        color: #c6a876;
+      }
+      .StandaloneLoader.is-done { pointer-events: none; }
+      .StandaloneLoader__line { position: relative; height: 1px; overflow: hidden; }
+      .StandaloneLoader__line::before { content: ''; position: absolute; inset: 0; background: currentcolor; opacity: 0.26; }
+      .StandaloneLoader__line > i {
+        position: absolute;
+        inset: 0;
+        background: currentcolor;
+        transform: scaleX(0);
+        transform-origin: 0 50%;
+        transition: transform 500ms cubic-bezier(0.2, 0.7, 0.2, 1);
+      }
+      .StandaloneLoader__line::after {
+        content: '';
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(90deg, transparent 38%, currentcolor 50%, transparent 62%);
+        opacity: 0.7;
+        animation: loader-glint 1.6s linear infinite;
+        will-change: transform;
+      }
+      .StandaloneLoader.is-done .StandaloneLoader__line::after { display: none; }
+      @keyframes loader-glint { from { transform: translateX(-60%); } to { transform: translateX(60%); } }
+      .StandaloneLoader__status {
+        display: flex;
+        justify-content: center;
+        gap: 0.5em;
+        font: 500 9.5px/1 'Helvetica Neue', Helvetica, Arial, sans-serif;
+        letter-spacing: 0.46em;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+      .StandaloneLoader__status > span { color: #9c9589; }
+      .StandaloneLoader__status > b {
+        min-width: calc(3ch + 0.6em);
+        font-weight: 500;
+        letter-spacing: 0.2em;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      @media (prefers-reduced-motion: reduce) { .StandaloneLoader__line::after { display: none; } }
+    </style>
   </head>
   <body>
+    <div id="standalone-loader" class="StandaloneLoader" role="progressbar" aria-label="Loading Makio MeshLine" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div class="StandaloneLoader__line"><i></i></div>
+      <div class="StandaloneLoader__status"><span>Makio MeshLine — Loading</span><b>0</b></div>
+    </div>
     <div id="app"></div>
     <script type="module" src="/src/main.js"></script>
   </body>

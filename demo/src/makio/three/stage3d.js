@@ -1,5 +1,7 @@
 import { LoadingManager, NoToneMapping, PCFShadowMap, PerspectiveCamera, Scene, WebGPURenderer } from 'three/webgpu'
 
+import { keepCoreModeOnWebKit, resizeIfChanged } from '../../standalone/webkitStartup'
+import { cacheShaderModules, resolvePowerPreference, warmTransferPipelines } from '../../standalone/windowsStartup'
 import stage from '../core/stage'
 import OrbitControl from './controls/OrbitControl'
 
@@ -12,45 +14,74 @@ class Stage3D {
 		this.isWebGPU = false
 		this.backend = 'uninitialized'
 		this.isResizeSubscribed = false
+		this.initializing = false
 		this.owned = []
+		this._sizeState = { pixelRatio: 0, width: 0, height: 0 }
+		this._warmPromise = null
+	}
+
+	warm( options = {} ) {
+		if ( this.renderer && this._warmPromise === null ) return Promise.resolve( this.renderer )
+		if ( this._warmPromise ) return this._warmPromise
+		this.maxPixelRatio = options.maxPixelRatio ?? this.maxPixelRatio ?? Infinity
+		this._warmPromise = ( async () => {
+			try {
+				const powerPreference = resolvePowerPreference( window.location?.search ?? '' )
+				const renderer = new WebGPURenderer( {
+					antialias: true,
+					alpha: false,
+					...( powerPreference ? { powerPreference } : {} ),
+					// `?webgl` exercises every demo's WebGL2 fallback on a WebGPU browser.
+					forceWebGL: new URLSearchParams( window.location.search ).has( 'webgl' ),
+					// `?timing` records GPU pass durations into `renderer.info.*.timestamp`.
+					trackTimestamp: new URLSearchParams( window.location.search ).has( 'timing' ),
+				} )
+				this.renderer = renderer
+
+				const pixelRatio = Math.min( stage.devicePixelRatio, this.maxPixelRatio ?? Infinity )
+				resizeIfChanged( renderer, this._sizeState, pixelRatio, stage.width, stage.height )
+				renderer.domElement.classList.add( 'three' )
+
+				if ( import.meta.env.DEV && new URLSearchParams( window.location.search ).has( 'inspector' ) ) {
+					const { Inspector } = await import( 'three/addons/inspector/Inspector.js' )
+					renderer.inspector = new Inspector()
+					const style = document.createElement( 'style' )
+					style.textContent = `#profiler-toggle:not(.position-right.panel-open) { right: 56px; }`
+					document.head.appendChild( style )
+				}
+
+				await renderer.init()
+				keepCoreModeOnWebKit( renderer, 4 )
+				this.isWebGPU = renderer.backend?.isWebGPUBackend === true
+				if ( this.isWebGPU ) {
+					if ( !globalThis.__pipelineCapture ) cacheShaderModules( renderer.backend.device )
+					warmTransferPipelines( renderer )
+				}
+				this.backend = this.isWebGPU ? 'webgpu' : 'webgl2'
+				console.info( `[meshline demo] ${this.backend.toUpperCase()} backend` )
+				document.body.appendChild( renderer.domElement )
+
+				if ( renderer.inspector?.domElement ) {
+					document.body.appendChild( renderer.inspector.domElement )
+				}
+
+				renderer.setAnimationLoop( this.update )
+				return renderer
+			} catch ( error ) {
+				this.renderer = null
+				throw error
+			} finally {
+				this._warmPromise = null
+			}
+		} )()
+		return this._warmPromise
 	}
 
 	async initRender( options = {} ) {
 		this.maxPixelRatio = options.maxPixelRatio ?? Infinity
-		if ( !this.renderer ) {
-			this.renderer = new WebGPURenderer( {
-				antialias: true,
-				alpha: false,
-				// `?webgl` exercises every demo's WebGL2 fallback on a WebGPU browser.
-				forceWebGL: new URLSearchParams( window.location.search ).has( 'webgl' ),
-				// `?timing` records GPU pass durations into `renderer.info.*.timestamp`.
-				trackTimestamp: new URLSearchParams( window.location.search ).has( 'timing' ),
-			} )
-
-			this.renderer.setPixelRatio( Math.min( stage.devicePixelRatio, this.maxPixelRatio ) )
-			this.renderer.setSize( stage.width, stage.height )
-			this.renderer.domElement.classList.add( 'three' )
-
-			if ( import.meta.env.DEV && new URLSearchParams( window.location.search ).has( 'inspector' ) ) {
-				const { Inspector } = await import( 'three/addons/inspector/Inspector.js' )
-				this.renderer.inspector = new Inspector()
-				const style = document.createElement( 'style' )
-				style.textContent = `#profiler-toggle:not(.position-right.panel-open) { right: 56px; }`
-				document.head.appendChild( style )
-			}
-
-			await this.renderer.init()
-			this.isWebGPU = this.renderer.backend?.isWebGPUBackend === true
-			this.backend = this.isWebGPU ? 'webgpu' : 'webgl2'
-			console.info( `[meshline demo] ${this.backend.toUpperCase()} backend` )
-			document.body.appendChild( this.renderer.domElement )
-
-			if ( this.renderer.inspector?.domElement ) {
-				document.body.appendChild( this.renderer.inspector.domElement )
-			}
-
-			this.renderer.setAnimationLoop( this.update )
-
+		await this.warm( options )
+		if ( this.renderer?._transferWarmPromise ) {
+			await this.renderer._transferWarmPromise
 		}
 
 		this.resetForDemo( options )
@@ -59,7 +90,7 @@ class Stage3D {
 			this.isResizeSubscribed = true
 		}
 
-		this.resize()
+		this.syncSize()
 	}
 
 	resetForDemo( { background = 0x000000, clearAlpha = 1, fov = 55, near = 1, far = 100 } = {} ) {
@@ -152,7 +183,7 @@ class Stage3D {
 	update = () => {
 		// A collapsed or hidden host (a 0×0 iframe, a closed panel) has no
 		// swapchain to draw into; rendering would only raise validation errors.
-		if ( !this.renderer || stage.width === 0 || stage.height === 0 ) {
+		if ( !this.renderer || this.initializing || stage.width === 0 || stage.height === 0 ) {
 			return
 		}
 		this.render()
@@ -194,10 +225,10 @@ class Stage3D {
 	}
 
 	//---------------------------------------------------------- RESIZE
-	resize = () => {
+	syncSize() {
 		let w = stage.width
 		let h = stage.height
-		if ( w === 0 || h === 0 ) return
+		if ( w === 0 || h === 0 ) return false
 		let aspect = w / h
 
 		if ( this.camera.isOrthographicCamera ) {
@@ -211,11 +242,15 @@ class Stage3D {
 
 		this.camera.updateProjectionMatrix()
 
-		this.renderer?.setPixelRatio( Math.min( stage.devicePixelRatio, this.maxPixelRatio ?? Infinity ) )
-		this.renderer?.setSize( w, h )
+		const pixelRatio = Math.min( stage.devicePixelRatio, this.maxPixelRatio ?? Infinity )
+		resizeIfChanged( this.renderer, this._sizeState, pixelRatio, w, h )
 		this.postFX?.resize( w, h )
+		return true
+	}
 
-		this.render()
+	resize = () => {
+		if ( !this.syncSize() ) return
+		if ( !this.initializing ) this.render()
 	}
 
 	//---------------------------------------------------------- GETTERS / SETTERS
@@ -238,6 +273,8 @@ class Stage3D {
 		this.renderer?.dispose()
 		this.renderer?.domElement.remove()
 		this.renderer = null
+		this._warmPromise = null
+		this._sizeState = { pixelRatio: 0, width: 0, height: 0 }
 		this.control = null
 		this.renderPipeline = null
 		this.postFX = null

@@ -17,11 +17,23 @@ const CHROME_PATHS = [
 	'/usr/bin/google-chrome',
 	'/usr/bin/chromium',
 	'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+	'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+	process.env.LOCALAPPDATA && join( process.env.LOCALAPPDATA, 'Google\\Chrome\\Application\\chrome.exe' ),
+	'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+	'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
 ]
 const MIME_TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.mp3': 'audio/mpeg', '.webp': 'image/webp' }
 
 export const sleep = ms => new Promise( done => setTimeout( done, ms ) )
-export const within = ( promise, ms, what ) => Promise.race( [promise, sleep( ms ).then( () => { throw new Error( `Timed out: ${what}` ) } )] )
+export const within = ( promise, ms, what ) => {
+	let timer
+	return Promise.race( [
+		promise,
+		new Promise( ( _, fail ) => {
+			timer = setTimeout( () => fail( new Error( `Timed out: ${what}` ) ), ms )
+		} ),
+	] ).finally( () => clearTimeout( timer ) )
+}
 
 /** Serves a built app: unknown paths fall back to its index.html. Resolves to the origin and a close(). */
 export async function serveDirectory( directory ) {
@@ -35,7 +47,13 @@ export async function serveDirectory( directory ) {
 		createReadStream( path ).pipe( response )
 	} )
 	await new Promise( done => server.listen( 0, '127.0.0.1', done ) )
-	return { origin: `http://127.0.0.1:${server.address().port}`, close: () => server.close() }
+	return {
+		origin: `http://127.0.0.1:${server.address().port}`,
+		close: () => {
+			server.closeAllConnections?.()
+			server.close()
+		},
+	}
 }
 
 /**
@@ -53,9 +71,10 @@ export async function openPage( url, { init = '', width = 1280, height = 800, dp
 	], { stdio: ['ignore', 'ignore', 'pipe'] } )
 	const exited = new Promise( done => chrome.once( 'exit', done ) )
 	const close = async () => {
+		chrome.stderr?.destroy()
 		chrome.kill()
 		await exited
-		rmSync( profile, { recursive: true, force: true } )
+		rmSync( profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } )
 	}
 	try {
 		const socketUrl = await within( new Promise( ( done, fail ) => {
@@ -120,8 +139,10 @@ export async function openPage( url, { init = '', width = 1280, height = 800, dp
 			/** The page as PNG bytes. */
 			screenshot: async () => Buffer.from( ( await send( 'Page.captureScreenshot', { format: 'png' }, sessionId ) ).data, 'base64' ),
 			close: async () => {
-				socket.close()
+				socket.onmessage = null
+				socket.onerror = null
 				await close()
+				socket.close()
 			},
 		}
 	} catch ( error ) {
