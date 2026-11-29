@@ -1,5 +1,107 @@
-import { assign, attribute, cameraNear, cameraProjectionMatrix, cameraWorldMatrix, dFdx, dFdy, Discard, dot, float, Fn, fract, If, inverseSqrt, max, min, mix, modelViewMatrix, modelWorldMatrixInverse, nodeObject, normalView, normalWorld, positionGeometry, positionLocal, positionPrevious, positionWorld, smoothstep, step, texture, uint, uniform, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex } from 'three/tsl'
+import { assign, attribute, cameraNear, cameraProjectionMatrix, cameraWorldMatrix, dFdx, dFdy, Discard, dot, float, Fn, fract, If, instanceIndex, inverseSqrt, max, min, mix, modelViewMatrix, modelWorldMatrixInverse, nodeObject, normalView, normalWorld, positionGeometry, positionLocal, positionPrevious, positionWorld, smoothstep, step, texture, uint, uniform, uv, varying, varyingProperty, vec2, vec3, vec4, vertexIndex } from 'three/tsl'
 import { Color, DoubleSide, MeshBasicNodeMaterial, Node, NodeUpdateType, NormalBlending, Vector2 } from 'three/webgpu'
+
+import { getDirectSnapStorage } from './positions/storagePositions.js'
+
+// Split a parameter list at top-level commas, respecting nested (), [], {}.
+function splitTopLevelParams( source, open, close ) {
+	const params = []
+	let depth = 0
+	let start = open + 1
+	for ( let i = open; i <= close; i++ ) {
+		const char = source[i]
+		if ( char === '(' || char === '[' || char === '{' ) {
+			depth++
+		} else if ( char === ')' || char === ']' || char === '}' ) {
+			if ( --depth > 0 ) continue
+			const last = source.slice( start, i ).trim()
+			if ( last ) params.push( last )
+			return params
+		} else if ( char === ',' && depth === 1 ) {
+			params.push( source.slice( start, i ).trim() )
+			start = i + 1
+		}
+	}
+	return null
+}
+
+// The parameter list of a function as written, or null when unreadable.
+export function parameterList( fn ) {
+	const source = Function.prototype.toString.call( fn )
+	const open = source.indexOf( '(' )
+	const arrow = source.indexOf( '=>' )
+	if ( arrow !== -1 && ( open === -1 || arrow < open ) ) return [source.slice( 0, arrow ).replace( /^async\s+/, '' ).trim()]
+	if ( open === -1 ) return null
+	return splitTopLevelParams( source, open, source.length - 1 )
+}
+
+// A TSL Fn passes its function one array holding every argument, so
+// `Fn( ( color, progress ) => … )` gets that array as `color`. Plain functions
+// receive the hook arguments one by one and need no Fn.
+const _checkedHooks = new WeakSet()
+const ARGUMENT_ARRAY_NAMES = /^(_ref\d*|inputs?|args|params|parameters|values)$/
+export function checkHook( name, hook ) {
+	const jsFunc = hook?.shaderNode?.jsFunc
+	if ( typeof jsFunc !== 'function' || _checkedHooks.has( jsFunc ) ) return
+	_checkedHooks.add( jsFunc )
+	const params = parameterList( jsFunc )
+	const first = params?.[0]
+	if ( !first || first[0] === '[' || first[0] === '{' || ARGUMENT_ARRAY_NAMES.test( first ) ) return
+	const list = params.join( ', ' )
+	console.warn(
+		`MeshLine: ${name} is Fn( ( ${list} ) => … ), but a TSL Fn receives the hook arguments as one array, ` +
+		`so ${first} is that array. Write Fn( ( [${list}] ) => … ), or pass a plain function ( ${list} ) => … without Fn.`
+	)
+}
+
+function effectiveHookParams( fn ) {
+	const isTSLFn = !!fn?.shaderNode
+	const jsFunc = isTSLFn ? fn.shaderNode.jsFunc : fn
+	if ( typeof jsFunc !== 'function' ) return null
+	const source = Function.prototype.toString.call( jsFunc )
+	if ( /\barguments\b/.test( source ) ) return null
+	const params = parameterList( jsFunc )
+	if ( !params ) return null
+	if ( !isTSLFn ) return { params, source, isTSLFn }
+	const first = params[0]
+	if ( !first || !first.startsWith( '[' ) || !first.endsWith( ']' ) ) return null
+	const inner = splitTopLevelParams( first, 0, first.length - 1 )
+	return inner ? { params: inner, source, isTSLFn } : null
+}
+
+// Conservative parameter-presence check for plain functions and destructured TSL Fn hooks.
+export function hookUsesParam( fn, index ) {
+	const info = effectiveHookParams( fn )
+	if ( !info ) return true
+	const { params } = info
+	const end = Math.min( index + 1, params.length )
+	for ( let i = 0; i < end; i++ ) {
+		if ( params[i].startsWith( '...' ) ) return true
+	}
+	return index < params.length && params[index].trim() !== ''
+}
+
+// Conservative body-read check for plain functions (`Fn` dead-code is pruned by TSL).
+export function hookReadsParam( fn, index ) {
+	const info = effectiveHookParams( fn )
+	if ( !info ) return true
+	if ( info.isTSLFn ) return hookUsesParam( fn, index )
+	const { params, source } = info
+	const end = Math.min( index + 1, params.length )
+	for ( let i = 0; i < end; i++ ) {
+		if ( params[i].startsWith( '...' ) ) return true
+	}
+	if ( index >= params.length ) return false
+	const raw = params[index].trim()
+	if ( !raw ) return false
+	const name = raw.split( '=' )[0].trim()
+	if ( !/^[A-Za-z_$][\w$]*$/.test( name ) ) return true
+	const arrow = source.indexOf( '=>' )
+	const bodyStart = arrow !== -1 ? arrow + 2 : source.indexOf( '{' )
+	if ( bodyStart === -1 ) return true
+	const body = source.slice( bodyStart )
+	return new RegExp( `\\b${name}\\b` ).test( body )
+}
 
 const DEFAULT_MITER_LIMIT = 4
 
@@ -32,8 +134,25 @@ const isValueUniform = node => node?.isUniformNode === true && node.isTextureNod
 // Shadow passes draw with three's override material, so fall back to the object's own.
 const drawnMaterial = frame => frame.material?.isMeshLineNodeMaterial ? frame.material : frame.object.material
 
+// Dedicated monomorphic property readers keep per-object uniform updates on V8
+// inline caches instead of a megamorphic computed `material[name]` lookup.
+const DRAWN_GETTERS = {
+	resolution: frame => drawnMaterial( frame )?.resolution?.value,
+	lineWidth: frame => drawnMaterial( frame )?.lineWidth?.value,
+	color: frame => drawnMaterial( frame )?.color?.value,
+	dpr: frame => drawnMaterial( frame )?.dpr?.value,
+	gradient: frame => drawnMaterial( frame )?.gradient?.value,
+	opacity: frame => drawnMaterial( frame )?.opacity?.value,
+	mapOffset: frame => drawnMaterial( frame )?.mapOffset?.value,
+	repeat: frame => drawnMaterial( frame )?.repeat?.value,
+	dashCount: frame => drawnMaterial( frame )?.dashCount?.value,
+	dashRatio: frame => drawnMaterial( frame )?.dashRatio?.value,
+	dashOffset: frame => drawnMaterial( frame )?.dashOffset?.value,
+	_miterThreshold: frame => drawnMaterial( frame )?._miterThreshold?.value,
+}
+
 const drawnValue = ( name, source ) => uniform( source.value, source.nodeType ?? undefined )
-	.onObjectUpdate( frame => drawnMaterial( frame )?.[name]?.value )
+	.onObjectUpdate( DRAWN_GETTERS[name] ?? ( frame => drawnMaterial( frame )?.[name]?.value ) )
 
 // The uniform's shader type, without a builder to ask.
 const valueTypeOf = ( { nodeType, value } ) => nodeType
@@ -68,8 +187,8 @@ let vViewZ = null
 // View-space perpendicular direction (xy) and world/view half-width (z) for
 // reconstructing a 3D tube normal and surface position on shadow-receiving lines.
 let vShadowTube = null
-let indexedOutgoingVertex = null
-let outgoingVertex = null
+let indexedOutgoing = null
+let encodedOutgoing = null
 let vAaCoord = null
 let vAaCoverage = null
 let vFoldFrame = null
@@ -77,13 +196,39 @@ let vFoldEnds = null
 let vFoldSplit = null
 let exactFoldCoverageFn = null
 
-const aJoinRole = attribute( 'joinRole', 'float' )
-const vertexSide = float( 1 ).sub( float( vertexIndex.bitAnd( uint( 1 ) ) ).mul( 2 ) )
-const hasJoinRole = aJoinRole.abs().greaterThan( float( 0.5 ) )
-const encodedSide = hasJoinRole.select(
-	float( 3 ).sub( aJoinRole.abs().mul( 2 ) ),
-	vertexSide
-)
+let aJoinRole = null
+let vertexSide = null
+let hasJoinRole = null
+let encodedSide = null
+
+const ensureJoinSideNodes = () => {
+	if ( vertexSide !== null ) return
+	aJoinRole = attribute( 'joinRole', 'float' )
+	vertexSide = float( 1 ).sub( float( vertexIndex.bitAnd( uint( 1 ) ) ).mul( 2 ) )
+	hasJoinRole = step( float( 0.5 ), aJoinRole.abs() )
+	encodedSide = mix(
+		vertexSide,
+		float( 3 ).sub( aJoinRole.abs().mul( 2 ) ),
+		hasJoinRole
+	)
+}
+
+class JoinSideNode extends Node {
+
+	static get type() {
+		return 'MeshLineJoinSideNode'
+	}
+
+	constructor() {
+		super( 'float' )
+	}
+
+	setup( builder ) {
+		ensureJoinSideNodes()
+		return builder.material?._proceduralIndexed ? vertexSide : encodedSide
+	}
+
+}
 
 // Normalized stroke coordinate, after rreusser/webgpu-instanced-lines' `lineCoord`.
 //   x: signed position inside an end cap. The billboard profile emits no cap
@@ -97,7 +242,7 @@ const encodedSide = hasJoinRole.select(
 // `lineCoord.y` as "signed distance in half-widths". `y` is also
 // the mid-line rather than the centerline whenever a `widthFn`/`normalFn`
 // hook makes the cross-section asymmetric — both receive `side`.
-export const lineCoord = vec2( float( 0 ), varying( encodedSide, 'vLineCoord' ) )
+export const lineCoord = vec2( float( 0 ), varying( nodeObject( new JoinSideNode() ), 'vLineCoord' ) )
 
 // Half a device pixel of outward padding, so an antialiased edge has real
 // geometry to fade across instead of eroding the stroke it is smoothing.
@@ -131,6 +276,7 @@ const AA_MINIMUM_HALF_PX = 0.5
 // other row).
 const ensureMaterialNodes = () => {
 	if ( fix !== null ) return
+	ensureJoinSideNodes()
 	fix = Fn( ( [i_immutable, aspect_immutable] ) => {
 		const aspect = float( aspect_immutable )
 		const i = vec4( i_immutable )
@@ -138,8 +284,8 @@ const ensureMaterialNodes = () => {
 		// Keep the shader finite there; exact segment trimming needs variable segment
 		// topology, but a signed epsilon prevents NaN/Inf from contaminating the join.
 		const signedEpsilon = mix( float( -1e-6 ), float( 1e-6 ), step( float( 0 ), i.w ) )
-		const safeW = mix( signedEpsilon, i.w, step( float( 1e-6 ), i.w.abs() ) ).toVar( 'safeW' )
-		return vec2( i.x.mul( aspect ), i.y ).div( safeW )
+		const invSafeW = float( 1 ).div( mix( signedEpsilon, i.w, step( float( 1e-6 ), i.w.abs() ) ) )
+		return vec2( i.x.mul( aspect ), i.y ).mul( invSafeW )
 	} ).setLayout( {
 		name: 'fix', type: 'vec2', inputs: [
 			{ name: 'i', type: 'vec4' },
@@ -158,10 +304,11 @@ const ensureMaterialNodes = () => {
 	// every logical point. The sign owns the incident body and the magnitude owns
 	// the side, so both survive BufferGeometry.toNonIndexed(). A missing attribute
 	// reads as zero, retaining the old indexed-geometry fallback.
-	indexedOutgoingVertex = vertexIndex.bitAnd( uint( 2 ) ).notEqual( uint( 0 ) )
-	outgoingVertex = hasJoinRole.select(
-		aJoinRole.greaterThan( float( 0 ) ),
-		indexedOutgoingVertex
+	indexedOutgoing = float( vertexIndex.bitAnd( uint( 2 ) ) ).mul( 0.5 )
+	encodedOutgoing = mix(
+		indexedOutgoing,
+		step( float( 0 ), aJoinRole ),
+		hasJoinRole
 	)
 	vAaCoord = varyingProperty( 'float', 'vAaCoord' )
 	vAaCoverage = varyingProperty( 'float', 'vAaCoverage' )
@@ -186,13 +333,14 @@ const ensureMaterialNodes = () => {
 				.and( endWeight.greaterThan( 1e-6 ) )
 				.and( vFoldEnds.z.greaterThan( endWeight.mul( 0.5 ) ) )
 			If( beyondStart.or( beyondEnd ), () => {
-				const offset = vec2( beyondStart.select( along, along.sub( segmentLength ) ), across )
-				const activeFactor = beyondStart.select( vFoldEnds.y, vFoldEnds.z ).div( beyondStart.select( startWeight, endWeight ) )
+				const startMask = float( beyondStart )
+				const offset = vec2( along.sub( segmentLength.mul( float( 1 ).sub( startMask ) ) ), across )
+				const activeFactor = mix( vFoldEnds.z, vFoldEnds.y, startMask ).div( mix( endWeight, startWeight, startMask ) )
 				const radius = vFoldEnds.w.mul( activeFactor )
 				// The pixel centre sits half a pixel inside a pixel the edge touches.
 				const disc = radius.sub( offset.length() ).add( 0.5 ).clamp( 0, 1 )
-				const ownSide = dot( offset, beyondStart.select( vFoldSplit.xy, vFoldSplit.zw ) ).greaterThanEqual( 0 )
-				coverage.assign( ownSide.select( disc, float( 0 ) ) )
+				const splitNormal = mix( vFoldSplit.zw, vFoldSplit.xy, startMask )
+				coverage.assign( disc.mul( step( float( 0 ), dot( offset, splitNormal ) ) ) )
 			} )
 		} )
 		return coverage
@@ -312,10 +460,15 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 
 		this.options = { ...options }
 		this._segments = options.segments ?? 100
+		this._proceduralOpenSegments = Number.isSafeInteger( options._proceduralOpenSegments ) && options._proceduralOpenSegments > 0
+			? options._proceduralOpenSegments
+			: 0
+		this._proceduralIndexed = this._proceduralOpenSegments > 0
 		this._needsWidth = options.needsWidth ?? false
-		this._needsProgress = options.needsProgress ?? true
+		this._needsProgress = !this._proceduralIndexed && ( options.needsProgress ?? true )
+		this._usesProceduralUV = options.needsUV !== true && ( this._proceduralIndexed || this._needsProgress )
 		this._needsVaryingColor = !!( options.needsVertexColor || options.colorFn )
-		this._needsEndpointMetadata = !!(
+		this._needsEndpointMetadata = !this._proceduralIndexed && !!(
 			options.needsEndpointMetadata ||
 			options.gpuPositionNode ||
 			options.positionFn ||
@@ -521,30 +674,99 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 		this.needsUpdate = true
 	}
 
-	getLinePositions( progress, endpoint ) {
+	_directSnapStorage() {
+		const snap = getDirectSnapStorage( this.gpuPositionNode )
+		return snap && snap.pointsPerLine === this._proceduralOpenSegments + 1 ? snap : null
+	}
+
+	_buildProceduralNodes( needsFloatProgress = true ) {
+		const pointIdx = vertexIndex.shiftRight( uint( 2 ) ).toConst( 'storedPointIdx' )
+		const lastSeg = float( this._proceduralOpenSegments )
+		const invSeg = this._proceduralOpenSegments <= 1_048_576 ? float( 1 / this._proceduralOpenSegments ) : null
+		const pointF = needsFloatProgress ? float( pointIdx ) : null
+		const progress = needsFloatProgress
+			? ( invSeg ? pointF.mul( invSeg ) : pointF.div( lastSeg ) ).toConst( 'storedProgress' )
+			: float( 0 )
+		return { pointIdx, lastSeg, invSeg, pointF, progress }
+	}
+
+	getLinePositions( progress, endpoint, procedural = null ) {
+		const directSnap = procedural ? this._directSnapStorage() : null
 		let previousProgress = progress
 		let nextProgress = progress
-		if ( this._needsEndpointMetadata ) {
+		if ( procedural ) {
+			const needsPrevProgress = !!( ( !directSnap && this.gpuPositionNode ) || this.positionFn || this.previousFn )
+			const needsNextProgress = !!( ( !directSnap && this.gpuPositionNode ) || this.positionFn || this.nextFn )
+			if ( needsPrevProgress || needsNextProgress ) {
+				const { lastSeg, invSeg, pointF } = procedural
+				if ( needsPrevProgress ) {
+					const prevF = max( pointF.sub( 1 ), float( 0 ) )
+					previousProgress = ( invSeg ? prevF.mul( invSeg ) : prevF.div( lastSeg ) ).toConst( 'previousProgress' )
+				}
+				if ( needsNextProgress ) {
+					const nextF = min( pointF.add( 1 ), lastSeg )
+					nextProgress = ( invSeg ? nextF.mul( invSeg ) : nextF.div( lastSeg ) ).toConst( 'nextProgress' )
+				}
+			}
+		} else if ( this._needsEndpointMetadata ) {
 			const needsPrevProgress = !!( this.gpuPositionNode || this.positionFn || this.previousFn )
 			const needsNextProgress = !!( this.gpuPositionNode || this.positionFn || this.nextFn )
 			if ( needsPrevProgress ) {
 				const rawPrevProgress = progress.sub( endpoint.z )
 				const previousProgressOpen = rawPrevProgress.clamp( 0, 1 )
 				const previousProgressClosed = fract( rawPrevProgress )
-				previousProgress = mix( previousProgressOpen, previousProgressClosed, endpoint.y ).toVar( 'previousProgress' )
+				previousProgress = mix( previousProgressOpen, previousProgressClosed, endpoint.y ).toConst( 'previousProgress' )
 			}
 			if ( needsNextProgress ) {
 				const rawNextProgress = progress.add( endpoint.w )
 				const nextProgressOpen = rawNextProgress.clamp( 0, 1 )
 				const nextProgressClosed = fract( rawNextProgress )
-				nextProgress = mix( nextProgressOpen, nextProgressClosed, endpoint.y ).toVar( 'nextProgress' )
+				nextProgress = mix( nextProgressOpen, nextProgressClosed, endpoint.y ).toConst( 'nextProgress' )
 			}
 		}
 
-		// Get base positions
-		let pos = this.gpuPositionNode ? this.gpuPositionNode( progress, float( 0 ) ) : positionGeometry
-		let previous = this.gpuPositionNode ? this.gpuPositionNode( previousProgress, float( 0 ) ) : attribute( 'previous', 'vec3' )
-		let next = this.gpuPositionNode ? this.gpuPositionNode( nextProgress, float( 0 ) ) : attribute( 'next', 'vec3' )
+		// Get base positions. Snap-mode storage on procedural open strips indexes
+		// stored points directly in u32 without a float progress round-trip.
+		let pos
+		let previous
+		let next
+		if ( directSnap ) {
+			const { points, toPoints, morph, pointsPerLine, head, isPowerOfTwo, lengthMask } = directSnap
+			const base = instanceIndex.mul( uint( pointsPerLine ) ).toConst( 'storedBase' )
+			const prevIdx = max( procedural.pointIdx, uint( 1 ) ).sub( uint( 1 ) )
+			const nextIdx = min( procedural.pointIdx.add( uint( 1 ) ), uint( this._proceduralOpenSegments ) )
+			let currSlot
+			let prevSlot
+			let nextSlot
+			if ( head ) {
+				const headBase = uint( head ).add( uint( pointsPerLine ) ).toConst( 'storedHeadBase' )
+				const slotOf = idx => {
+					const off = headBase.sub( idx )
+					return base.add( isPowerOfTwo ? off.bitAnd( lengthMask ) : off.mod( uint( pointsPerLine ) ) )
+				}
+				currSlot = slotOf( procedural.pointIdx )
+				prevSlot = slotOf( prevIdx )
+				nextSlot = slotOf( nextIdx )
+			} else {
+				currSlot = base.add( procedural.pointIdx )
+				prevSlot = base.add( prevIdx )
+				nextSlot = base.add( nextIdx )
+			}
+			if ( toPoints ) {
+				const morphFactor = float( morph ).toConst( 'storedMorph' )
+				pos = mix( points.element( currSlot ).xyz, toPoints.element( currSlot ).xyz, morphFactor )
+				previous = mix( points.element( prevSlot ).xyz, toPoints.element( prevSlot ).xyz, morphFactor )
+				next = mix( points.element( nextSlot ).xyz, toPoints.element( nextSlot ).xyz, morphFactor )
+			} else {
+				pos = points.element( currSlot ).xyz
+				previous = points.element( prevSlot ).xyz
+				next = points.element( nextSlot ).xyz
+			}
+		} else {
+			pos = this.gpuPositionNode ? this.gpuPositionNode( progress, float( 0 ) ) : positionGeometry
+			previous = this.gpuPositionNode ? this.gpuPositionNode( previousProgress, float( 0 ) ) : attribute( 'previous', 'vec3' )
+			next = this.gpuPositionNode ? this.gpuPositionNode( nextProgress, float( 0 ) ) : attribute( 'next', 'vec3' )
+		}
 		// Apply position modifiers
 		if ( this.positionFn ) {
 			pos = this.positionFn( pos, progress )
@@ -570,89 +792,111 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 
 	buildShadowPositionNode() {
 		ensureMaterialNodes()
-		const shadowSide = this.options?.needsSide ? aSide : encodedSide
+		const shadowSide = this.options?.needsSide ? aSide : ( this._proceduralIndexed ? vertexSide : encodedSide )
+		const directSnap = this._proceduralIndexed ? this._directSnapStorage() : null
+		const needsShadowProgress = Boolean(
+			( !directSnap && this.gpuPositionNode ) ||
+			this.positionFn ||
+			this.previousFn ||
+			this.nextFn ||
+			this.widthFn
+		)
 
 		this.castShadowPositionNode = Fn( () => {
-			const progress = this._needsProgress ? aProgress : float( 0 )
+			const procedural = this._proceduralIndexed ? this._buildProceduralNodes( needsShadowProgress ) : null
+			const progress = procedural ? procedural.progress : ( this._needsProgress ? aProgress : float( 0 ) )
 			const side = shadowSide
 			const endpoint = this._endpointAttribute ?? float( 0 )
 			const endpointMarker = this._needsEndpointMetadata ? endpoint.x : float( 0 )
+			const shadowOutWeight = ( this._proceduralIndexed ? indexedOutgoing : encodedOutgoing ).toConst( 'shadowOutgoing' )
+			const shadowOutgoing = shadowOutWeight.greaterThan( float( 0.5 ) )
 
 			// Get base positions in LOCAL space
-			const { pos, previous, next } = this.getLinePositions( progress, endpoint )
+			const { pos, previous, next } = this.getLinePositions( progress, endpoint, procedural )
 
 			// Transform to VIEW space once and reuse for both clip projection and 3D deltas
-			const posView = modelViewMatrix.mul( vec4( pos, 1.0 ) ).toVar( 'shadowPosView' )
-			const prevView = modelViewMatrix.mul( vec4( previous, 1.0 ) ).toVar( 'shadowPrevView' )
-			const nextView = modelViewMatrix.mul( vec4( next, 1.0 ) ).toVar( 'shadowNextView' )
-			const posClip = cameraProjectionMatrix.mul( posView ).toVar( 'shadowPosClip' )
-			const prevClip = cameraProjectionMatrix.mul( prevView ).toVar( 'shadowPrevClip' )
-			const nextClip = cameraProjectionMatrix.mul( nextView ).toVar( 'shadowNextClip' )
-			const posScreen = fix( posClip, float( 1 ) ).toVar( 'shadowPosScreen' )
-			const prevScreen = fix( prevClip, float( 1 ) ).toVar( 'shadowPrevScreen' )
-			const nextScreen = fix( nextClip, float( 1 ) ).toVar( 'shadowNextScreen' )
-			const screenDelta1 = posScreen.sub( prevScreen ).toVar( 'shadowScreenDelta1' )
-			const screenDelta2 = nextScreen.sub( posScreen ).toVar( 'shadowScreenDelta2' )
-			const screenMinimumLength = float( SCREEN_DIRECTION_EPSILON )
-			const screenDelta1Length = screenDelta1.length().toVar( 'shadowScreenDelta1Length' )
-			const screenDelta2Length = screenDelta2.length().toVar( 'shadowScreenDelta2Length' )
-			const screenDirection1 = screenDelta1.div( max( screenDelta1Length, screenMinimumLength ) ).toVar( 'shadowScreenDirection1' )
-			const screenDirection2 = screenDelta2.div( max( screenDelta2Length, screenMinimumLength ) ).toVar( 'shadowScreenDirection2' )
-			const projectedReversal = screenDelta1Length.greaterThanEqual( screenMinimumLength )
-				.and( screenDelta2Length.greaterThanEqual( screenMinimumLength ) )
+			const posView = modelViewMatrix.mul( vec4( pos, 1.0 ) ).toConst( 'shadowPosView' )
+			const prevView = modelViewMatrix.mul( vec4( previous, 1.0 ) ).toConst( 'shadowPrevView' )
+			const nextView = modelViewMatrix.mul( vec4( next, 1.0 ) ).toConst( 'shadowNextView' )
+			const posClip = cameraProjectionMatrix.mul( posView ).toConst( 'shadowPosClip' )
+			const prevClip = cameraProjectionMatrix.mul( prevView ).toConst( 'shadowPrevClip' )
+			const nextClip = cameraProjectionMatrix.mul( nextView ).toConst( 'shadowNextClip' )
+			const posScreen = fix( posClip, float( 1 ) ).toConst( 'shadowPosScreen' )
+			const prevScreen = fix( prevClip, float( 1 ) ).toConst( 'shadowPrevScreen' )
+			const nextScreen = fix( nextClip, float( 1 ) ).toConst( 'shadowNextScreen' )
+			const screenDelta1 = posScreen.sub( prevScreen ).toConst( 'shadowScreenDelta1' )
+			const screenDelta2 = nextScreen.sub( posScreen ).toConst( 'shadowScreenDelta2' )
+			const screenMinimumSq = float( SCREEN_DIRECTION_EPSILON * SCREEN_DIRECTION_EPSILON )
+			const screenSq1 = dot( screenDelta1, screenDelta1 )
+			const screenSq2 = dot( screenDelta2, screenDelta2 )
+			const invScreen1 = inverseSqrt( max( screenSq1, screenMinimumSq ) )
+			const invScreen2 = inverseSqrt( max( screenSq2, screenMinimumSq ) )
+			const screenDirection1 = screenDelta1.mul( invScreen1 ).toConst( 'shadowScreenDirection1' )
+			const screenDirection2 = screenDelta2.mul( invScreen2 ).toConst( 'shadowScreenDirection2' )
+			const hasScreen1 = screenSq1.greaterThanEqual( screenMinimumSq )
+			const hasScreen2 = screenSq2.greaterThanEqual( screenMinimumSq )
+			const projectedReversal = hasScreen1
+				.and( hasScreen2 )
 				.and( dot( screenDirection1, screenDirection2 ).lessThanEqual( float( SCREEN_REVERSAL_DOT_THRESHOLD ) ) )
 
 			// Calculate a finite line direction in VIEW space. Open endpoints and
 			// projected reversals reuse the owning physical body's direction, matching
 			// the visible pass without reconnecting the duplicated join pairs.
-			const delta1Raw = posView.xyz.sub( prevView.xyz ).toVar( 'shadowDelta1Raw' )
-			const delta2Raw = nextView.xyz.sub( posView.xyz ).toVar( 'shadowDelta2Raw' )
-			const reversalStart = outgoingVertex.and( projectedReversal )
-			const reversalEnd = outgoingVertex.not().and( projectedReversal )
-			const atStart = ( this._needsEndpointMetadata
-				? endpointMarker.lessThan( float( -0.5 ) ).or( reversalStart )
-				: reversalStart ).toVar( 'shadowAtStart' )
-			const atEnd = ( this._needsEndpointMetadata
-				? endpointMarker.greaterThan( float( 0.5 ) ).or( reversalEnd )
-				: reversalEnd ).toVar( 'shadowAtEnd' )
-			const delta1 = atStart.select( delta2Raw, delta1Raw ).toVar( 'shadowDelta1' )
-			const delta2 = atEnd.select( delta1Raw, delta2Raw ).toVar( 'shadowDelta2' )
-			const minimumLength = float( 0.0001 )
-			const delta1Length = delta1.length().toVar( 'shadowDelta1Length' )
-			const delta2Length = delta2.length().toVar( 'shadowDelta2Length' )
+			const delta1Raw = posView.xyz.sub( prevView.xyz ).toConst( 'shadowDelta1Raw' )
+			const delta2Raw = nextView.xyz.sub( posView.xyz ).toConst( 'shadowDelta2Raw' )
+			const reversalStart = shadowOutgoing.and( projectedReversal )
+			const reversalEnd = shadowOutgoing.not().and( projectedReversal )
+			const atStart = ( procedural
+				? procedural.pointIdx.equal( uint( 0 ) ).or( reversalStart )
+				: this._needsEndpointMetadata
+					? endpointMarker.lessThan( float( -0.5 ) ).or( reversalStart )
+					: reversalStart ).toConst( 'shadowAtStart' )
+			const atEnd = ( procedural
+				? procedural.pointIdx.equal( uint( this._proceduralOpenSegments ) ).or( reversalEnd )
+				: this._needsEndpointMetadata
+					? endpointMarker.greaterThan( float( 0.5 ) ).or( reversalEnd )
+					: reversalEnd ).toConst( 'shadowAtEnd' )
+			const delta1 = atStart.select( delta2Raw, delta1Raw ).toConst( 'shadowDelta1' )
+			const delta2 = atEnd.select( delta1Raw, delta2Raw ).toConst( 'shadowDelta2' )
+			const minimumSq = float( 1e-8 )
+			const delta1Sq = dot( delta1, delta1 )
+			const delta2Sq = dot( delta2, delta2 )
 			const directionFallback = vec3( 1, 0, 0 )
-			const dir1Raw = delta1.div( max( delta1Length, minimumLength ) ).toVar( 'shadowDir1Raw' )
-			const dir2Raw = delta2.div( max( delta2Length, minimumLength ) ).toVar( 'shadowDir2Raw' )
+			const dir1Raw = delta1.mul( inverseSqrt( max( delta1Sq, minimumSq ) ) ).toConst( 'shadowDir1Raw' )
+			const dir2Raw = delta2.mul( inverseSqrt( max( delta2Sq, minimumSq ) ) ).toConst( 'shadowDir2Raw' )
+			const valid1 = step( minimumSq, delta1Sq )
+			const valid2 = step( minimumSq, delta2Sq )
 			const dir1 = mix(
-				mix( directionFallback, dir2Raw, step( minimumLength, delta2Length ) ),
+				mix( directionFallback, dir2Raw, valid2 ),
 				dir1Raw,
-				step( minimumLength, delta1Length )
-			).toVar( 'shadowDir1' )
-			const dir2 = mix( dir1, dir2Raw, step( minimumLength, delta2Length ) ).toVar( 'shadowDir2' )
-			const directionSum = dir1.add( dir2 ).toVar( 'shadowDirectionSum' )
-			const directionSumLength = directionSum.length().toVar( 'shadowDirectionSumLength' )
-			const bodyDirection = outgoingVertex.select( dir2.xy, dir1.xy ).toVar( 'shadowBodyDirection' )
+				valid1
+			).toConst( 'shadowDir1' )
+			const dir2 = mix( dir1, dir2Raw, valid2 ).toConst( 'shadowDir2' )
+			const directionSum = dir1.add( dir2 ).toConst( 'shadowDirectionSum' )
+			const directionSumLength = directionSum.length().toConst( 'shadowDirectionSumLength' )
+			const bodyDirection = mix( dir1.xy, dir2.xy, shadowOutWeight ).toConst( 'shadowBodyDirection' )
 			const directionBlend = directionSumLength.smoothstep(
 				this._miterThreshold.mul( 0.75 ),
 				this._miterThreshold
-			).toVar( 'shadowDirectionBlend' )
-			const blendedDirection = bodyDirection.mul( float( 1 ).sub( directionBlend ) ).add(
-				directionSum.xy.mul( directionBlend.div( max( directionSumLength, minimumLength ) ) )
-			).toVar( 'shadowBlendedDirection' )
+			).toConst( 'shadowDirectionBlend' )
+			const dirSumScale = max( directionSumLength, float( 0.0001 ) )
+			const blendedDirection = bodyDirection.mul( float( 1 ).sub( directionBlend ).mul( dirSumScale ) ).add(
+				directionSum.xy.mul( directionBlend )
+			).toConst( 'shadowBlendedDirection' )
 
 			// Calculate perpendicular in VIEW space (billboard to camera).
 			// Normalizing the 2D XY projection directly makes a prior 3D normalization
 			// of `blendedDirection` redundant (positive scalar factors cancel out).
-			const perpendicularRaw = vec2( blendedDirection.y.negate(), blendedDirection.x ).toVar( 'shadowPerpendicularRaw' )
-			const perpendicularLength = perpendicularRaw.length().toVar( 'shadowPerpendicularLength' )
+			const perpendicularRaw = vec2( blendedDirection.y.negate(), blendedDirection.x ).toConst( 'shadowPerpendicularRaw' )
+			const perpendicularSq = dot( perpendicularRaw, perpendicularRaw )
+			const perpThresholdSq = dirSumScale.mul( dirSumScale ).mul( 1e-8 )
 			const perp = mix(
 				vec2( 1, 0 ),
-				perpendicularRaw.div( max( perpendicularLength, minimumLength ) ),
-				step( minimumLength, perpendicularLength )
-			).toVar( 'shadowPerpendicular' )
+				perpendicularRaw.mul( inverseSqrt( max( perpendicularSq, perpThresholdSq ) ) ),
+				step( perpThresholdSq, perpendicularSq )
+			).toConst( 'shadowPerpendicular' )
 
-			const bodyScreenLength = outgoingVertex.select( screenDelta2Length, screenDelta1Length )
-			const bodyVisible = step( screenMinimumLength, bodyScreenLength )
+			const bodyVisible = mix( float( hasScreen1 ), float( hasScreen2 ), shadowOutWeight )
 			const w = this.getLineWidth( this.lineWidth.mul( 0.5 ), progress, side ).mul( bodyVisible )
 
 			// Transform the 2D view-space offset (z = 0, w = 0) to local space and add to `pos`.
@@ -670,7 +914,7 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 		// Add a shadow mask for dashed lines during the shadow pass
 		if ( this.dashCount ) {
 			this.maskShadowNode = Fn( () => {
-				const vProg = varying( aProgress )
+				const vProg = varying( this._proceduralIndexed ? this._buildProceduralNodes().progress : aProgress )
 				let cyclePosition = fract( vProg.mul( this.dashCount ).add( this.dashOffset ) ).toVar( 'cyclePosition' )
 
 				if ( this.dashFn ) {
@@ -697,10 +941,20 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 	// the user contribute their identity.
 	_graphKey() {
 		const options = this.options ?? {}
+		const readsUV = Boolean(
+			( this.map && this.map.value ) ||
+			( this.alphaMap && this.alphaMap.value ) ||
+			this.uvFn ||
+			this.fragmentColorFn ||
+			this.fragmentAlphaFn ||
+			this.discardFn
+		)
 		const key = [
 			this.wireframe ? 'off' : ( this._foldModeRequested ?? 'off' ),
 			this._joinType,
+			this._proceduralOpenSegments ?? 0,
 			+!!this._needsProgress,
+			+!!( readsUV && this._usesProceduralUV ),
 			+!!this._needsWidth,
 			+!!this._needsVaryingColor,
 			+!!this._needsEndpointMetadata,
@@ -719,8 +973,10 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 			key.push( !node ? '-' : isValueUniform( node ) ? valueTypeOf( node ) : `n${identityOf( node )}` )
 		}
 		for ( const name of GRAPH_HOOKS ) key.push( identityOf( this[name] ) )
-		for ( const property of Object.getOwnPropertyNames( this ) ) {
-			if ( property.startsWith( '_' ) || KEYED_NODE_PROPERTIES.has( property ) ) continue
+		const ownKeys = Object.keys( this )
+		for ( let i = 0; i < ownKeys.length; i++ ) {
+			const property = ownKeys[i]
+			if ( property.charCodeAt( 0 ) === 95 || KEYED_NODE_PROPERTIES.has( property ) ) continue
 			const node = this[property]
 			if ( node?.isNode === true ) key.push( `${property}=${node.getCacheKey( true )}` )
 		}
@@ -826,8 +1082,17 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 		if ( fogDepth ) builder.context.getViewZ = () => vViewZ
 
 		// Cache frequently-used attributes to prevent duplicate GPU computation
-		const progress = this._needsProgress ? aProgress : float( 0 )
+		const readsUV = Boolean(
+			( this.map && this.map.value ) ||
+			( this.alphaMap && this.alphaMap.value ) ||
+			this.uvFn ||
+			this.fragmentColorFn ||
+			this.fragmentAlphaFn ||
+			this.discardFn
+		)
+		const usesProceduralUV = readsUV && this._usesProceduralUV
 		const needsFragmentProgress = Boolean(
+			usesProceduralUV ||
 			this.uvFn ||
 			values.gradient ||
 			this.fragmentColorFn ||
@@ -836,12 +1101,28 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 			this.discardFn ||
 			this.fragmentAlphaFn
 		)
+		const directSnap = this._proceduralIndexed ? this._directSnapStorage() : null
+		const needsVertexProgress = Boolean(
+			( !directSnap && this.gpuPositionNode ) ||
+			this.positionFn ||
+			this.previousFn ||
+			this.nextFn ||
+			this.widthFn ||
+			this.normalFn ||
+			( this._needsVaryingColor && this.colorFn ) ||
+			this.vertexFn
+		)
+		const procedural = this._proceduralIndexed
+			? this._buildProceduralNodes( needsFragmentProgress || needsVertexProgress )
+			: null
+		const progress = procedural ? procedural.progress : ( this._needsProgress ? aProgress : float( 0 ) )
 		const vProgress = needsFragmentProgress ? varying( progress, 'vProgress' ) : null
-		const lineSide = this.options.needsSide ? aSide : encodedSide
-		const side = lineSide.toVar( 'varSide' )
+		const lineSide = this.options.needsSide ? aSide : ( this._proceduralIndexed ? vertexSide : encodedSide )
+		const side = lineSide.toConst( 'varSide' )
 		// Fragment hooks need an interpolated float. Reusing the IndexNode there
 		// would expose the provoking vertex's integer index for the whole triangle.
 		const needsFragmentSide = Boolean(
+			usesProceduralUV ||
 			receivingShadows ||
 			this.uvFn ||
 			( values.gradient && this.gradientFn ) ||
@@ -853,15 +1134,15 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 		)
 		const fragmentSide = needsFragmentSide ? varying( lineSide, 'vSide' ) : null
 		this._fragmentSide = fragmentSide
-		const endpoint = this._endpointAttribute ? this._endpointAttribute.toVar( 'varEndpoint' ) : float( 0 )
+		const endpoint = this._endpointAttribute ? this._endpointAttribute.toConst( 'varEndpoint' ) : float( 0 )
 		const endpointMarker = this._needsEndpointMetadata ? endpoint.x : float( 0 )
 
 		// Get base positions first
-		const { pos, previous, next } = this.getLinePositions( progress, endpoint )
+		const { pos, previous, next } = this.getLinePositions( progress, endpoint, procedural )
 		// A placed centerline is computed once into a variable that both the
 		// vertex stage below and, in builds that read it, `positionLocal` share.
 		const placed = !!( this.positionFn || this.gpuPositionNode )
-		const linePosition = placed ? pos.toVar( 'linePosition' ) : pos
+		const linePosition = placed ? pos.toConst( 'linePosition' ) : pos
 		this._placedPositionNode = placed ? nodeObject( new PlacedPositionNode( linePosition ) ) : null
 		if ( receivingShadows && !this.receivedShadowPositionNode ) {
 			builder.context.shadowPositionWorld = positionWorld.add( normalWorld.mul( vShadowTube.z ) )
@@ -883,16 +1164,20 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 				vColor.assign( color )
 			}
 
-			const aspect = values.resolution.x.div( values.resolution.y ).toVar( 'aspect' )
+			const outWeight = ( this._proceduralIndexed ? indexedOutgoing : encodedOutgoing ).toConst( 'outgoing' )
+			const isOutgoing = outWeight.greaterThan( float( 0.5 ) )
+			const invResY = float( 1 ).div( values.resolution.y ).toConst( 'invResY' )
+			const aspect = values.resolution.x.mul( invResY ).toConst( 'aspect' )
+			const invAspect = ( !this.sizeAttenuation && foldMode !== 'off' ) ? float( 1 ).div( aspect ) : null
 			// View space first, then projection: three's own positionView -> clip
 			// order. A per-vertex P * MV matrix product costs more than the extra
 			// matrix-vector products it would save across three points.
-			const viewPosition = modelViewMatrix.mul( vec4( linePosition, 1.0 ) ).toVar( 'viewPosition' )
-			const viewPrevious = modelViewMatrix.mul( vec4( previous, 1.0 ) ).toVar( 'viewPrevious' )
-			const viewNext = modelViewMatrix.mul( vec4( next, 1.0 ) ).toVar( 'viewNext' )
+			const viewPosition = modelViewMatrix.mul( vec4( linePosition, 1.0 ) ).toConst( 'viewPosition' )
+			const viewPrevious = modelViewMatrix.mul( vec4( previous, 1.0 ) ).toConst( 'viewPrevious' )
+			const viewNext = modelViewMatrix.mul( vec4( next, 1.0 ) ).toConst( 'viewNext' )
 			const finalPosition = cameraProjectionMatrix.mul( viewPosition ).toVar( 'finalPosition' )
-			const prevPos = cameraProjectionMatrix.mul( viewPrevious ).toVar( 'prevPos' )
-			const nextPos = cameraProjectionMatrix.mul( viewNext ).toVar( 'nextPos' )
+			const prevPos = cameraProjectionMatrix.mul( viewPrevious ).toConst( 'prevPos' )
+			const nextPos = cameraProjectionMatrix.mul( viewNext ).toConst( 'nextPos' )
 
 			// Direction vectors in aspect-corrected NDC (post perspective divide).
 			// This is the space the miter math measures pixel-accurate offsets in.
@@ -902,75 +1187,93 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 			// At open endpoints, reuse the real segment direction instead of the
 			// extrapolated neighbour direction; this keeps single-segment GPU lines
 			// from tapering when the extrapolated point projects badly.
-			const currentP = fix( finalPosition, aspect ).toVar( 'currentP' )
-			const prevP = fix( prevPos, aspect ).toVar( 'prevP' )
-			const nextP = fix( nextPos, aspect ).toVar( 'nextP' )
-			const delta1Raw = currentP.sub( prevP ).toVar( 'delta1Raw' )
-			const delta2Raw = nextP.sub( currentP ).toVar( 'delta2Raw' )
-			const minDirectionLength = float( SCREEN_DIRECTION_EPSILON )
-			const delta1RawLen = delta1Raw.length().toVar( 'delta1RawLen' )
-			const delta2RawLen = delta2Raw.length().toVar( 'delta2RawLen' )
-			const projectedDir1 = delta1Raw.div( max( delta1RawLen, minDirectionLength ) ).toVar( 'projectedDir1' )
-			const projectedDir2 = delta2Raw.div( max( delta2RawLen, minDirectionLength ) ).toVar( 'projectedDir2' )
-			const hasBothDirections = delta1RawLen.greaterThanEqual( minDirectionLength )
-				.and( delta2RawLen.greaterThanEqual( minDirectionLength ) )
-			const rawTurnDot = dot( projectedDir1, projectedDir2 ).toVar( 'rawTurnDot' )
+			const currentP = fix( finalPosition, aspect ).toConst( 'currentP' )
+			const prevP = fix( prevPos, aspect ).toConst( 'prevP' )
+			const nextP = fix( nextPos, aspect ).toConst( 'nextPosScreen' )
+			const delta1Raw = currentP.sub( prevP ).toConst( 'delta1Raw' )
+			const delta2Raw = nextP.sub( currentP ).toConst( 'delta2Raw' )
+			const minDirectionSq = float( SCREEN_DIRECTION_EPSILON * SCREEN_DIRECTION_EPSILON )
+			const rawSq1 = dot( delta1Raw, delta1Raw )
+			const rawSq2 = dot( delta2Raw, delta2Raw )
+			const invDelta1Len = inverseSqrt( max( rawSq1, minDirectionSq ) )
+			const invDelta2Len = inverseSqrt( max( rawSq2, minDirectionSq ) )
+			const projectedDir1 = delta1Raw.mul( invDelta1Len ).toConst( 'projectedDir1' )
+			const projectedDir2 = delta2Raw.mul( invDelta2Len ).toConst( 'projectedDir2' )
+			const hasDelta1 = rawSq1.greaterThanEqual( minDirectionSq )
+			const hasDelta2 = rawSq2.greaterThanEqual( minDirectionSq )
+			const hasBothDirections = hasDelta1.and( hasDelta2 )
+			const rawTurnDot = dot( projectedDir1, projectedDir2 ).toConst( 'rawTurnDot' )
 			const projectedReversal = hasBothDirections
 				.and( rawTurnDot.lessThanEqual( float( SCREEN_REVERSAL_DOT_THRESHOLD ) ) )
-			const reversalStart = outgoingVertex.and( projectedReversal )
-			const reversalEnd = outgoingVertex.not().and( projectedReversal )
+			const reversalStart = isOutgoing.and( projectedReversal )
+			const reversalEnd = isOutgoing.not().and( projectedReversal )
 			// Endpoint markers are exactly -1/0/1, so a row either keeps or swaps its
 			// raw projected deltas. Selecting (rather than mixing) lets it reuse the
 			// lengths and unit directions measured for the reversal test above,
 			// instead of paying for two more roots and divisions per vertex.
-			const atStart = ( this._needsEndpointMetadata
-				? endpointMarker.lessThan( float( -0.5 ) ).or( reversalStart )
-				: reversalStart ).toVar( 'atStart' )
-			const atEnd = ( this._needsEndpointMetadata
-				? endpointMarker.greaterThan( float( 0.5 ) ).or( reversalEnd )
-				: reversalEnd ).toVar( 'atEnd' )
+			const atStart = ( procedural
+				? procedural.pointIdx.equal( uint( 0 ) ).or( reversalStart )
+				: this._needsEndpointMetadata
+					? endpointMarker.lessThan( float( -0.5 ) ).or( reversalStart )
+					: reversalStart ).toConst( 'atStart' )
+			const atEnd = ( procedural
+				? procedural.pointIdx.equal( uint( this._proceduralOpenSegments ) ).or( reversalEnd )
+				: this._needsEndpointMetadata
+					? endpointMarker.greaterThan( float( 0.5 ) ).or( reversalEnd )
+					: reversalEnd ).toConst( 'atEnd' )
 
-			const w = this.getLineWidth( values.lineWidth, progress, side ).toVar( 'w' )
+			const w = this.getLineWidth( values.lineWidth, progress, side ).toConst( 'w' )
 
 			// Miter offset. |dir1+dir2| = 2·cos(α/2) for interior bend α.
 			// Once a miter would exceed the configured limit, the duplicated join rows
 			// separate toward their owning incident bodies. This leaves a bounded butt
 			// fallback instead of swapping strip sides or manufacturing a miter spike.
-			const delta1Len = atStart.select( delta2RawLen, delta1RawLen ).toVar( 'delta1Len' )
-			const delta2Len = atEnd.select( delta1RawLen, delta2RawLen ).toVar( 'delta2Len' )
+			const valid1Raw = float( hasDelta1 )
+			const valid2Raw = float( hasDelta2 )
+			const atStartF = float( atStart )
+			const atEndF = float( atEnd )
+			const valid1 = mix( valid1Raw, valid2Raw, atStartF )
+			const valid2 = mix( valid2Raw, valid1Raw, atEndF )
 			const dirFallback = vec2( 1, 0 )
-			const dir1Raw = atStart.select( projectedDir2, projectedDir1 ).toVar( 'dir1Raw' )
-			const dir2Raw = atEnd.select( projectedDir1, projectedDir2 ).toVar( 'dir2Raw' )
+			const dir1Raw = mix( projectedDir1, projectedDir2, atStartF ).toConst( 'dir1Raw' )
+			const dir2Raw = mix( projectedDir2, projectedDir1, atEndF ).toConst( 'dir2Raw' )
 			const dir1 = mix(
-				mix( dirFallback, dir2Raw, step( minDirectionLength, delta2Len ) ),
+				mix( dirFallback, dir2Raw, valid2 ),
 				dir1Raw,
-				step( minDirectionLength, delta1Len )
-			).toVar( 'dir1' )
-			const dir2 = mix( dir1, dir2Raw, step( minDirectionLength, delta2Len ) ).toVar( 'dir2' )
-			const dirSum = dir1.add( dir2 ).toVar( 'dirSum' )
-			const dirSumLen = dirSum.length().toVar( 'dirSumLen' )
+				valid1
+			).toConst( 'dir1' )
+			const dir2 = mix( dir1, dir2Raw, valid2 ).toConst( 'dir2' )
+			const dirSum = dir1.add( dir2 ).toConst( 'dirSum' )
+			const dirSumLen = dirSum.length().toConst( 'dirSumLen' )
 
 			const perpRaw = vec2( dirSum.y.negate(), dirSum.x )
-			const bodyDirection = outgoingVertex.select( dir2, dir1 ).toVar( 'bodyDirection' )
-			const perpFallback = vec2( bodyDirection.y.negate(), bodyDirection.x ).toVar( 'perpFallback' )
+			const bodyDirection = mix( dir1, dir2, outWeight ).toConst( 'bodyDirection' )
+			const perpFallback = vec2( bodyDirection.y.negate(), bodyDirection.x ).toConst( 'perpFallback' )
 			const limitBlend = dirSumLen.smoothstep(
 				values._miterThreshold.mul( 0.75 ),
 				values._miterThreshold
-			).toVar( 'limitBlend' )
+			).toConst( 'limitBlend' )
 
-			const safeFinalW = ( foldMode !== 'off' || this.antialias )
-				? max( finalPosition.w.abs(), float( 1e-6 ) )
+			const invSafeFinalW = ( ( foldMode !== 'off' && this.sizeAttenuation ) || this.antialias )
+				? float( 1 ).div( max( finalPosition.w.abs(), float( 1e-6 ) ) )
 				: null
 			let miterBlend = limitBlend
 			let foldState = null
 			let foldReach = null
 			if ( foldMode !== 'off' ) {
+				const rawLen1 = min( rawSq1, float( 1e38 ) ).mul( invDelta1Len )
+				const rawLen2 = min( rawSq2, float( 1e38 ) ).mul( invDelta2Len )
+				const delta1RawLen = foldMode === 'exact' ? rawLen1.toConst( 'delta1RawLen' ) : rawLen1
+				const delta2RawLen = foldMode === 'exact' ? rawLen2.toConst( 'delta2RawLen' ) : rawLen2
+				const delta1Len = mix( delta1RawLen, delta2RawLen, atStartF )
+				const delta2Len = mix( delta2RawLen, delta1RawLen, atEndF )
 				// Every copy of this point (both rows, both sides) must reach the same
 				// joint decision and clip to the same disc, so a `side`-dependent width
 				// hook contributes its wider side: two radii interpolated across the
 				// stroke would notch the arc where the rows meet.
-				const foldWidth = this.widthFn
-					? max( this.getLineWidth( values.lineWidth, progress, float( 1 ) ), this.getLineWidth( values.lineWidth, progress, float( -1 ) ) ).toVar( 'foldWidth' )
+				const usesWideFold = !!( this.widthFn && hookUsesParam( this.widthFn, 2 ) )
+				const foldWidth = usesWideFold
+					? max( this.getLineWidth( values.lineWidth, progress, float( 1 ) ), this.getLineWidth( values.lineWidth, progress, float( -1 ) ) ).toConst( 'foldWidth' )
 					: w
 				const baseHalfWidth = foldWidth.mul( 0.5 )
 				// Device pixels per unit of the aspect-corrected NDC the directions live
@@ -979,40 +1282,48 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 				// `(cameraProjectionMatrix * vec4(0, y, 0, 0)).y` is `cameraProjectionMatrix[1][1] * y`.
 				const projScaleY = cameraProjectionMatrix.element( 1 ).y
 				const pixelsPerNdc = foldMode === 'exact'
-					? values.resolution.y.mul( values.dpr ).mul( 0.5 ).toVar( 'pixelsPerNdc' )
+					? values.resolution.y.mul( values.dpr ).mul( 0.5 ).toConst( 'pixelsPerNdc' )
+					: null
+				const invPixelsPerNdc = foldMode === 'exact'
+					? float( 1 ).div( pixelsPerNdc )
 					: null
 				const foldRadiusPx = foldMode === 'exact'
 					? ( this.sizeAttenuation
-						? projScaleY.mul( baseHalfWidth ).div( safeFinalW ).mul( pixelsPerNdc )
+						? projScaleY.mul( baseHalfWidth ).mul( invSafeFinalW ).mul( pixelsPerNdc )
 						: baseHalfWidth.mul( values.dpr )
-					).toVar( 'foldRadiusPx' )
+					).toConst( 'foldRadiusPx' )
 					: null
 				const baseRadiusNdc = foldMode === 'geometry'
 					? ( this.sizeAttenuation
-						? projScaleY.mul( baseHalfWidth ).div( safeFinalW )
-						: foldWidth.div( values.resolution.y )
-					).toVar( 'baseRadiusNdc' )
-					: foldRadiusPx.div( pixelsPerNdc )
+						? projScaleY.mul( baseHalfWidth ).mul( invSafeFinalW )
+						: foldWidth.mul( invResY )
+					).toConst( 'baseRadiusNdc' )
+					: foldRadiusPx.mul( invPixelsPerNdc )
 
 				// Joints only: open ends stay butt, and a joint near the camera plane
 				// keeps the plain miter path rather than trusting its projection.
-				const interiorPoint = this._needsEndpointMetadata
-					? hasBothDirections.and( endpointMarker.abs().lessThanEqual( float( 0.5 ) ) )
-					: hasBothDirections
+				const interiorPoint = procedural
+					? procedural.pointIdx.greaterThan( uint( 0 ) )
+						.and( procedural.pointIdx.lessThan( uint( this._proceduralOpenSegments ) ) )
+						.and( hasBothDirections )
+					: this._needsEndpointMetadata
+						? hasBothDirections.and( endpointMarker.abs().lessThanEqual( float( 0.5 ) ) )
+						: hasBothDirections
 				const nearestW = min( finalPosition.w, min( prevPos.w, nextPos.w ) )
 				const inFront = cameraProjectionMatrix.element( 3 ).w.greaterThan( float( 0.5 ) )
 					.or( nearestW.greaterThan( cameraNear.mul( 0.5 ) ) )
-				const jointRow = interiorPoint.and( inFront ).toVar( 'foldJointRow' )
+				const jointRow = interiorPoint.and( inFront ).toConst( 'foldJointRow' )
 
 				// A miter pulls the inner vertex back r·tan(θ/2) along both bodies. Once
 				// that passes the shorter adjacent projected segment — a foreshortened
 				// run near a fold — the strip would fold over itself, so split instead.
-				// At an interior joint row (`jointRow`), `tan(θ/2) = sin(θ/2) / cos(θ/2)`
-				// reuses `sinHalfTurn` directly, saving a redundant `sqrt` and division.
+				// Reusing `sinHalfTurnSq = max(0, (1 - rawTurnDot) * 0.5)` inside an
+				// `inverseSqrt` saves both a `sqrt` and a division per vertex.
 				const cosHalfTurn = dirSumLen.mul( 0.5 ).clamp( float( 1e-4 ), float( 1 ) )
-				const sinHalfTurn = float( 1 ).sub( rawTurnDot ).mul( 0.5 ).max( 0 ).sqrt().toVar( 'sinHalfTurn' )
+				const sinHalfTurnSq = float( 1 ).sub( rawTurnDot ).mul( 0.5 ).max( 0 ).toConst( 'sinHalfTurnSq' )
+				const posRadiusNdc = min( max( baseRadiusNdc, float( 0 ) ), float( 1e18 ) )
 				const foldBlend = min( delta1Len, delta2Len ).mul( cosHalfTurn )
-					.div( max( baseRadiusNdc.mul( sinHalfTurn ), float( 1e-9 ) ) )
+					.mul( inverseSqrt( max( posRadiusNdc.mul( posRadiusNdc ).mul( sinHalfTurnSq ), float( 1e-18 ) ) ) )
 					.smoothstep( 0.75, 1 )
 
 				// How the path turns in 3D, from view-space bodies: invariant under
@@ -1044,30 +1355,28 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 				} else {
 					foldMiterBlend = limitBlend.mul( foldBlend )
 				}
-				miterBlend = jointRow.select( foldMiterBlend, limitBlend ).toVar( 'miterBlend' )
+				miterBlend = jointRow.select( foldMiterBlend, limitBlend ).toConst( 'miterBlend' )
 				// 0 keeps both rows on the shared miter; 1 leaves each row butt-ended on
 				// its own body, extended so the two pieces meet in the join. A
 				// projected reversal has no usable miter at all and always splits.
-				const splitWeight = max( float( 1 ).sub( miterBlend ), float( projectedReversal ) ).toVar( 'splitWeight' )
+				const splitWeight = max( float( 1 ).sub( miterBlend ), float( projectedReversal ) ).toConst( 'splitWeight' )
 
 				if ( foldMode === 'geometry' ) {
 					// Split rows overlap past the joint along their own bodies: zero while
 					// mitered, growing with the split to the depth of the round join,
-					// r·sin(θ/2). The two rectangles then always meet at the bisector, so
-					// a fold reads as a convex, slightly faceted cap (corners at most 0.41 r
-					// out) rather than a notched one.
-					const radiusNdc = this.widthFn
+					// r·sin(θ/2). `sqrt(splitWeight * sinHalfTurnSq)` fuses the two roots.
+					const radiusNdc = usesWideFold
 						? ( this.sizeAttenuation
-							? projScaleY.mul( w.mul( 0.5 ) ).div( safeFinalW )
-							: w.div( values.resolution.y ) )
+							? projScaleY.mul( w.mul( 0.5 ) ).mul( invSafeFinalW )
+							: w.mul( invResY ) )
 						: baseRadiusNdc
-					foldReach = { jointRow, radiusNdc, extent: splitWeight.sqrt().mul( sinHalfTurn ) }
+					foldReach = { jointRow, radiusNdc, extent: splitWeight.mul( sinHalfTurnSq ).max( 0 ).sqrt() }
 				} else {
 					// The clip disc only feeds the fragment clip, and a `toVar()` is
 					// emitted whether or not anything reads it, so only this mode builds it.
-					// For unit vectors, |d1 + d2| == sqrt(max(0, 2 + 2 * dot(d1, d2))).
-					const rawDirSumLen = float( 2 ).add( rawTurnDot.mul( 2 ) ).max( 0 ).sqrt()
-					const miterFactor = float( 2 ).div( max( rawDirSumLen, float( 2e-4 ) ) ).toVar( 'miterFactor' )
+					// For unit vectors, 2 / |d1 + d2| == 2 * inverseSqrt(max(4e-8, 2 + 2 * dot(d1, d2))).
+					const sinHalfTurn = sinHalfTurnSq.sqrt().toConst( 'sinHalfTurn' )
+					const miterFactor = float( 2 ).mul( inverseSqrt( max( float( 2 ).add( rawTurnDot.mul( 2 ) ), float( 4e-8 ) ) ) ).toConst( 'miterFactor' )
 					// Clip radius as a multiple of the stroke radius. Smooth folds get the
 					// round silhouette (plus the tolerance); authored corners keep their full
 					// miter up to the limit, then melt continuously to round by twice the
@@ -1078,40 +1387,45 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 						const limit = float( 2 ).div( values._miterThreshold )
 						const melt = smoothstep( limit, limit.mul( 2 ), miterFactor )
 						const authoredFactor = min( miterFactor, limit.sub( limit.sub( 1 ).mul( melt ) ) )
-						clipFactor = mix( roundFactor, authoredFactor, authored ).toVar( 'clipFactor' )
+						clipFactor = mix( roundFactor, authoredFactor, authored ).toConst( 'clipFactor' )
 					} else {
-						clipFactor = roundFactor.toVar( 'clipFactor' )
+						clipFactor = roundFactor.toConst( 'clipFactor' )
 					}
 
 					const split = splitWeight.greaterThan( float( 0 ) )
 					const clipsTip = clipFactor.lessThan( miterFactor.mul( 1 - 1e-3 ) )
-					const foldJoint = jointRow.and( clipsTip.or( split ) ).toVar( 'foldJoint' )
+					const foldJoint = jointRow.and( clipsTip.or( split ) ).toConst( 'foldJoint' )
 					foldState = {
 						pixelsPerNdc,
+						invPixelsPerNdc,
 						miterFactor,
 						sinHalfTurn,
 						radiusPx: foldRadiusPx,
-						endFactor: foldJoint.select( max( clipFactor, float( 1 ) ), float( 0 ) ).toVar( 'foldEndFactor' ),
-						splitRow: foldJoint.and( split ).toVar( 'foldSplitRow' ),
+						bodyLength: isOutgoing.select( delta2RawLen, delta1RawLen ),
+						endFactor: foldJoint.select( max( clipFactor, float( 1 ) ), float( 0 ) ).toConst( 'foldEndFactor' ),
+						splitRow: foldJoint.and( split ).toConst( 'foldSplitRow' ),
 					}
 				}
 			}
 
-			const blendedPerp = perpFallback.mul( float( 1 ).sub( miterBlend ) ).add(
-				perpRaw.mul( miterBlend.div( max( dirSumLen, float( 0.0001 ) ) ) )
-			).toVar( 'blendedPerp' )
-			const blendedPerpLength = blendedPerp.length().toVar( 'blendedPerpLength' )
-			const unitPerp = mix(
-				perpFallback,
-				blendedPerp.div( max( blendedPerpLength, float( 0.0001 ) ) ),
-				step( float( 0.0001 ), blendedPerpLength )
-			).toVar( 'unitPerp' )
+			// Since `dot(perpFallback, perpRaw) = |dirSum|^2 / 2 >= 0` and `miterBlend == 0`
+			// below `1.5e-6`, scaling `perpFallback` by `max(dirSumLen, 1e-4)` preserves the
+			// exact blended direction without dividing by `dirSumLen` first, and guarantees
+			// a strictly non-zero vector (> 1e-6) for a single `inverseSqrt` normalization.
+			const unscaledPerp = perpFallback.mul(
+				float( 1 ).sub( miterBlend ).mul( max( dirSumLen, float( 0.0001 ) ) )
+			).add(
+				perpRaw.mul( miterBlend )
+			).toConst( 'blendedPerp' )
+			const unitPerp = unscaledPerp.mul(
+				inverseSqrt( max( dot( unscaledPerp, unscaledPerp ), float( 1e-20 ) ) )
+			).toConst( 'unitPerp' )
 
 			const miterHalfWidth = mix(
 				w.mul( 0.5 ),
 				w.div( max( dirSumLen, values._miterThreshold ) ),
 				miterBlend
-			).toVar( 'miterHalfWidth' )
+			).toConst( 'miterHalfWidth' )
 
 			if ( receivingShadows ) {
 				const shadowHalfWidth = this.sizeAttenuation ? w.mul( 0.5 ) : float( 0 )
@@ -1128,7 +1442,7 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 			// bisector; a bounded fallback passes the owning body's direction so hooks
 			// follow the same frame as the physical cross-section.
 			if ( this.normalFn ) {
-				const dir = vec2( unitPerp.y, unitPerp.x.negate() ).toVar( 'dir' )
+				const dir = vec2( unitPerp.y, unitPerp.x.negate() ).toConst( 'dir' )
 				normal.assign( this.normalFn( normal, dir, dir1, dir2, progress, side ) )
 			}
 
@@ -1144,9 +1458,11 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 				// `lineWidth` is a full CSS-pixel width. `resolution` is also CSS-sized:
 				// the canvas still uses more physical pixels on high-DPR screens, but
 				// the visible CSS size stays stable instead of being multiplied twice.
-				normal.x.divAssign( aspect )
-				if ( needsVec4Normal ) normal.xy.mulAssign( finalPosition.w.mul( 2 ).div( values.resolution.y ) )
-				else normal.mulAssign( finalPosition.w.mul( 2 ).div( values.resolution.y ) )
+				if ( invAspect ) normal.x.mulAssign( invAspect )
+				else normal.x.divAssign( aspect )
+				const ndcScale = finalPosition.w.mul( 2 ).mul( invResY )
+				if ( needsVec4Normal ) normal.xy.mulAssign( ndcScale )
+				else normal.mulAssign( ndcScale )
 			}
 
 			if ( this.antialias ) {
@@ -1155,11 +1471,11 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 				// marks the *unpadded* edge. The fragment band is then centred on the
 				// real silhouette instead of eaten out of the stroke.
 				const normalXY = needsVec4Normal ? normal.xy : normal
-				const halfNdc = normalXY.div( safeFinalW ).toVar( 'halfNdc' )
+				const halfNdc = normalXY.mul( invSafeFinalW ).toConst( 'halfNdc' )
 				const halfPx = vec2(
 					halfNdc.x.mul( values.resolution.x ),
 					halfNdc.y.mul( values.resolution.y )
-				).mul( float( 0.5 ).mul( values.dpr ) ).length().toVar( 'halfPx' )
+				).mul( float( 0.5 ).mul( values.dpr ) ).length().toConst( 'halfPx' )
 				// The pad rides along the miter bisector, so at a corner only
 				// cos(theta/2) of it lands perpendicular to the stroke. Divide that
 				// back out, bounded by the miter limit — which already bounds how far
@@ -1169,10 +1485,10 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 					float( 1 ),
 					max( dirSumLen.mul( 0.5 ), values._miterThreshold.mul( 0.5 ) ),
 					miterBlend
-				).toVar( 'cosHalfAngle' )
-				const edgePad = float( AA_EDGE_PADDING_PX ).div( max( cosHalfAngle, float( 1e-4 ) ) ).toVar( 'edgePad' )
-				const paddedHalfPx = max( halfPx, float( AA_MINIMUM_HALF_PX ) ).add( edgePad ).toVar( 'paddedHalfPx' )
-				const aaScale = paddedHalfPx.div( max( halfPx, float( 1e-6 ) ) ).toVar( 'aaScale' )
+				).toConst( 'cosHalfAngle' )
+				const edgePad = float( AA_EDGE_PADDING_PX ).div( max( cosHalfAngle, float( 1e-4 ) ) ).toConst( 'edgePad' )
+				const paddedHalfPx = max( halfPx, float( AA_MINIMUM_HALF_PX ) ).add( edgePad ).toConst( 'paddedHalfPx' )
+				const aaScale = paddedHalfPx.div( max( halfPx, float( 1e-6 ) ) ).toConst( 'aaScale' )
 				if ( needsVec4Normal ) normal.xy.mulAssign( aaScale )
 				else normal.mulAssign( aaScale )
 				vAaCoord.assign( side.mul( aaScale ) )
@@ -1188,44 +1504,44 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 			// select, never a multiply — NaN * 0 is still NaN) so `normalFn`,
 			// `sizeAttenuation` and `vertexFn` keep running on the collapsed row.
 			// This matches what the shadow path already does with `bodyVisible`.
-			const bodyLength = outgoingVertex.select( delta2RawLen, delta1RawLen ).toVar( 'bodyLength' )
-			const bodyVisible = bodyLength.greaterThanEqual( minDirectionLength )
+			const bodyVisible = isOutgoing.and( hasDelta2 ).or( isOutgoing.not().and( hasDelta1 ) )
 			const normalOffset = needsVec4Normal ? normal.xy : normal
 			finalPosition.xy.addAssign( bodyVisible.select( normalOffset, vec2( 0 ) ).mul( side ) )
 			if ( foldReach ) {
 				// Geometry mode: split rows overlap past the joint along their own body.
 				// `jointRow` already requires `hasBothDirections`, which implies `bodyVisible`.
 				const { jointRow, radiusNdc, extent } = foldReach
-				const ownBodyDirection = outgoingVertex.select( projectedDir2.negate(), projectedDir1 )
+				const ownBodyDirection = mix( projectedDir1, projectedDir2.negate(), outWeight )
 				const reach = ownBodyDirection.mul( extent.mul( radiusNdc ) )
-				finalPosition.xy.addAssign( jointRow.select( vec2( reach.x.div( aspect ), reach.y ).mul( finalPosition.w ), vec2( 0 ) ) )
+				const reachX = invAspect ? reach.x.mul( invAspect ) : reach.x.div( aspect )
+				finalPosition.xy.addAssign( jointRow.select( vec2( reachX, reach.y ).mul( finalPosition.w ), vec2( 0 ) ) )
 			}
 
 			if ( foldState ) {
-				const { pixelsPerNdc, miterFactor, sinHalfTurn, radiusPx, endFactor, splitRow } = foldState
+				const { pixelsPerNdc, invPixelsPerNdc, miterFactor, sinHalfTurn, radiusPx, bodyLength, endFactor, splitRow } = foldState
 
 				// A split row reaches past the joint along its own body just far enough
 				// to cover its half of the clipped join: min(factor, miter) · r · sin(θ/2).
-				const ownBodyDirection = outgoingVertex.select( projectedDir2.negate(), projectedDir1 )
+				const ownBodyDirection = mix( projectedDir1, projectedDir2.negate(), outWeight )
 				const reachPx = min( endFactor, miterFactor ).mul( radiusPx ).mul( sinHalfTurn ).add( FOLD_EXTENSION_PADDING_PX )
-				const reach = ownBodyDirection.mul( reachPx.div( pixelsPerNdc ) )
-				const reachClip = vec2( reach.x.div( aspect ), reach.y ).mul( finalPosition.w )
+				const reach = ownBodyDirection.mul( reachPx.mul( invPixelsPerNdc ) )
+				const reachX = invAspect ? reach.x.mul( invAspect ) : reach.x.div( aspect )
+				const reachClip = vec2( reachX, reach.y ).mul( finalPosition.w )
 				finalPosition.xy.addAssign( splitRow.select( reachClip, vec2( 0 ) ) )
 
 				// Segment frame of this row's body, in device pixels (y up).
-				const segmentStart = outgoingVertex.select( currentP, prevP ).mul( pixelsPerNdc ).toVar( 'foldSegmentStart' )
-				const segmentLength = bodyLength.mul( pixelsPerNdc ).toVar( 'foldSegmentLength' )
-				const rawAlong = outgoingVertex.select( projectedDir2, projectedDir1 )
-				const along = bodyVisible.select( rawAlong, vec2( 1, 0 ) ).toVar( 'foldAlong' )
+				const segmentStart = isOutgoing.select( currentP, prevP ).mul( pixelsPerNdc ).toConst( 'foldSegmentStart' )
+				const segmentLength = bodyLength.mul( pixelsPerNdc ).toConst( 'foldSegmentLength' )
+				const rawAlong = mix( projectedDir1, projectedDir2, outWeight )
+				const along = bodyVisible.select( rawAlong, vec2( 1, 0 ) ).toConst( 'foldAlong' )
 				const across = vec2( along.y.negate(), along.x )
 				const affine = vec2( finalPosition.x.mul( aspect ), finalPosition.y ).mul( pixelsPerNdc ).sub( segmentStart.mul( finalPosition.w ) )
 				vFoldFrame.assign( vec4( dot( affine, along ), dot( affine, across ), finalPosition.w, segmentLength ) )
 
-				const ownerWeight = outgoingVertex.select( float( 1 ), float( 0 ) )
 				vFoldEnds.assign( vec4(
-					ownerWeight,
-					ownerWeight.mul( endFactor ),
-					float( 1 ).sub( ownerWeight ).mul( endFactor ),
+					outWeight,
+					outWeight.mul( endFactor ),
+					float( 1 ).sub( outWeight ).mul( endFactor ),
 					radiusPx
 				) )
 
@@ -1233,10 +1549,11 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 				// leaves from. Mitered rows already meet on it exactly, and testing it
 				// at the pixel centre there would drop multisamples the row's own
 				// triangle legitimately covers.
-				const bisector = projectedDir1.add( projectedDir2 )
-				const ownSide = outgoingVertex.select( bisector, bisector.negate() )
+				const bisectorSign = outWeight.mul( 2 ).sub( 1 )
+				const ownSide = projectedDir1.add( projectedDir2 ).mul( bisectorSign )
 				const ownNormal = splitRow.select( vec2( dot( ownSide, along ), dot( ownSide, across ) ), vec2( 0 ) )
-				vFoldSplit.assign( outgoingVertex.select( vec4( ownNormal, 0, 0 ), vec4( 0, 0, ownNormal ) ) )
+				const inWeight = float( 1 ).sub( outWeight )
+				vFoldSplit.assign( vec4( ownNormal.mul( outWeight ), ownNormal.mul( inWeight ) ) )
 			}
 
 			// Apply vertex modifier if provided
@@ -1260,8 +1577,10 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 			return positionFinite.select( finalPosition, vec4( 2, 2, 2, 1 ) )
 		} )()
 		let uvCoords = null
-		if ( ( this.map && this.map.value ) || ( this.alphaMap && this.alphaMap.value ) || this.uvFn || this.fragmentColorFn || this.fragmentAlphaFn || this.discardFn ) {
-			uvCoords = uv()
+		if ( readsUV ) {
+			uvCoords = this._usesProceduralUV
+				? vec2( vProgress, float( 0.5 ).sub( fragmentSide.mul( 0.5 ) ) )
+				: uv()
 			if ( values.repeat ) uvCoords = uvCoords.mul( values.repeat )
 			if ( values.mapOffset ) uvCoords = uvCoords.add( values.mapOffset )
 			if ( this.uvFn ) {
@@ -1272,7 +1591,7 @@ class MeshLineNodeMaterial extends MeshBasicNodeMaterial {
 					return coords
 				} )()
 			} else if ( values.repeat || values.mapOffset ) {
-				uvCoords = uvCoords.toVar( 'uvCoords' )
+				uvCoords = uvCoords.toConst( 'uvCoords' )
 			}
 		}
 		// Folded-join coverage: 1 away from any clipped end, the disc's box-filter

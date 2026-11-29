@@ -17,21 +17,22 @@ The rules behind most mistakes:
 ## Docs
 
 - [Agent reference](https://meshline.makio.io/llms-full.txt): everything above in one file, kept in step with the source by tests
-- [Getting Started](https://meshline.makio.io/guide.html): installation, `WebGPURenderer` setup and a first line
-- [MeshLine API](https://meshline.makio.io/meshline.html): every fluent method and option
-- [TSL Hooks](https://meshline.makio.io/hooks.html): shader hooks and their arguments
-- [World-Space Surfaces](https://meshline.makio.io/surface.html): lit roads and ribbons, frames, banking, joins and caps
-- [Helpers and Storage Buffers](https://meshline.makio.io/helpers.html): point generators and `storagePositions`
-- [GPU Picking](https://meshline.makio.io/picking.html): `MeshLinePicker` and `MeshLinePickerHelper`
-- [React Three Fiber](https://meshline.makio.io/react-three-fiber.html): a declarative `<MeshLine>` wrapper to copy
-- [Vue](https://meshline.makio.io/vue.html): a declarative `<MeshLine>` wrapper for Vue 3 and TresJS
-- [Performance](https://meshline.makio.io/performance.html): batching, instancing and vertex-buffer budgets
+- [Getting Started](https://meshline.makio.io/guide): installation, `WebGPURenderer` setup and a first line
+- [MeshLine API](https://meshline.makio.io/meshline): every fluent method and option
+- [TSL Hooks](https://meshline.makio.io/hooks): shader hooks and their arguments
+- [World-Space Surfaces](https://meshline.makio.io/surface): lit roads and ribbons, frames, banking, joins and caps
+- [Helpers and Storage Buffers](https://meshline.makio.io/helpers): point generators and `storagePositions`
+- [GPU Picking](https://meshline.makio.io/picking): `MeshLinePicker` and `MeshLinePickerHelper`
+- [React Three Fiber](https://meshline.makio.io/react-three-fiber): a declarative `<MeshLine>` wrapper to copy
+- [Vue](https://meshline.makio.io/vue): a declarative `<MeshLine>` wrapper for Vue 3 and TresJS
+- [Performance](https://meshline.makio.io/performance): batching, instancing and vertex-buffer budgets
 
 ## Optional
 
-- [MeshLineGeometry](https://meshline.makio.io/meshline-geometry.html): buffer layout, `setPositions` and `setPositionRange`
-- [MeshLineNodeMaterial](https://meshline.makio.io/meshline-material.html): material uniforms and hooks
-- [GPU Culling](https://meshline.makio.io/gpu-culling.html): chunk frustum culling into one indirect draw
-- [Experimental GPU Path](https://meshline.makio.io/gpu-path.html): point-centric WebGPU path with simplification
-- [V2 Benchmarks](https://meshline.makio.io/benchmarks.html): performance diagrams and benchmark results
-- [V2 Migration Guide](https://meshline.makio.io/v2-migration.html): upgrading from v1
+- [MeshLineGeometry](https://meshline.makio.io/meshline-geometry): buffer layout, `setPositions` and `setPositionRange`
+- [MeshLineNodeMaterial](https://meshline.makio.io/meshline-material): material uniforms and hooks
+- [GPU Culling](https://meshline.makio.io/gpu-culling): chunk frustum culling into one indirect draw
+- [Experimental GPU Path](https://meshline.makio.io/gpu-path): point-centric WebGPU path with simplification
+- [MeshLineCompute](https://meshline.makio.io/meshline-compute): curves simulated in WebGPU compute, such as fur, grass and ribbons that spring back to their rest curves
+- [V2 Benchmarks](https://meshline.makio.io/benchmarks): performance diagrams and benchmark results
+- [V2 Migration Guide](https://meshline.makio.io/v2-migration): upgrading from v1

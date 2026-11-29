@@ -40,11 +40,11 @@ export function headingText( value ) {
 		.trim()
 }
 
-// Site path of a page source: 'examples/road.md' -> '/examples/road.html'.
+// Site path of a page source: 'examples/road.md' -> '/examples/road'.
 export function pageUrl( relativePath ) {
 	const path = relativePath.replace( /\\/g, '/' ).replace( /^\/+/, '' )
 	if ( path === 'index.md' ) return '/'
-	return `/${path.replace( /(^|\/)index\.md$/, '$1' ).replace( /\.md$/, '.html' )}`
+	return `/${path.replace( /(^|\/)index\.md$/, '$1' ).replace( /\.md$/, '' )}`
 }
 
 // Lookup key shared by every way of naming a page: '/meshline', 'meshline.md',

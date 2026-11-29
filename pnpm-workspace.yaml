@@ -18,11 +18,13 @@ minimumReleaseAgeExclude:
   - '@humanfs/node@0.16.8'
   - js-yaml@4.3.2
   - source-map-js@1.2.2
+  - vue-tiny-router@1.10.0
 
 overrides:
   # Standalone starters keep copy-pasteable registry ranges while workspace
   # builds always exercise the current package source.
   makio-meshline: link:./src
+  three: github:mrdoob/three.js#dev
   axios@<1.12.0: '>=1.12.0'
   brace-expansion@>=2.0.0 <=2.0.1: '>=2.0.2'
   esbuild@<=0.24.2: '>=0.25.0'

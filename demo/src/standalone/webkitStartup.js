@@ -428,3 +428,90 @@ export function startCompileLanes( device, {
 		},
 	}
 }
+
+/**
+ * Whether `installFreshShaderModules` runs: `?freshmodules=on`. Shopify's BFCM and ultra-msdf run it
+ * by default on WebKit; here it waits for a measurement on Safari.
+ */
+export function useFreshShaderModules( search = globalThis.location?.search ?? '' ) {
+	return new URLSearchParams( search ).get( 'freshmodules' )?.toLowerCase() === 'on'
+}
+
+// What `installFreshShaderModules` hands out for a module: the descriptor, copied. Its tag is a
+// module's, so the startup helpers that copy pipeline descriptors keep it as they keep modules.
+class FreshShaderModule {
+	constructor( descriptor, make ) {
+		this.label = descriptor.label ?? ''
+		this._make = make
+	}
+
+	get [Symbol.toStringTag]() {
+		return 'GPUShaderModule'
+	}
+
+	getCompilationInfo() {
+		return this._make().getCompilationInfo()
+	}
+}
+
+const FRESH_MODULES = new WeakMap()
+
+/**
+ * Shader modules that live only as long as the call that compiles a pipeline from them: a WebKit GPU
+ * process keeps the intermediate IR of every live module, and three keeps every module it makes.
+ * `device.createShaderModule()` returns a stand-in holding a copy of the descriptor (three refills
+ * one for every module), and each `create*Pipeline[Async]()` call gets a native module in its place,
+ * which nothing keeps afterwards. Install it under every other wrapper of the device (compile lanes,
+ * the module cache, shared compiles), so that they see the stand-ins, and keep it: pipelines made
+ * later still get stand-ins three made before. Returns `{ count }`, the native modules made.
+ */
+export function installFreshShaderModules( device, enabled = useFreshShaderModules() ) {
+	if ( !enabled || typeof device?.createShaderModule !== 'function' ) return { count: 0 }
+	const existing = FRESH_MODULES.get( device )
+	if ( existing ) return existing
+
+	const originals = {}
+	for ( const name of ['createShaderModule', 'createRenderPipeline', 'createRenderPipelineAsync', 'createComputePipeline', 'createComputePipelineAsync'] ) {
+		if ( typeof device[name] === 'function' ) originals[name] = device[name]
+	}
+	const descriptors = new WeakMap()
+	const handle = { count: 0 }
+	const make = descriptor => {
+		handle.count++
+		return originals.createShaderModule.call( device, descriptor )
+	}
+	// A stage's stand-in swapped for a native module, one per stand-in in a call.
+	const swap = ( stage, made ) => {
+		const descriptor = stage?.module && descriptors.get( stage.module )
+		if ( !descriptor ) return stage
+		if ( !made.has( descriptor ) ) made.set( descriptor, make( descriptor ) )
+		return { ...stage, module: made.get( descriptor ) }
+	}
+
+	device.createShaderModule = function ( descriptor ) {
+		if ( typeof descriptor?.code !== 'string' ) return originals.createShaderModule.call( device, descriptor )
+		const copy = { ...descriptor }
+		const module = new FreshShaderModule( copy, () => make( copy ) )
+		descriptors.set( module, copy )
+		return module
+	}
+	for ( const name of ['createRenderPipeline', 'createRenderPipelineAsync'] ) {
+		if ( !originals[name] ) continue
+		device[name] = function ( descriptor ) {
+			const made = new Map()
+			const vertex = swap( descriptor?.vertex, made )
+			const fragment = swap( descriptor?.fragment, made )
+			return originals[name].call( device, made.size ? { ...descriptor, vertex, fragment } : descriptor )
+		}
+	}
+	for ( const name of ['createComputePipeline', 'createComputePipelineAsync'] ) {
+		if ( !originals[name] ) continue
+		device[name] = function ( descriptor ) {
+			const made = new Map()
+			const compute = swap( descriptor?.compute, made )
+			return originals[name].call( device, made.size ? { ...descriptor, compute } : descriptor )
+		}
+	}
+	FRESH_MODULES.set( device, handle )
+	return handle
+}

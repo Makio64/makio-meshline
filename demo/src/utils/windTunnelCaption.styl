@@ -1,0 +1,50 @@
+.TunnelCaption
+	position fixed
+	left calc(18px + var(--sail, 0px))
+	bottom calc(18px + var(--saib, 0px))
+	z-index 20
+	box-sizing border-box
+	display inline-flex
+	align-items center
+	gap 9px
+	min-height 40px
+	padding 4px 16px
+	border 1px solid rgba(255, 255, 255, .1)
+	border-radius 999px
+	background rgba(8, 9, 12, .7)
+	box-shadow 0 12px 30px rgba(0, 0, 0, .28)
+	backdrop-filter blur(14px)
+	-webkit-backdrop-filter blur(14px)
+	color rgba(244, 245, 247, .72)
+	font 600 10px/1.25 'Inter', system-ui, -apple-system, sans-serif
+	font-variant-numeric tabular-nums
+	letter-spacing .06em
+	text-transform uppercase
+	white-space nowrap
+	pointer-events none
+	user-select none
+	transition opacity .3s ease, transform .3s ease
+	i
+		width 132px
+		height 6px
+		border-radius 999px
+	strong
+		margin-left 5px
+		padding-left 13px
+		border-left 1px solid rgba(255, 255, 255, .12)
+		color #f8fafc
+		font-weight 650
+	&.is-hidden
+		opacity 0
+		transform translateY(4px)
+	@media (max-width 720px)
+		left calc(12px + var(--sail, 0px))
+		bottom calc(64px + var(--saib, 0px))
+		min-height 35px
+		padding 4px 12px
+		gap 7px
+		font-size 9px
+		i
+			width 84px
+	@media (prefers-reduced-motion reduce)
+		transition none

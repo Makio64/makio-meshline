@@ -37,7 +37,200 @@ const UINT32_MAX = 0xffffffff
 // faster cooperatively, while 96-index chunks ran 3-5x slower that way;
 // discrete GPUs penalise the uncoalesced serial copy more.
 const COPY_WORKGROUP_SIZE = 64
+const CULL_WORKGROUP_SIZE = 64
 const COOPERATIVE_COPY_MIN_INDICES = 256
+const UNIFORM_BYTE_LENGTH = 112
+const BUFFER_USAGE_COPY_DST = 0x0008
+const BUFFER_USAGE_UNIFORM = 0x0040
+const BUFFER_USAGE_STORAGE = 0x0080
+const SHADER_STAGE_COMPUTE = 0x0004
+const ATTR_TYPE_INDEX = 2
+const ATTR_TYPE_STORAGE = 3
+const ATTR_TYPE_INDIRECT = 4
+
+const CULL_WGSL = /* wgsl */`
+struct CullUniforms {
+	counts: vec4<u32>,
+	planes: array<vec4<f32>, 6>,
+}
+
+@group(0) @binding(0) var<uniform> u: CullUniforms;
+@group(0) @binding(1) var<storage, read_write> indirect: array<atomic<u32>>;
+@group(0) @binding(2) var<storage, read> bounds: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> chunks: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> visibility: array<u32>;
+@group(0) @binding(5) var<storage, read> sourceIndices: array<u32>;
+@group(0) @binding(6) var<storage, read_write> outputIndices: array<u32>;
+@group(0) @binding(7) var<storage, read_write> offsets: array<u32>;
+
+fn isChunkVisible(idx: u32) -> bool {
+	let b = idx << 1u;
+	let center = bounds[b];
+	let extent = bounds[b + 1u];
+	for (var p = 0u; p < 6u; p = p + 1u) {
+		let plane = u.planes[p];
+		if (!(dot(plane, center) + dot(abs(plane.xyz), extent.xyz) + extent.w >= 0.0)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+@compute @workgroup_size(1)
+fn reset() {
+	atomicStore(&indirect[0], 0u);
+	atomicStore(&indirect[1], u.counts.z);
+	atomicStore(&indirect[2], 0u);
+	atomicStore(&indirect[3], 0u);
+	atomicStore(&indirect[4], 0u);
+}
+
+@compute @workgroup_size(${CULL_WORKGROUP_SIZE})
+fn cull_inline(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let idx = gid.x;
+	if (idx >= u.counts.x) { return; }
+	let visible = isChunkVisible(idx);
+	visibility[idx] = select(0u, 1u, visible);
+	if (visible) {
+		let chunk = chunks[idx];
+		let count = min(chunk.y, u.counts.y - chunk.x);
+		let outStart = atomicAdd(&indirect[0], count);
+		let srcStart = chunk.x;
+		for (var i = 0u; i < count; i = i + 1u) {
+			outputIndices[outStart + i] = sourceIndices[srcStart + i];
+		}
+	}
+}
+
+@compute @workgroup_size(${CULL_WORKGROUP_SIZE})
+fn cull_reserve(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let idx = gid.x;
+	if (idx >= u.counts.x) { return; }
+	let visible = isChunkVisible(idx);
+	visibility[idx] = select(0u, 1u, visible);
+	if (visible) {
+		let chunk = chunks[idx];
+		let count = min(chunk.y, u.counts.y - chunk.x);
+		offsets[idx] = atomicAdd(&indirect[0], count);
+	} else {
+		offsets[idx] = 0xffffffffu;
+	}
+}
+
+@compute @workgroup_size(${COPY_WORKGROUP_SIZE})
+fn copy_coop(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let chunkIndex = gid.x >> 6u;
+	if (chunkIndex >= u.counts.x) { return; }
+	let outStart = offsets[chunkIndex];
+	if (outStart == 0xffffffffu) { return; }
+	let chunk = chunks[chunkIndex];
+	let srcStart = chunk.x;
+	let count = min(chunk.y, u.counts.y - srcStart);
+	let lane = gid.x & 63u;
+	for (var i = lane; i < count; i = i + ${COPY_WORKGROUP_SIZE}u) {
+		outputIndices[outStart + i] = sourceIndices[srcStart + i];
+	}
+}
+`
+
+const cullDeviceCache = new WeakMap()
+const CULL_LAYOUT_TYPES = [
+	'uniform',
+	'storage',
+	'read-only-storage',
+	'read-only-storage',
+	'storage',
+	'read-only-storage',
+	'storage',
+	'storage',
+]
+
+const ensureCullDeviceState = device => {
+	let state = cullDeviceCache.get( device )
+	if ( state ) return state
+	const bindGroupLayout = device.createBindGroupLayout( {
+		label: 'meshline-cull-bgl',
+		entries: CULL_LAYOUT_TYPES.map( ( type, binding ) => ( {
+			binding,
+			visibility: SHADER_STAGE_COMPUTE,
+			buffer: { type },
+		} ) ),
+	} )
+	const pipelineLayout = device.createPipelineLayout( {
+		label: 'meshline-cull-layout',
+		bindGroupLayouts: [bindGroupLayout],
+	} )
+	const module = device.createShaderModule( {
+		label: 'meshline-cull-shader',
+		code: CULL_WGSL,
+	} )
+	const dummyOffsetBuffer = device.createBuffer( {
+		label: 'meshline-cull-dummy-offset',
+		size: 4,
+		usage: BUFFER_USAGE_STORAGE,
+	} )
+	state = {
+		bindGroupLayout,
+		pipelineLayout,
+		module,
+		dummyOffsetBuffer,
+		pipelines: null,
+		promise: null,
+	}
+	cullDeviceCache.set( device, state )
+	return state
+}
+
+const warmCullDevicePipelines = device => {
+	if ( !isObject( device ) || typeof device.createShaderModule !== 'function' ) return null
+	const state = ensureCullDeviceState( device )
+	if ( state.pipelines ) return Promise.resolve( state.pipelines )
+	if ( state.promise ) return state.promise
+	if ( typeof device.createComputePipelineAsync !== 'function' ) return null
+	const { pipelineLayout, module } = state
+	const compile = entryPoint => device.createComputePipelineAsync( {
+		label: `meshline-${entryPoint}`,
+		layout: pipelineLayout,
+		compute: { module, entryPoint },
+	} )
+	state.promise = Promise.all( [
+		compile( 'reset' ),
+		compile( 'cull_inline' ),
+		compile( 'cull_reserve' ),
+		compile( 'copy_coop' ),
+	] ).then( ( [reset, cullInline, cullReserve, copyCoop] ) => {
+		state.pipelines ??= { reset, cullInline, cullReserve, copyCoop }
+		return state.pipelines
+	} ).catch( () => {
+		state.promise = null
+		return null
+	} )
+	return state.promise
+}
+
+const getCullDevicePipelinesSync = device => {
+	const state = ensureCullDeviceState( device )
+	if ( state.pipelines ) return state.pipelines
+	const { pipelineLayout, module } = state
+	const compile = entryPoint => device.createComputePipeline( {
+		label: `meshline-${entryPoint}`,
+		layout: pipelineLayout,
+		compute: { module, entryPoint },
+	} )
+	state.pipelines = {
+		reset: compile( 'reset' ),
+		cullInline: compile( 'cull_inline' ),
+		cullReserve: compile( 'cull_reserve' ),
+		copyCoop: compile( 'copy_coop' ),
+	}
+	return state.pipelines
+}
+
+const getCullDevicePipelinesAsync = async device => {
+	const warmed = warmCullDevicePipelines( device )
+	const pipelines = warmed ? await warmed : null
+	return pipelines ?? getCullDevicePipelinesSync( device )
+}
 
 const systems = new WeakMap()
 const attachedLines = new WeakMap()
@@ -319,6 +512,33 @@ const writeChunkBounds = ( target, chunks, indexArray, position, object, boundsO
 			maxX = entry[3]
 			maxY = entry[4]
 			maxZ = entry[5]
+		} else if ( directArray && position._meshLineQuadReplicaVersion === position.version && ( posCount & 3 ) === 0 ) {
+			let prevBase0 = -1
+			let prevBase1 = -1
+			let prevBase2 = -1
+			let prevBase3 = -1
+			const end = indexStart + indexCount
+			for ( let i = indexStart; i < end; i++ ) {
+				const vertex = indexArray[i]
+				if ( vertex >= posCount ) return false
+				const baseVertex = vertex - ( vertex & 3 )
+				if ( baseVertex === prevBase0 || baseVertex === prevBase1 || baseVertex === prevBase2 || baseVertex === prevBase3 ) continue
+				prevBase3 = prevBase2
+				prevBase2 = prevBase1
+				prevBase1 = prevBase0
+				prevBase0 = baseVertex
+				const vOffset = baseVertex * stride
+				const x = directArray[vOffset]
+				const y = directArray[vOffset + 1]
+				const z = directArray[vOffset + 2]
+				if ( !( x - x === 0 && y - y === 0 && z - z === 0 ) ) return false
+				if ( x < minX ) minX = x
+				if ( y < minY ) minY = y
+				if ( z < minZ ) minZ = z
+				if ( x > maxX ) maxX = x
+				if ( y > maxY ) maxY = y
+				if ( z > maxZ ) maxZ = z
+			}
 		} else if ( directArray ) {
 			let prevVertex0 = -1
 			let prevVertex1 = -1
@@ -553,6 +773,13 @@ class MeshLineCullingHandle {
 				worldPadding
 			) ) return this._fail( 'chunk bounds are invalid' )
 
+			let largestChunk = 0
+			for ( let i = 0; i < chunks.length; i++ ) {
+				const count = chunks[i][1]
+				if ( count > largestChunk ) largestChunk = count
+			}
+			const cooperativeCopy = largestChunk >= COOPERATIVE_COPY_MIN_INDICES
+
 			const sourceAttribute = new StorageBufferAttribute( source, 1, Uint32Array )
 			const outputAttribute = new StorageBufferAttribute( source.slice(), 1, Uint32Array )
 			const chunkAttribute = new StorageBufferAttribute( createChunkInfo( chunks ), 4, Uint32Array )
@@ -562,6 +789,12 @@ class MeshLineCullingHandle {
 			const indirectArray = new Uint32Array( [index.count, instanceCount, 0, 0, 0] )
 			const indirectAttribute = new IndirectStorageBufferAttribute( indirectArray, 1 )
 			const planes = Array.from( { length: 6 }, () => new Vector4() )
+			const uniformStaging = new ArrayBuffer( UNIFORM_BYTE_LENGTH )
+			const uniformCounts = new Uint32Array( uniformStaging, 0, 4 )
+			const uniformPlanes = new Float32Array( uniformStaging, 16, 24 )
+			uniformCounts[0] = chunks.length
+			uniformCounts[1] = index.count
+			uniformCounts[2] = instanceCount
 
 			this.geometry = geometry
 			this.originalIndex = index
@@ -573,21 +806,45 @@ class MeshLineCullingHandle {
 			this.positionVersion = position.version
 			this.chunkCount = chunks.length
 			this.indexCount = index.count
-			this._resources = {
+			const resources = {
 				bounds,
 				boundsAttribute,
 				chunkAttribute,
 				chunks,
+				cooperativeCopy,
 				indirectAttribute,
 				localPadding,
 				offsetAttribute,
 				outputAttribute,
 				planes,
 				sourceAttribute,
+				uniformCounts,
+				uniformPlanes,
+				uniformStaging,
 				visibilityAttribute,
 				worldPadding,
+				_bindGroup: null,
+				_boundBuffers: null,
+				_tslNodes: null,
+				_uniformBuffer: null,
+				_uniformDevice: null,
 			}
-			this._createComputeNodes()
+			Object.defineProperties( resources, {
+				resetNode: {
+					configurable: true,
+					get: () => this._ensureComputeNodes().resetNode,
+				},
+				cullNode: {
+					configurable: true,
+					get: () => this._ensureComputeNodes().cullNode,
+				},
+				copyNode: {
+					configurable: true,
+					get: () => this._ensureComputeNodes().copyNode,
+				},
+			} )
+			this._resources = resources
+			warmCullDevicePipelines( this.system.renderer?.backend?.device )
 			this._installObjectHooks()
 			this._enforceFrustumPolicy()
 			this.reason = this.system.isNativeWebGPU ? 'waiting for INDEX|STORAGE warm-up' : this.system.backendReason
@@ -598,19 +855,21 @@ class MeshLineCullingHandle {
 		}
 	}
 
-	_createComputeNodes() {
+	_ensureComputeNodes() {
 		const resources = this._resources
+		if ( resources._tslNodes ) return resources._tslNodes
+		const { cooperativeCopy } = resources
 		const sourceBuffer = storage( resources.sourceAttribute, 'uint', this.indexCount ).toReadOnly()
 		const outputBuffer = storage( resources.outputAttribute, 'uint', this.indexCount )
 		const chunkBuffer = storage( resources.chunkAttribute, 'uvec4', this.chunkCount ).toReadOnly()
 		const boundsBuffer = storage( resources.boundsAttribute, 'vec4', this.chunkCount * 2 ).toReadOnly()
 		const visibilityBuffer = storage( resources.visibilityAttribute, 'uint', this.chunkCount )
-		const offsetBuffer = storage( resources.offsetAttribute, 'uint', this.chunkCount )
+		const offsetBuffer = cooperativeCopy ? storage( resources.offsetAttribute, 'uint', this.chunkCount ) : null
 		const indirectBuffer = storage( resources.indirectAttribute, 'uint', INDIRECT_WORDS ).toAtomic()
 		const planeBuffer = uniformArray( resources.planes, 'vec4' )
 		const instanceCount = this.instanceCount
 
-		resources.resetNode = Fn( () => {
+		const resetNode = Fn( () => {
 			If( instanceIndex.equal( uint( 0 ) ), () => {
 				atomicStore( indirectBuffer.element( uint( 0 ) ), uint( 0 ) )
 				atomicStore( indirectBuffer.element( uint( 1 ) ), uint( instanceCount ) )
@@ -621,17 +880,11 @@ class MeshLineCullingHandle {
 		} )().compute( 1 )
 
 		const chunkIndexCount = chunk => min( chunk.y, uint( this.indexCount ).sub( chunk.x ) )
-		let largestChunk = 0
-		for ( let i = 0; i < resources.chunks.length; i++ ) {
-			const count = resources.chunks[i][1]
-			if ( count > largestChunk ) largestChunk = count
-		}
-		const cooperativeCopy = largestChunk >= COOPERATIVE_COPY_MIN_INDICES
 
 		// Pass 1, one thread per chunk: test the AABB and reserve the chunk's
 		// output range. For large chunks the copy is left to pass 2, where it
 		// coalesces instead of each thread walking its own far-off range.
-		resources.cullNode = Fn( () => {
+		const cullNode = Fn( () => {
 			If( instanceIndex.lessThan( uint( this.chunkCount ) ), () => {
 				const boundsIndex = instanceIndex.shiftLeft( uint( 1 ) ).toVar()
 				const center = boundsBuffer.element( boundsIndex )
@@ -664,35 +917,123 @@ class MeshLineCullingHandle {
 			} )
 		} )().compute( this.chunkCount )
 
-		if ( !cooperativeCopy ) {
-			resources.copyNode = null
-			return
-		}
+		let copyNode = null
+		if ( cooperativeCopy ) {
+			const offsetReadBuffer = storage( resources.offsetAttribute, 'uint', this.chunkCount ).toReadOnly()
 
-		const offsetReadBuffer = storage( resources.offsetAttribute, 'uint', this.chunkCount ).toReadOnly()
-
-		// Pass 2, one workgroup per chunk: lanes stride through the reserved range
-		// together, so every step reads and writes one contiguous block.
-		resources.copyNode = Fn( () => {
-			const chunkIndex = instanceIndex.shiftRight( uint( 6 ) ).toVar()
-			If( chunkIndex.lessThan( uint( this.chunkCount ) ), () => {
-				const outputStart = offsetReadBuffer.element( chunkIndex ).toVar()
-				If( outputStart.notEqual( uint( UINT32_MAX ) ), () => {
-					const chunk = chunkBuffer.element( chunkIndex )
-					const sourceStart = chunk.x.toVar()
-					const lane = instanceIndex.bitAnd( uint( COPY_WORKGROUP_SIZE - 1 ) )
-					Loop( {
-						start: lane,
-						end: chunkIndexCount( chunk ),
-						type: 'uint',
-						condition: '<',
-						update: COPY_WORKGROUP_SIZE,
-					}, ( { i } ) => {
-						outputBuffer.element( outputStart.add( i ) ).assign( sourceBuffer.element( sourceStart.add( i ) ) )
+			// Pass 2, one workgroup per chunk: lanes stride through the reserved range
+			// together, so every step reads and writes one contiguous block.
+			copyNode = Fn( () => {
+				const chunkIndex = instanceIndex.shiftRight( uint( 6 ) ).toVar()
+				If( chunkIndex.lessThan( uint( this.chunkCount ) ), () => {
+					const outputStart = offsetReadBuffer.element( chunkIndex ).toVar()
+					If( outputStart.notEqual( uint( UINT32_MAX ) ), () => {
+						const chunk = chunkBuffer.element( chunkIndex )
+						const sourceStart = chunk.x.toVar()
+						const lane = instanceIndex.bitAnd( uint( COPY_WORKGROUP_SIZE - 1 ) )
+						Loop( {
+							start: lane,
+							end: chunkIndexCount( chunk ),
+							type: 'uint',
+							condition: '<',
+							update: COPY_WORKGROUP_SIZE,
+						}, ( { i } ) => {
+							outputBuffer.element( outputStart.add( i ) ).assign( sourceBuffer.element( sourceStart.add( i ) ) )
+						} )
 					} )
 				} )
+			} )().compute( this.chunkCount * COPY_WORKGROUP_SIZE, [COPY_WORKGROUP_SIZE] )
+		}
+
+		resources._tslNodes = { resetNode, cullNode, copyNode }
+		return resources._tslNodes
+	}
+
+	_prepareRawBindGroup( renderer, deviceState ) {
+		const resources = this._resources
+		const backend = renderer.backend
+		const device = backend.device
+		const attributes = renderer._attributes
+
+		attributes.update( resources.indirectAttribute, ATTR_TYPE_INDIRECT )
+		attributes.update( resources.outputAttribute, ATTR_TYPE_INDEX )
+		attributes.update( resources.boundsAttribute, ATTR_TYPE_STORAGE )
+		attributes.update( resources.chunkAttribute, ATTR_TYPE_STORAGE )
+		attributes.update( resources.visibilityAttribute, ATTR_TYPE_STORAGE )
+		attributes.update( resources.sourceAttribute, ATTR_TYPE_STORAGE )
+		if ( resources.cooperativeCopy ) attributes.update( resources.offsetAttribute, ATTR_TYPE_STORAGE )
+
+		const indirectBuf = backend.get( resources.indirectAttribute )?.buffer
+		const boundsBuf = backend.get( resources.boundsAttribute )?.buffer
+		const chunkBuf = backend.get( resources.chunkAttribute )?.buffer
+		const visibilityBuf = backend.get( resources.visibilityAttribute )?.buffer
+		const sourceBuf = backend.get( resources.sourceAttribute )?.buffer
+		const outputBuf = backend.get( resources.outputAttribute )?.buffer
+		const offsetBuf = resources.cooperativeCopy
+			? backend.get( resources.offsetAttribute )?.buffer
+			: deviceState.dummyOffsetBuffer
+		if ( !indirectBuf || !boundsBuf || !chunkBuf || !visibilityBuf || !sourceBuf || !outputBuf || !offsetBuf ) {
+			return null
+		}
+
+		if ( resources._uniformDevice !== device || !resources._uniformBuffer ) {
+			resources._uniformBuffer?.destroy?.()
+			resources._uniformBuffer = device.createBuffer( {
+				label: 'meshline-cull-uniforms',
+				size: UNIFORM_BYTE_LENGTH,
+				usage: BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST,
 			} )
-		} )().compute( this.chunkCount * COPY_WORKGROUP_SIZE, [COPY_WORKGROUP_SIZE] )
+			resources._uniformDevice = device
+			resources._bindGroup = null
+		}
+
+		const uniformPlanes = resources.uniformPlanes
+		const planes = resources.planes
+		for ( let i = 0; i < 6; i++ ) {
+			const plane = planes[i]
+			const base = i * 4
+			uniformPlanes[base] = plane.x
+			uniformPlanes[base + 1] = plane.y
+			uniformPlanes[base + 2] = plane.z
+			uniformPlanes[base + 3] = plane.w
+		}
+		device.queue.writeBuffer( resources._uniformBuffer, 0, resources.uniformStaging )
+
+		const prev = resources._boundBuffers
+		if (
+			!resources._bindGroup ||
+			!prev ||
+			prev[0] !== resources._uniformBuffer ||
+			prev[1] !== indirectBuf ||
+			prev[2] !== boundsBuf ||
+			prev[3] !== chunkBuf ||
+			prev[4] !== visibilityBuf ||
+			prev[5] !== sourceBuf ||
+			prev[6] !== outputBuf ||
+			prev[7] !== offsetBuf
+		) {
+			const nextBuffers = [
+				resources._uniformBuffer,
+				indirectBuf,
+				boundsBuf,
+				chunkBuf,
+				visibilityBuf,
+				sourceBuf,
+				outputBuf,
+				offsetBuf,
+			]
+			resources._bindGroup = device.createBindGroup( {
+				label: 'meshline-cull-bg',
+				layout: deviceState.bindGroupLayout,
+				entries: nextBuffers.map( ( buffer, binding ) => ( {
+					binding,
+					resource: { buffer },
+				} ) ),
+			} )
+			resources._boundBuffers = nextBuffers
+		}
+
+		return resources._bindGroup
 	}
 
 	/**
@@ -847,12 +1188,14 @@ class MeshLineCullingHandle {
 				// The source attribute may have been edited in place after refresh().
 				// Synchronize its CPU copy before the first INDEX|STORAGE warm-up draw.
 				if ( !this._syncDynamicData() ) return
+				const warmed = warmCullDevicePipelines( renderer?.backend?.device )
 				const compilingAsync = Array.isArray( renderer?._compilationPromises )
 				if ( compilingAsync ) {
+					if ( warmed ) renderer._compilationPromises.push( warmed )
 					if ( typeof renderer?._attributes?.update === 'function' ) {
 						// AttributeType.INDEX = 2, AttributeType.INDIRECT = 4
-						renderer._attributes.update( this._resources.outputAttribute, 2 )
-						renderer._attributes.update( this._resources.indirectAttribute, 4 )
+						renderer._attributes.update( this._resources.outputAttribute, ATTR_TYPE_INDEX )
+						renderer._attributes.update( this._resources.indirectAttribute, ATTR_TYPE_INDIRECT )
 						snapshot.warming = true
 					}
 					return
@@ -1035,9 +1378,17 @@ class MeshLineCullingHandle {
 	_disposeResources() {
 		const resources = this._resources
 		if ( !resources ) return
-		resources.resetNode?.dispose?.()
-		resources.cullNode?.dispose?.()
-		resources.copyNode?.dispose?.()
+		if ( resources._tslNodes ) {
+			resources._tslNodes.resetNode?.dispose?.()
+			resources._tslNodes.cullNode?.dispose?.()
+			resources._tslNodes.copyNode?.dispose?.()
+			resources._tslNodes = null
+		}
+		resources._uniformBuffer?.destroy?.()
+		resources._uniformBuffer = null
+		resources._uniformDevice = null
+		resources._bindGroup = null
+		resources._boundBuffers = null
 		for ( const resource of Object.values( resources ) ) {
 			if ( resource?.isStorageBufferAttribute === true ) releaseStorageAttribute( this.system?.renderer, resource )
 		}
@@ -1092,6 +1443,11 @@ export class MeshLineCullingSystem {
 		return new MeshLineCullingSystem( renderer, scene, options )
 	}
 
+	static preparePipelines( rendererOrDevice ) {
+		const device = rendererOrDevice?.backend?.device ?? rendererOrDevice
+		return warmCullDevicePipelines( device )
+	}
+
 	constructor( renderer, scene, options = {} ) {
 		this.renderer = renderer
 		this.scene = scene
@@ -1126,6 +1482,7 @@ export class MeshLineCullingSystem {
 			this._sceneRenderDepth = 0
 			this._depthResetQueued = false
 		}
+		warmCullDevicePipelines( renderer?.backend?.device )
 		this._installSceneHooks()
 	}
 
@@ -1230,16 +1587,22 @@ export class MeshLineCullingSystem {
 			if ( typeof this.renderer?.init === 'function' && this.renderer?._initialized === false ) {
 				await this.renderer.init()
 			}
+			const cullWarmup = warmCullDevicePipelines( this.renderer?.backend?.device )
 			if ( typeof this.renderer?.compileAsync === 'function' && this.scene && camera?.isCamera ) {
-				await this.renderer.compileAsync( this.scene, camera )
+				await Promise.all( [
+					this.renderer.compileAsync( this.scene, camera ),
+					cullWarmup,
+				] )
+			} else if ( cullWarmup ) {
+				await cullWarmup
 			}
 			for ( const handle of this._handles ) {
 				if ( typeof handle.line?.ensureBuilt === 'function' ) handle.line.ensureBuilt()
 				if ( !handle.enabled || handle.warmedUp ) continue
 				if ( !handle._syncDynamicData() ) continue
 				if ( typeof this.renderer?._attributes?.update === 'function' ) {
-					this.renderer._attributes.update( handle._resources.outputAttribute, 2 )
-					this.renderer._attributes.update( handle._resources.indirectAttribute, 4 )
+					this.renderer._attributes.update( handle._resources.outputAttribute, ATTR_TYPE_INDEX )
+					this.renderer._attributes.update( handle._resources.indirectAttribute, ATTR_TYPE_INDIRECT )
 					handle.warmedUp = true
 					handle._warmBackend = this.renderer?.backend ?? null
 					handle._warmDevice = this.renderer?.backend?.device ?? null
@@ -1270,6 +1633,21 @@ export class MeshLineCullingSystem {
 			if ( typeof this.renderer?.init === 'function' && this.renderer?._initialized === false ) {
 				await this.renderer.init()
 			}
+			if ( this._canUseRawCompute() ) {
+				const pass = this._prepareUpdatePass( camera, true )
+				if ( typeof pass === 'boolean' ) return pass
+				const pipelines = await getCullDevicePipelinesAsync( this.renderer.backend.device )
+				if ( this._dispatchRawCompute( pass.preparedHandles, pipelines ) ) {
+					return this._commitPreparedPass( camera, pass.preparedHandles )
+				}
+				const fallbackNodes = this._collectComputeNodes( pass.preparedHandles )
+				if ( typeof this.renderer?.computeAsync === 'function' ) {
+					await this.renderer.computeAsync( fallbackNodes )
+				} else {
+					this.renderer.compute( fallbackNodes )
+				}
+				return this._commitPreparedPass( camera, pass.preparedHandles )
+			}
 			if ( typeof this.renderer?.computeAsync !== 'function' ) {
 				return this._updateSync( camera )
 			}
@@ -1283,7 +1661,91 @@ export class MeshLineCullingSystem {
 		}
 	}
 
-	_prepareUpdatePass( camera ) {
+	_canUseRawCompute() {
+		const renderer = this.renderer
+		const backend = renderer?.backend
+		const device = backend?.device
+		return !!(
+			this.isNativeWebGPU &&
+			renderer?._initialized !== false &&
+			!backend?.trackTimestamp &&
+			typeof device?.createShaderModule === 'function' &&
+			typeof device?.createComputePipeline === 'function' &&
+			typeof device?.createBindGroupLayout === 'function' &&
+			typeof device?.createPipelineLayout === 'function' &&
+			typeof device?.createBindGroup === 'function' &&
+			typeof device?.createBuffer === 'function' &&
+			typeof device?.createCommandEncoder === 'function' &&
+			typeof device?.queue?.writeBuffer === 'function' &&
+			typeof device?.queue?.submit === 'function' &&
+			typeof backend?.get === 'function' &&
+			typeof renderer?._attributes?.update === 'function'
+		)
+	}
+
+	_collectComputeNodes( preparedHandles ) {
+		const computeNodes = this._computeNodes
+		computeNodes.length = 0
+		for ( const handle of preparedHandles ) {
+			computeNodes.push( handle._resources.resetNode, handle._resources.cullNode )
+			if ( handle._resources.copyNode ) computeNodes.push( handle._resources.copyNode )
+		}
+		return computeNodes
+	}
+
+	_dispatchRawCompute( preparedHandles, pipelines ) {
+		const renderer = this.renderer
+		const device = renderer.backend.device
+		const deviceState = ensureCullDeviceState( device )
+		const bindGroups = []
+		for ( let i = 0; i < preparedHandles.length; i++ ) {
+			const bindGroup = preparedHandles[i]._prepareRawBindGroup( renderer, deviceState )
+			if ( !bindGroup ) return false
+			bindGroups.push( bindGroup )
+		}
+
+		const encoder = device.createCommandEncoder( { label: 'meshline-cull-encoder' } )
+		const pass = encoder.beginComputePass( { label: 'meshline-cull-pass' } )
+		let currentPipeline = null
+		const setPipeline = pipeline => {
+			if ( currentPipeline === pipeline ) return
+			pass.setPipeline( pipeline )
+			currentPipeline = pipeline
+		}
+
+		for ( let i = 0; i < preparedHandles.length; i++ ) {
+			const handle = preparedHandles[i]
+			const { cooperativeCopy } = handle._resources
+			const cullGroups = Math.ceil( handle.chunkCount / CULL_WORKGROUP_SIZE )
+			pass.setBindGroup( 0, bindGroups[i] )
+			setPipeline( pipelines.reset )
+			pass.dispatchWorkgroups( 1 )
+			if ( cooperativeCopy ) {
+				setPipeline( pipelines.cullReserve )
+				pass.dispatchWorkgroups( cullGroups )
+				setPipeline( pipelines.copyCoop )
+				pass.dispatchWorkgroups( handle.chunkCount )
+			} else {
+				setPipeline( pipelines.cullInline )
+				pass.dispatchWorkgroups( cullGroups )
+			}
+		}
+
+		pass.end()
+		device.queue.submit( [encoder.finish()] )
+
+		const info = renderer.info
+		if ( info ) {
+			if ( typeof info.calls === 'number' ) info.calls++
+			if ( info.compute ) {
+				if ( typeof info.compute.calls === 'number' ) info.compute.calls++
+				if ( typeof info.compute.frameCalls === 'number' ) info.compute.frameCalls++
+			}
+		}
+		return true
+	}
+
+	_prepareUpdatePass( camera, rawOnly = false ) {
 		if ( this.disposed ) return false
 		this._enforceFallbackPolicies()
 		if ( !this.isNativeWebGPU ) {
@@ -1319,12 +1781,14 @@ export class MeshLineCullingSystem {
 				handle._transient( 'local frustum planes are not finite; drawing all' )
 				continue
 			}
-			computeNodes.push( handle._resources.resetNode, handle._resources.cullNode )
-			if ( handle._resources.copyNode ) computeNodes.push( handle._resources.copyNode )
+			if ( !rawOnly ) {
+				computeNodes.push( handle._resources.resetNode, handle._resources.cullNode )
+				if ( handle._resources.copyNode ) computeNodes.push( handle._resources.copyNode )
+			}
 			preparedHandles.push( handle )
 		}
 
-		if ( computeNodes.length === 0 ) {
+		if ( preparedHandles.length === 0 ) {
 			return retainedPrepared
 		}
 
@@ -1344,8 +1808,17 @@ export class MeshLineCullingSystem {
 
 	_updateSync( camera ) {
 		try {
-			const pass = this._prepareUpdatePass( camera )
+			const useRaw = this._canUseRawCompute()
+			const pass = this._prepareUpdatePass( camera, useRaw )
 			if ( typeof pass === 'boolean' ) return pass
+
+			if ( useRaw ) {
+				const pipelines = getCullDevicePipelinesSync( this.renderer.backend.device )
+				if ( this._dispatchRawCompute( pass.preparedHandles, pipelines ) ) {
+					return this._commitPreparedPass( camera, pass.preparedHandles )
+				}
+				this._collectComputeNodes( pass.preparedHandles )
+			}
 
 			const result = this.renderer.compute( pass.computeNodes )
 			if ( result?.catch ) {

@@ -4,6 +4,26 @@
     <meta charset="utf-8">
     <meta http-equiv="X-UA-Compatible" content="IE=edge">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, shrink-to-fit=no, user-scalable=no">
+    <script>
+      (() => {
+        const q = new URLSearchParams(location.search)
+        if (!navigator.gpu || q.has('webgl') || q.has('noEarlyGpu')) return
+        const p = q.get('power')
+        const ov = q.get('platform')?.toLowerCase()
+        const win = ov === 'windows' || ov === 'win' ? true : ov ? false : (navigator.userAgentData?.platform ? navigator.userAgentData.platform.toLowerCase() === 'windows' : /\bWin(?:dows|32|64|NT)\b/i.test(`${navigator.platform || ''} ${navigator.userAgent || ''}`))
+        const power = p === 'high-performance' || p === 'low-power' ? p : p === 'default' || p === 'none' ? undefined : win && /\bFirefox\//.test(navigator.userAgent || '') ? 'high-performance' : undefined
+        const F = ['depth-clip-control','depth32float-stencil8','texture-compression-bc','texture-compression-bc-sliced-3d','texture-compression-etc2','texture-compression-astc','texture-compression-astc-sliced-3d','timestamp-query','indirect-first-instance','shader-f16','rg11b10ufloat-renderable','bgra8unorm-storage','float32-filterable','float32-blendable','clip-distances','dual-source-blending','subgroups','texture-formats-tier1','texture-formats-tier2','primitive-index','texture-component-swizzle','core-features-and-limits']
+        const t0 = performance.now()
+        window.__earlyWebGPU = navigator.gpu.requestAdapter({ featureLevel: 'compatibility', xrCompatible: false, ...(power ? { powerPreference: power } : {}) }).then(a => {
+          if (!a) return null
+          return a.requestDevice({ requiredFeatures: F.filter(f => a.features.has(f)) }).then(d => {
+            const e = { adapter: a, device: d, t0, tReady: performance.now(), lost: false }
+            d.lost?.then?.(() => { e.lost = true })
+            return e
+          })
+        }).catch(() => null)
+      })()
+    </script>
     <meta name="HandheldFriendly" content="true"/>  
     <meta name = "pinterest" content = "nopin" description = "Sorry, this user does not allow pinning" />
     <!-- favicon -->
@@ -134,7 +154,22 @@
         font-variant-numeric: tabular-nums;
       }
       @media (prefers-reduced-motion: reduce) { .StandaloneLoader__line::after { display: none; } }
+      .SeoFallback {
+        max-width: 960px;
+        margin: 0 auto;
+        padding: 48px 24px 72px;
+        color: #f1efe9;
+        font: 400 16px/1.6 'Inter', system-ui, sans-serif;
+        text-align: left;
+      }
+      .SeoFallback a { color: #c6a876; }
+      .SeoFallback h1 { margin: 0 0 12px; font-size: clamp(28px, 4vw, 40px); line-height: 1.15; }
+      .SeoFallback h2 { margin: 28px 0 10px; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; color: #9c9589; }
+      .SeoFallback code { font-family: 'JetBrains Mono', monospace; font-size: 0.9em; color: #e2e8f0; }
+      .SeoFallback__meta { margin: 0 0 16px; color: #9c9589; font-size: 14px; }
+      .SeoFallback__links, .SeoFallback__nav ul { display: flex; flex-wrap: wrap; gap: 10px 18px; padding: 0; margin: 18px 0 0; list-style: none; }
     </style>
+    <noscript><style>#standalone-loader{display:none}html,body,#app{overflow:auto}</style></noscript>
   </head>
   <body>
     <div id="standalone-loader" class="StandaloneLoader" role="progressbar" aria-label="Loading Makio MeshLine" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
@@ -142,6 +177,29 @@
       <div class="StandaloneLoader__status"><span>Makio MeshLine — Loading</span><b>0</b></div>
     </div>
     <div id="app"></div>
+    <script>
+      // A boot request that fails (a dropped connection, a deploy that replaced the chunks, a dev server
+      // restart) stops the app before it shows anything, and the loader would wait for good: reload once,
+      // and if the reload fails too, say so on the loader. App.vue calls it when its first imports fail.
+      window.__bootFailed = () => {
+        if (document.documentElement.hasAttribute('data-ready')) return
+        let retried = true
+        try {
+          retried = Date.now() - (Number(sessionStorage.getItem('meshline-boot-retry')) || 0) < 20000
+          if (!retried) sessionStorage.setItem('meshline-boot-retry', String(Date.now()))
+        } catch {}
+        if (!retried) return location.reload()
+        const loader = document.getElementById('standalone-loader')
+        const status = loader?.querySelector('.StandaloneLoader__status')
+        if (!status) return
+        loader.setAttribute('role', 'alert')
+        loader.removeAttribute('aria-label')
+        loader.querySelector('.StandaloneLoader__line')?.remove()
+        status.innerHTML = '<span>Could not load</span><a href="" onclick="location.reload();return false" style="color:inherit">Retry</a>'
+      }
+      // A module script fires `error` when it, or any module it imports, fails to download.
+      addEventListener('error', e => { if (e.target instanceof HTMLScriptElement && e.target.type === 'module') window.__bootFailed() }, true)
+    </script>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

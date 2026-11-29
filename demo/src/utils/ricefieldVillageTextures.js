@@ -69,27 +69,35 @@ function strokes( { count, length, width, turn, hairs, seed } ) {
 			lands[hair] = pick( 40 + hair ) * 0.3 * half
 			lifts[hair] = pick( 70 + hair ) ** 2 * 0.6 * half
 		}
-		// The axis of the stroke, and how far it reaches along each axis of the texture.
+		// The axis of the stroke, and how far its rotated capsule reaches along each axis of the texture.
 		const ax = Math.sin( angle )
 		const ay = Math.cos( angle )
-		const reach = half + radius
 		const feather = radius * 0.5
-		for ( let y = Math.floor( cy - reach ); y <= cy + reach; y++ ) {
-			for ( let x = Math.floor( cx - reach ); x <= cx + reach; x++ ) {
+		const alongReach = half + feather
+		const reachX = Math.abs( ax ) * alongReach + Math.abs( ay ) * radius
+		const reachY = Math.abs( ay ) * alongReach + Math.abs( ax ) * radius
+		const maxX = Math.floor( cx + reachX )
+		const maxY = Math.floor( cy + reachY )
+		for ( let y = Math.floor( cy - reachY ); y <= maxY; y++ ) {
+			const dy = y - cy
+			const row = ( y & 255 ) << 8
+			for ( let x = Math.floor( cx - reachX ); x <= maxX; x++ ) {
 				const dx = x - cx
-				const dy = y - cy
 				const across = ( dx * ay - dy * ax ) / radius
 				if ( across <= -1 || across >= 1 ) continue
 				const along = dx * ax + dy * ay
+				if ( along <= -alongReach || along >= alongReach ) continue
 				const hair = Math.min( hairs - 1, Math.floor( ( across * 0.5 + 0.5 ) * hairs ) )
 				const landed = smooth( -half + lands[hair] - feather, -half + lands[hair] + feather, along )
+				if ( landed <= 0 ) continue
 				const lifted = smooth( half - lifts[hair] + feather, half - lifts[hair] - feather, along )
+				if ( lifted <= 0 ) continue
 				const side = Math.abs( across )
 				const cover = landed * lifted * smooth( 1, 0.72, side ) * loads[hair]
 				if ( cover <= 0 ) continue
 				// Paint pools along the edge of a stroke and dries a little darker there.
 				const pooled = paint - smooth( 0.55, 0.9, side ) * 0.09
-				const i = ( ( y % SIZE + SIZE ) % SIZE ) * SIZE + ( x % SIZE + SIZE ) % SIZE
+				const i = row | ( x & 255 )
 				tone[i] += ( pooled - tone[i] ) * cover
 				load[i] += ( loads[hair] - load[i] ) * cover
 			}

@@ -37,5 +37,5 @@
 - `test/agent-reference.test.js` keeps it true: it builds every recipe and compiles its shaders, and checks option keys, hook arguments, helper signatures and method coverage against the source.
 - A new `configure()` key also goes into `CONFIGURE_KEYS` in `src/MeshLineBillboard.js`, or the unknown-option warning flags it (the same test checks both lists match).
 - Usage mistakes should explain themselves: prefer one `warnOnce()` warning that names the fix over a silent no-op or a cryptic failure later.
-- Performance notes that the reference leaves out: keep the default `join.fold: 'geometry'` (no discard, keeps early-Z); leave `antialias` off with MSAA; hooks that read `progress`, `side` or `lineCoord.y` instead of `uv` can set `.needsUV( false )` to save a vertex buffer; warm up multi-shader scenes before entrance animations.
+- Performance notes that the reference leaves out: keep the default `join.fold: 'geometry'` (no discard, keeps early-Z); leave `antialias` off with MSAA; billboard UVs are derived from `progress` and `side` without a vertex buffer unless `.needsUV( true )` is set; open `gpuPositionNode` lines automatically use a zero-attribute procedural template; warm up multi-shader scenes before entrance animations.
 

@@ -9,7 +9,6 @@ import {
 	serializeRoad,
 	stripRoadFromHref,
 } from '@/utils/roadSave'
-import { replaceUrlSilently } from '@/utils/silentUrl'
 import { MIN_LOOP } from '@/utils/surfaceRoadRoute'
 
 /** Autosave, named slots, JSON files and share links for the road on screen. */
@@ -19,6 +18,7 @@ export class RoadSaves {
 	autosaveTimer = 0
 	autosavePending = false
 	suspendAutosave = false
+	pathname = window.location.pathname
 
 	constructor( demo ) {
 		this.demo = demo
@@ -26,6 +26,9 @@ export class RoadSaves {
 		this.fileInput.type = 'file'
 		this.fileInput.accept = 'application/json,.json'
 		stage3d.listen( this.fileInput, 'change', this.onRoadFileChosen )
+		// The router sets a hash with history.pushState(), which fires no `hashchange`.
+		if ( window.navigation ) stage3d.listen( window.navigation, 'currententrychange', this.onAddressChange )
+		else stage3d.listen( window, 'hashchange', this.onAddressChange )
 	}
 
 	captureRoad( { id, name = this.ui.saveName } = {} ) {
@@ -64,6 +67,18 @@ export class RoadSaves {
 		}
 	}
 
+	/** Only the hash changes when a share link is opened in a tab already on the editor, or left with Back. */
+	onAddressChange = ( { navigationType } ) => {
+		// Before there is an editor init() reads the address itself, and the path may already be another demo's.
+		if ( !this.demo.editor || window.location.pathname !== this.pathname ) return
+		const shared = readRoadFromLocation( window.location.href )
+		// A replace that leaves no road is stripSharedRoadFromUrl().
+		if ( navigationType === 'replace' && !shared ) return
+		this.cancelAutosave()
+		this.ui.saveMessage = ''
+		if ( !this.restoreSavedRoad() && !shared ) this.demo.resetRoad()
+	}
+
 	scheduleAutosave() {
 		if ( this.suspendAutosave ) return
 		if ( this.demo.editor.isDragging ) {
@@ -100,8 +115,7 @@ export class RoadSaves {
 
 	stripSharedRoadFromUrl() {
 		const next = stripRoadFromHref( window.location.href )
-		// Silently: a route change would rebuild the editor around the road it has just restored.
-		if ( next !== window.location.href ) replaceUrlSilently( next )
+		if ( next !== window.location.href ) window.history.replaceState( null, '', next )
 	}
 
 	refreshSaveUi() {

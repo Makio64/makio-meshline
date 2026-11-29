@@ -269,20 +269,20 @@ function writeProfile( half, parapet, beam, girder ) {
  */
 function createConcreteMaterial( { cast: casts = null, bounce = false, side = DoubleSide } = {} ) {
 	const material = new MeshStandardNodeMaterial( { roughness: 0.93, side } )
-	const casting = mx_noise_float( positionWorld.mul( 0.7 ) )
-	const weathering = mx_noise_float( positionWorld.mul( vec3( 1.4, 0.09, 1.4 ) ) )
-	const aggregate = mx_noise_float( positionWorld.mul( 38 ) )
+	const casting = mx_noise_float( positionWorld.mul( 0.7 ) ).toConst()
+	const weathering = mx_noise_float( positionWorld.mul( vec3( 1.4, 0.09, 1.4 ) ) ).toConst()
+	const aggregate = mx_noise_float( positionWorld.mul( 38 ) ).toConst()
 	// Centimetre pores disappear into their average once a pixel covers them.
-	const detail = fwidth( positionWorld ).length().smoothstep( 0.012, 0.065 ).oneMinus()
-	const pores = aggregate.smoothstep( 0.3, 0.6 ).mul( detail )
-	const upright = normalWorld.y.abs().oneMinus()
+	const detail = fwidth( positionWorld ).length().smoothstep( 0.012, 0.065 ).oneMinus().toConst()
+	const pores = aggregate.smoothstep( 0.3, 0.6 ).mul( detail ).toConst()
+	const upright = normalWorld.y.abs().oneMinus().toConst()
 	const streaks = weathering.smoothstep( 0, 0.55 ).mul( upright )
 
 	const run = casts === 'road' ? uv().x : positionWorld.y
 	const length = casts === 'road' ? DASH_PERIOD / 2 : POUR_HEIGHT
-	const cast = run.div( length )
+	const cast = run.div( length ).toConst()
 	const toJoint = fract( cast.add( 0.5 ) ).sub( 0.5 ).abs().mul( length )
-	const perPixel = fwidth( run ).max( 1e-4 )
+	const perPixel = fwidth( run ).max( 1e-4 ).toConst()
 	// A joint thinner than a pixel fades out rather than shimmer.
 	const joint = casts ? toJoint.smoothstep( float( 0.01 ), perPixel.add( 0.01 ) ).oneMinus().mul( float( 0.03 ).div( perPixel.max( 0.03 ) ) ) : float( 0 )
 	// No two pours cure to the same grey.
@@ -292,7 +292,7 @@ function createConcreteMaterial( { cast: casts = null, bounce = false, side = Do
 		const minerals = casting.mul( 0.1 ).add( pour.mul( 0.05 ) ).add( aggregate.mul( 0.055 ).mul( detail ) )
 		return color( CONCRETE_COLOR ).mul( minerals.add( 1 ) ).mul( pores.mul( 0.2 ).oneMinus() )
 			.mul( streaks.mul( 0.2 ).oneMinus() ).mul( joint.mul( 0.32 ).oneMinus() )
-	} )()
+	} )().toConst()
 	material.colorNode = concrete
 	material.roughnessNode = float( 0.93 ).add( casting.mul( 0.025 ) ).add( pores.mul( 0.04 ) ).clamp( 0.86, 0.99 )
 	// The sun never reaches a soffit: the light under a bridge is the meadow's.

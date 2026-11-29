@@ -9,8 +9,8 @@ import { findControl, readScreen, useControl } from './controls.js'
 import { registerTools } from './register.js'
 import { createDemoTools } from './tools.js'
 
-// Each source is its own chunk, fetched only when an agent asks for it.
-const sources = import.meta.glob( '../demos/*.js', { query: '?raw', import: 'default' } )
+// Each source is its own chunk, fetched only when an agent asks for it: the demos and the helpers they import.
+const sources = import.meta.glob( ['../demos/*.js', '../utils/*.js'], { query: '?raw', import: 'default' } )
 
 let dispose = null
 let stage3d = null
@@ -28,7 +28,7 @@ export function setupWebMcp() {
 		navigate: path => router.push( path ),
 		// `objects`: what the demo added to the scene, the only progress sign some demos give.
 		screen: { read: () => ( { ...readScreen( document ), objects: stage3d?.scene?.children.length ?? 0 } ), find: findControl, use: useControl },
-		loadSource: async file => ( await sources[`../demos/${file}`]?.() ) ?? null,
+		loadSource: async path => ( await sources[`../${path}`]?.() ) ?? null,
 		getBackend: async () => ( await loadStage() ).backend,
 		getTitle: () => document.title,
 		origin: window.location.origin

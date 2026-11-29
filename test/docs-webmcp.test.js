@@ -63,15 +63,15 @@ Done.
 
 test( 'docs WebMCP: pages keep code, drop layout HTML and get VitePress anchors', () => {
 	const page = parseDocPage( SAMPLE, { relativePath: 'examples/sample.md', frontmatter: { description: 'Sample page.' } } )
-	assert.equal( page.url, '/examples/sample.html' )
+	assert.equal( page.url, '/examples/sample' )
 	assert.equal( page.title, 'Sample Page' )
 	assert.equal( page.description, 'Sample page.' )
 	assert.equal( page.demo, 'https://meshline-demo.makio.io/examples/basic' )
 	assert.deepEqual( page.headings.map( heading => heading.slug ), ['sample-page', 'dynamic-updates', 'setpositionrange-slice-start', 'dynamic-updates-1', 'my-anchor'] )
 	const lines = page.markdown.split( '\n' )
 	for ( const heading of page.headings ) assert.match( lines[heading.line], /^#{1,6} /, `${heading.slug} points at its heading line` )
-	assert.match( page.markdown, /\[relative link\]\(\/guide\.html#installation\)/ )
-	assert.match( page.markdown, /\[sibling\]\(\/examples\/basic\.html\)/ )
+	assert.match( page.markdown, /\[relative link\]\(\/guide#installation\)/ )
+	assert.match( page.markdown, /\[sibling\]\(\/examples\/basic\)/ )
 	assert.match( page.markdown, /`<MeshLine>`/, 'inline code survives tag stripping' )
 	assert.match( page.markdown, /<script setup>\n\/\/ # not a heading\n<\/script>/, 'fenced code is untouched' )
 	assert.match( page.markdown, /\[Live demo\]\(https:\/\/meshline-demo\.makio\.io\/examples\/basic\)/ )
@@ -84,7 +84,7 @@ test( 'docs WebMCP: slugs and page paths follow VitePress', () => {
 	assert.equal( slugify( '5. MeshLine API' ), '_5-meshline-api' )
 	assert.equal( slugify( 'Café & Crème' ), 'cafe-creme' )
 	assert.equal( pageUrl( 'index.md' ), '/' )
-	assert.equal( pageUrl( 'examples/road.md' ), '/examples/road.html' )
+	assert.equal( pageUrl( 'examples/road.md' ), '/examples/road' )
 	for ( const spelling of ['/meshline', 'meshline.md', '/meshline.html', './meshline', '/meshline/'] ) assert.equal( pageKey( spelling ), '/meshline' )
 	assert.equal( pageKey( '/' ), '/' )
 	assert.equal( pageKey( '/index.html' ), '/' )
@@ -154,14 +154,21 @@ test( 'docs WebMCP: search_docs ranks the section that answers the query', async
 
 	const hooks = await byName.search_docs.execute( { query: 'how do I use TSL hooks', limit: 3 } )
 	assert.equal( hooks.results.length, 3 )
-	assert.ok( hooks.results.some( result => result.url.includes( '/hooks.html' ) ) )
+	assert.ok( hooks.results.some( result => result.url.includes( '/hooks' ) ) )
 	assert.ok( ( await byName.search_docs.execute( { query: '  ' } ) ).error )
+
+	// A page's h1 heads its intro, short words match whole words, history pages come after usage pages.
+	const first = async query => ( await byName.search_docs.execute( { query, limit: 5 } ) ).results.map( result => result.url.replace( 'https://meshline.makio.io', '' ) )
+	assert.equal( ( await first( 'road surface' ) )[0], '/examples/road' )
+	assert.ok( ( await first( 'road surface' ) ).includes( '/surface' ) )
+	assert.equal( ( await first( 'gpu culling' ) )[0], '/gpu-culling' )
+	assert.ok( !( await first( 'lit road' ) )[0].startsWith( '/changelog' ), '"lit" is not in "split"' )
 } )
 
 test( 'docs WebMCP: get_doc_page reads pages and sections by any spelling', async () => {
 	const { byName } = await docsTools()
 	const current = await byName.get_doc_page.execute( {} )
-	assert.equal( current.url, 'https://meshline.makio.io/meshline.html' )
+	assert.equal( current.url, 'https://meshline.makio.io/meshline' )
 	assert.ok( current.markdown.startsWith( '# MeshLine Class' ) )
 	assert.ok( current.sections.length > 5 )
 
@@ -170,17 +177,19 @@ test( 'docs WebMCP: get_doc_page reads pages and sections by any spelling', asyn
 	}
 	const install = await byName.get_doc_page.execute( { path: '/guide.html#installation' } )
 	assert.equal( install.section, 'Installation' )
-	assert.equal( install.url, 'https://meshline.makio.io/guide.html#installation' )
+	assert.equal( install.url, 'https://meshline.makio.io/guide#installation' )
 	assert.ok( install.markdown.startsWith( '## Installation' ) )
 	assert.doesNotMatch( install.markdown, /^## Basic Setup/m, 'a section stops at the next heading of its level' )
 	assert.equal( ( await byName.get_doc_page.execute( { path: '/guide', section: 'basic setup' } ) ).section, 'Basic Setup' )
+	assert.equal( ( await byName.get_doc_page.execute( { path: '/common-patterns#dynamic-updates' } ) ).section, '9. Dynamic Updates', 'a slug without its number' )
+	assert.equal( ( await byName.get_doc_page.execute( { path: '/hooks#quick-reference' } ) ).section, 'Quick Reference', 'the path example in the tool schema' )
 
 	const road = await byName.get_doc_page.execute( { path: '/examples/road' } )
 	assert.match( road.liveDemo, /surface-road/ )
 
 	const missing = await byName.get_doc_page.execute( { path: '/hook' } )
 	assert.match( missing.error, /No docs page/ )
-	assert.ok( missing.suggestions.some( page => page.url.endsWith( '/hooks.html' ) ) )
+	assert.ok( missing.suggestions.some( page => page.url.endsWith( '/hooks' ) ) )
 	assert.ok( ( await byName.get_doc_page.execute( { path: 'https://example.com/guide.html' } ) ).error, 'other sites are refused' )
 	assert.ok( ( await byName.get_doc_page.execute( { path: '/guide', section: 'nope nope' } ) ).sections.includes( 'Installation' ) )
 } )
@@ -206,18 +215,20 @@ test( 'docs WebMCP: get_agent_reference returns llms-full.txt or one section', a
 	assert.doesNotMatch( rules.text, /^## 3\./m )
 	assert.equal( ( await byName.get_agent_reference.execute( { section: '7' } ) ).section, '7. Recipes' )
 	assert.equal( ( await byName.get_agent_reference.execute( { section: 'picking' } ) ).section, 'Picking' )
-	assert.ok( ( await byName.get_agent_reference.execute( { section: 'nothing like this' } ) ).error )
+	const missing = await byName.get_agent_reference.execute( { section: 'nothing like this' } )
+	assert.ok( missing.error )
+	assert.ok( missing.sections.includes( '  Picking' ), 'a miss lists the recipes as well as the parts' )
 } )
 
 test( 'docs WebMCP: open_doc_page navigates to the page and anchor', async () => {
 	const { byName, router } = await docsTools()
 	const opened = await byName.open_doc_page.execute( { path: '/surface', section: 'joins' } )
-	assert.equal( router.visits.at( -1 ), '/surface.html#joins-caps-and-reversals' )
-	assert.equal( opened.opened, 'https://meshline.makio.io/surface.html#joins-caps-and-reversals' )
+	assert.equal( router.visits.at( -1 ), '/surface#joins-caps-and-reversals' )
+	assert.equal( opened.opened, 'https://meshline.makio.io/surface#joins-caps-and-reversals' )
 	assert.equal( opened.section, 'Joins, Caps, and Reversals' )
 	assert.equal( ( await byName.open_doc_page.execute( { path: '/surface', section: 'banking' } ) ).section, 'bank', 'a loose name still finds a short heading' )
 	await byName.open_doc_page.execute( { path: 'guide.md' } )
-	assert.equal( router.visits.at( -1 ), '/guide.html' )
+	assert.equal( router.visits.at( -1 ), '/guide' )
 	const before = router.visits.length
 	assert.ok( ( await byName.open_doc_page.execute( { path: '/nope' } ) ).error )
 	assert.equal( router.visits.length, before, 'no navigation on a bad path' )

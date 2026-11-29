@@ -73,6 +73,7 @@ The bounds callback receives `{ chunkIndex, indexStart, indexCount, geometry, ob
 | --- | --- | --- |
 | `MeshLineCullingSystem.attach(renderer, scene, options?)` | `MeshLineCullingSystem` | Returns the shared live system for a renderer/scene pair (and updates `cullCamera` if passed in `options`). |
 | `new MeshLineCullingSystem(renderer, scene, options?)` | `MeshLineCullingSystem` | Creates an independent system. Prefer `attach()` for normal scene integration. |
+| `MeshLineCullingSystem.preparePipelines(renderer)` | `Promise<unknown> \| null` | Compiles the shared compute pipelines ahead of time, so the first culled frame does not wait for them. Also takes a `GPUDevice`; returns `null` without native WebGPU. |
 | `add(line, options?)` | `MeshLineCullingHandle \| null` | Registers one built `MeshLine`; returns `null` after disposal or for an invalid object. |
 | `remove(lineOrHandle)` | `void` | Removes either the source line or its handle and restores owned render state. |
 | `update(camera)` | `Promise<boolean>` | Prepares the primary mono camera and eligible handles; resolves whether an update ran successfully. |

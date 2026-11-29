@@ -11,7 +11,7 @@ export default createContentLoader( ['*.md', 'examples/*.md'], {
 		return raw
 			.filter( page => !page.frontmatter.noindex )
 			.map( page => {
-				const relativePath = page.url === '/' ? 'index.md' : page.url.replace( /^\//, '' ).replace( /\.html$/, '.md' )
+				const relativePath = page.url === '/' ? 'index.md' : `${page.url.replace( /^\//, '' ).replace( /\.html$/, '' )}.md`
 				const frontmatter = { ...page.frontmatter }
 				frontmatter.description ||= PAGE_DESCRIPTIONS[relativePath]
 				return parseDocPage( page.src, { relativePath, frontmatter } )

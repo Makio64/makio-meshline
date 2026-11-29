@@ -21,6 +21,8 @@
 	font-variant-numeric tabular-nums
 	letter-spacing .06em
 	text-transform uppercase
+	// A hint that wraps splits into even lines, not one word on its own.
+	text-wrap balance
 	pointer-events none
 	user-select none
 	transition opacity .3s ease, transform .3s ease
@@ -35,6 +37,9 @@
 	&.is-hidden
 		opacity 0
 		transform translateY(-4px)
+	@media (min-width 721px)
+		&.is-below
+			top calc(68px + var(--sait, 0px))
 	@media (max-width 720px)
 		left calc(12px + var(--sail, 0px))
 		top calc(58px + var(--sait, 0px))
@@ -64,6 +69,11 @@
 	backdrop-filter blur(14px)
 	-webkit-backdrop-filter blur(14px)
 	user-select none
+	// Room for the Demos button on the right, mirrored on the left: a wider pill scrolls.
+	@media (min-width 721px)
+		max-width calc(100vw - 236px)
+		overflow-x auto
+		scrollbar-width none
 	hr
 		width 1px
 		height 16px
@@ -195,6 +205,14 @@
 		border-radius 4px
 		font 700 9px/1 system-ui, sans-serif
 		color rgba(255, 255, 255, .66)
+	// Laptop widths: the shortcut badges go first, so that wide pills still fit.
+	@media (min-width 721px) and (max-width 1279px)
+		button
+			padding 0 10px
+		&__slider input[type='range']
+			inline-size 80px
+		kbd
+			display none
 	@media (max-width 720px)
 		top calc(12px + var(--sait, 0px))
 		min-height 35px

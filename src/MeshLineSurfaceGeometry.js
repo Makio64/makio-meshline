@@ -75,8 +75,20 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 		this._clearedDrawRange = null
 		this._vertexCount = 0
 		this._indexCount = 0
+		this._cachedRoundCosSegments = 0
+		this._cachedRoundCos1 = -2
 
 		if ( options ) this.buildLine( options )
+	}
+
+	_getRoundJoinCos1( join ) {
+		if ( !join || join.type !== 'round' ) return -2
+		const segments = join.segments
+		if ( this._cachedRoundCosSegments !== segments ) {
+			this._cachedRoundCosSegments = segments
+			this._cachedRoundCos1 = Math.cos( Math.PI / segments )
+		}
+		return this._cachedRoundCos1
 	}
 
 	/**
@@ -231,11 +243,13 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 			const surfaceLines = new Array( prepared.length )
 			for ( let lineIndex = 0; lineIndex < prepared.length; lineIndex++ ) {
 				const line = prepared[lineIndex]
+				const roundCos1 = this._getRoundJoinCos1( this.options.join )
 				surfaceLines[lineIndex] = buildSurfaceLine(
 					line,
 					lineIndex,
 					this.options,
-					singleLine
+					singleLine,
+					roundCos1
 				)
 				linePoints[lineIndex] = line.points
 			}
@@ -366,11 +380,17 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 	// zero, so the spare capacity of a dynamic surface is degenerate triangles.
 	_commitIndex( indices, existingIndex, indexCount, changed ) {
 		if ( existingIndex && existingIndex.array === indices ) {
+			let dirtyCount = indexCount
 			if ( this._indexCount > indexCount ) {
 				indices.fill( 0, indexCount, this._indexCount )
+				dirtyCount = this._indexCount
 				changed = true
 			}
-			if ( changed ) existingIndex.needsUpdate = true
+			if ( changed ) {
+				existingIndex.clearUpdateRanges()
+				if ( dirtyCount < indices.length ) existingIndex.addUpdateRange( 0, dirtyCount )
+				existingIndex.needsUpdate = true
+			}
 		} else {
 			this.setIndex( new BufferAttribute( indices, 1 ) )
 			releaseAttribute( this._renderer, existingIndex )
@@ -429,12 +449,40 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 		const sides = needsSide ? this.getReusableAttributeArray( 'side', Float32Array, vertexCapacity, 1, usage ) : null
 		const existingIndex = this.getIndex()
 		let indexCapacity = this._resolveIndexCapacity( totalIndices, IndexArray, usage )
-		let reusedIndex = !!( existingIndex && existingIndex.array.constructor === IndexArray && existingIndex.array.length === indexCapacity )
-		let indices = reusedIndex
-			? existingIndex.array
-			: new IndexArray( indexCapacity )
 		const forceRewriteIndex = !!this._forceRewriteIndex
 		this._forceRewriteIndex = false
+		const canShareCompactIndex0 = this._surfaceLines.length === 1 &&
+			!this._surfaceLines[0].topology &&
+			!this._surfaceLines[0].capTopology &&
+			this._surfaceLines[0].fastCanonicalQuads &&
+			indexCapacity === totalIndices &&
+			totalIndices > 0 &&
+			totalIndices <= MAX_POOLED_SCRATCH_LENGTH
+		let reusedIndex
+		let indices
+		let sharedCompactIndex = false
+		if ( canShareCompactIndex0 ) {
+			reusedIndex = !!(
+				existingIndex &&
+				existingIndex.array.constructor === IndexArray &&
+				existingIndex.array.length === totalIndices &&
+				isSharedCompactIndexTemplate( existingIndex.array )
+			)
+			indices = reusedIndex
+				? existingIndex.array
+				: getCompactIndexTemplate( IndexArray === Uint32Array, this._surfaceLines[0].rowCount - 1 )
+			sharedCompactIndex = true
+		} else {
+			reusedIndex = !!(
+				existingIndex &&
+				existingIndex.array.constructor === IndexArray &&
+				existingIndex.array.length === indexCapacity &&
+				!isSharedCompactIndexTemplate( existingIndex.array )
+			)
+			indices = reusedIndex
+				? existingIndex.array
+				: new IndexArray( indexCapacity )
+		}
 		let trackIndexChanges = reusedIndex && !forceRewriteIndex
 		indexWriteChanged = !reusedIndex || forceRewriteIndex
 
@@ -449,14 +497,13 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 		if ( this._surfaceLines.length === 1 && this._surfaceLines[0].topology?.directStream ) {
 			const line0 = this._surfaceLines[0]
 			const singleTopoSegments0 = line0.pointCount - 1
-			const skipBaseQuads0 = reusedIndex &&
+			const skipBaseQuads0 = trackIndexChanges &&
 				this._canonicalTopoSegments === singleTopoSegments0 &&
 				this._canonicalTopoIndexType === IndexArray
 			const streamedIndexCount = emitDirectStreamVariableLine(
-				line0, positions, normals, indices, bounds, skipBaseQuads0
+				line0, positions, normals, indices, bounds, skipBaseQuads0, trackIndexChanges, this._getRoundJoinCos1( this.options.join )
 			)
 			if ( streamedIndexCount >= 0 ) {
-				if ( trackIndexChanges ) indexWriteChanged = true
 				bounds[0] = lastBoundsMinX; bounds[1] = lastBoundsMinY; bounds[2] = lastBoundsMinZ
 				bounds[3] = lastBoundsMaxX; bounds[4] = lastBoundsMaxY; bounds[5] = lastBoundsMaxZ
 				this._lineRanges = [
@@ -483,7 +530,7 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 				this.updateBounds( positions, bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5], totalVertices * 3 )
 				return
 			}
-			materializeDirectStreamFallback( line0, 0, this.options )
+			materializeDirectStreamFallback( line0, 0, this.options, this._getRoundJoinCos1( this.options.join ) )
 			totalVertices = line0.topology
 				? line0.topology.vertexCount
 				: line0.rowCount * 2 + ( line0.capTopology?.vertexCount || 0 )
@@ -497,8 +544,14 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 				normals = this.getReusableAttributeArray( 'normal', Float32Array, vertexCapacity * 3, 3, usage )
 			}
 			indexCapacity = this._resolveIndexCapacity( totalIndices, IndexArray, usage )
-			reusedIndex = !!( existingIndex && existingIndex.array.constructor === IndexArray && existingIndex.array.length === indexCapacity )
+			reusedIndex = !!(
+				existingIndex &&
+				existingIndex.array.constructor === IndexArray &&
+				existingIndex.array.length === indexCapacity &&
+				!isSharedCompactIndexTemplate( existingIndex.array )
+			)
 			indices = reusedIndex ? existingIndex.array : new IndexArray( indexCapacity )
+			sharedCompactIndex = false
 			trackIndexChanges = false
 			indexWriteChanged = true
 			this._canonicalTopoSegments = 0
@@ -511,10 +564,12 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 			!this._surfaceLines[0].topology &&
 			this._surfaceLines[0].fastCanonicalQuads
 		const singleCompactRows = singleCanonicalCompact ? this._surfaceLines[0].rowCount : 0
-		const skipCompactIndexWrite = singleCanonicalCompact &&
-			reusedIndex &&
+		const skipCompactIndexWrite = sharedCompactIndex || (
+			singleCanonicalCompact &&
+			trackIndexChanges &&
 			this._canonicalCompactRows === singleCompactRows &&
 			this._canonicalCompactIndexType === IndexArray
+		)
 		const singleCanonicalTopoUnaliased = this._surfaceLines.length === 1 &&
 			!!this._surfaceLines[0].topology &&
 			!this._surfaceLines[0].topology.pairVertices &&
@@ -524,7 +579,7 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 			? ( this._surfaceLines[0].closed ? this._surfaceLines[0].pointCount : this._surfaceLines[0].pointCount - 1 )
 			: 0
 		const skipTopoBaseQuadWrite = singleCanonicalTopoUnaliased &&
-			reusedIndex &&
+			trackIndexChanges &&
 			this._canonicalTopoSegments === singleTopoSegments &&
 			this._canonicalTopoIndexType === IndexArray
 
@@ -685,15 +740,6 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 		if ( join.type === 'miter' ) {
 			const probePoints = pointCount < 3 ? pointCount : 3
 			const probeUvs = needsUV ? singlePassProbeUvs : null
-			if ( !singlePassMiterWarmedUp ) {
-				singlePassMiterWarmedUp = true
-				for ( let w = 0; w < 8; w++ ) {
-					emitSinglePassOpenMiterSurface(
-						points, probePoints, isFloat32Input, halfWidth, surface, join.limit,
-						singlePassProbePositions, singlePassProbeNormals, probeUvs
-					)
-				}
-			}
 			const probeLen = emitSinglePassOpenMiterSurface(
 				points, probePoints, isFloat32Input, halfWidth, surface, join.limit,
 				singlePassProbePositions, singlePassProbeNormals, probeUvs
@@ -713,16 +759,47 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 				)
 				if ( totalLength > 0 ) {
 					const indexCapacity = this._resolveIndexCapacity( totalIndices, IndexArray, usage )
-					const reusedIndex = !!( existingIndex && existingIndex.array.constructor === IndexArray && existingIndex.array.length === indexCapacity )
-					const indices = reusedIndex ? existingIndex.array : new IndexArray( indexCapacity )
-					const skipCompactIndexWrite = reusedIndex &&
-						this._canonicalCompactRows === pointCount &&
-						this._canonicalCompactIndexType === IndexArray
-					indexWriteChanged = !reusedIndex
-					let indexOffset = writeCompactIndices(
-						indices, 0, positions, normals, 0, pointCount,
-						reusedIndex, true, skipCompactIndexWrite
-					)
+					const forceRewriteIndex = !!this._forceRewriteIndex
+					this._forceRewriteIndex = false
+					const canShareCompactIndex = cap.type === 'butt' &&
+						indexCapacity === totalIndices &&
+						totalIndices > 0 &&
+						totalIndices <= MAX_POOLED_SCRATCH_LENGTH
+					let reusedIndex
+					let indices
+					let trackIndexChanges
+					let indexOffset
+					if ( canShareCompactIndex ) {
+						reusedIndex = !!(
+							existingIndex &&
+							existingIndex.array.constructor === IndexArray &&
+							existingIndex.array.length === totalIndices &&
+							isSharedCompactIndexTemplate( existingIndex.array )
+						)
+						indices = reusedIndex
+							? existingIndex.array
+							: getCompactIndexTemplate( IndexArray === Uint32Array, segmentCount )
+						trackIndexChanges = reusedIndex && !forceRewriteIndex
+						indexWriteChanged = !trackIndexChanges
+						indexOffset = totalIndices
+					} else {
+						reusedIndex = !!(
+							existingIndex &&
+							existingIndex.array.constructor === IndexArray &&
+							existingIndex.array.length === indexCapacity &&
+							!isSharedCompactIndexTemplate( existingIndex.array )
+						)
+						indices = reusedIndex ? existingIndex.array : new IndexArray( indexCapacity )
+						trackIndexChanges = reusedIndex && !forceRewriteIndex
+						const skipCompactIndexWrite = trackIndexChanges &&
+							this._canonicalCompactRows === pointCount &&
+							this._canonicalCompactIndexType === IndexArray
+						indexWriteChanged = !trackIndexChanges
+						indexOffset = writeCompactIndices(
+							indices, 0, positions, normals, 0, pointCount,
+							trackIndexChanges, true, skipCompactIndexWrite
+						)
+					}
 					let capTopology = null
 					const bounds = boundsScratch
 					bounds[0] = lastBoundsMinX; bounds[1] = lastBoundsMinY; bounds[2] = lastBoundsMinZ
@@ -740,7 +817,7 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 						indexOffset = emitCompactCaps(
 							capTopology, 0, 0, pointCount * 2,
 							positions, normals, null, uvs, null, null, indices, indexOffset, bounds,
-							reusedIndex && !indexWriteChanged, true
+							trackIndexChanges && !indexWriteChanged, true
 						)
 					}
 					this._lines = [points]
@@ -797,32 +874,34 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 			const vertexCapacity = this._resolveVertexCapacity( totalVertices, usage )
 			const IndexArray = vertexCapacity > 65535 ? Uint32Array : Uint16Array
 			const probeIndices = vertexCapacity > 65535 ? singlePassProbeIndices32 : singlePassProbeIndices16
-			if ( !singlePassVariableWarmedUp ) {
-				singlePassVariableWarmedUp = true
-				for ( let w = 0; w < 64; w++ ) {
-					emitSinglePassOpenVariableSurface(
-						points, 3, isFloat32Input, halfWidth, surface, join,
-						singlePassProbePositions, singlePassProbeNormals, probeIndices, true
-					)
-				}
-			}
+			const roundCos1 = this._getRoundJoinCos1( join )
 			const probeLen = emitSinglePassOpenVariableSurface(
 				points, 3, isFloat32Input, halfWidth, surface, join,
-				singlePassProbePositions, singlePassProbeNormals, probeIndices, true
+				singlePassProbePositions, singlePassProbeNormals, probeIndices, true, false, roundCos1
 			)
 			if ( probeLen > 0 ) {
 				const positions = this.getReusableAttributeArray( 'position', Float32Array, vertexCapacity * 3, 3, usage )
 				const normals = this.getReusableAttributeArray( 'normal', Float32Array, vertexCapacity * 3, 3, usage )
 				const indexCapacity = this._resolveIndexCapacity( totalIndices, IndexArray, usage )
-				const reusedIndex = !!( existingIndex && existingIndex.array.constructor === IndexArray && existingIndex.array.length === indexCapacity )
+				const reusedIndex = !!(
+					existingIndex &&
+					existingIndex.array.constructor === IndexArray &&
+					existingIndex.array.length === indexCapacity &&
+					!isSharedCompactIndexTemplate( existingIndex.array )
+				)
 				const indices = reusedIndex ? existingIndex.array : new IndexArray( indexCapacity )
-				const skipBaseQuads = reusedIndex &&
+				const forceRewriteIndex = !!this._forceRewriteIndex
+				const trackIndexChanges = reusedIndex && !forceRewriteIndex
+				const skipBaseQuads = trackIndexChanges &&
 					this._canonicalTopoSegments === segmentCount &&
 					this._canonicalTopoIndexType === IndexArray
+				indexWriteChanged = !trackIndexChanges
 				const totalLength = emitSinglePassOpenVariableSurface(
-					points, pointCount, isFloat32Input, halfWidth, surface, join, positions, normals, indices, skipBaseQuads
+					points, pointCount, isFloat32Input, halfWidth, surface, join,
+					positions, normals, indices, skipBaseQuads, trackIndexChanges, roundCos1
 				)
 				if ( totalLength > 0 ) {
+					this._forceRewriteIndex = false
 					this._lines = [points]
 					this._surfaceLines = [
 						{
@@ -867,7 +946,7 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 					this._canonicalTopoSegments = segmentCount
 					this._canonicalTopoIndexType = IndexArray
 					this._commitBuild( totalVertices, usage, positions, normals, null, null, null, null )
-					this._commitIndex( indices, existingIndex, totalIndices, true )
+					this._commitIndex( indices, existingIndex, totalIndices, indexWriteChanged )
 					this.updateBounds( positions, lastBoundsMinX, lastBoundsMinY, lastBoundsMinZ, lastBoundsMaxX, lastBoundsMaxY, lastBoundsMaxZ, totalVertices * 3 )
 					return true
 				}
@@ -894,6 +973,9 @@ let compactIndexTemplate16 = new Uint16Array( 0 )
 let compactIndexTemplate32 = new Uint32Array( 0 )
 let topoQuadTemplate16 = new Uint16Array( 0 )
 let topoQuadTemplate32 = new Uint32Array( 0 )
+const sharedCompactIndexBuffers = new WeakSet()
+
+const isSharedCompactIndexTemplate = array => !!( array && sharedCompactIndexBuffers.has( array.buffer ) )
 
 function getCompactIndexTemplate16( segmentCount ) {
 	const indexCount = segmentCount * 6
@@ -905,7 +987,10 @@ function getCompactIndexTemplate16( segmentCount ) {
 	const view = next.subarray( 0, indexCount )
 	const oldLen = current.length
 	if ( oldLen > 0 ) next.set( current )
-	if ( capSegments * 6 <= MAX_POOLED_SCRATCH_LENGTH ) compactIndexTemplate16 = next
+	if ( capSegments * 6 <= MAX_POOLED_SCRATCH_LENGTH ) {
+		sharedCompactIndexBuffers.add( next.buffer )
+		compactIndexTemplate16 = next
+	}
 	for ( let segment = oldSegments, left0 = segment * 2, offset = oldLen; segment < capSegments; segment++, left0 += 2, offset += 6 ) {
 		const right0 = left0 + 1
 		const left1 = left0 + 2
@@ -929,7 +1014,10 @@ function getCompactIndexTemplate32( segmentCount ) {
 	const view = next.subarray( 0, indexCount )
 	const oldLen = current.length
 	if ( oldLen > 0 ) next.set( current )
-	if ( capSegments * 6 <= MAX_POOLED_SCRATCH_LENGTH ) compactIndexTemplate32 = next
+	if ( capSegments * 6 <= MAX_POOLED_SCRATCH_LENGTH ) {
+		sharedCompactIndexBuffers.add( next.buffer )
+		compactIndexTemplate32 = next
+	}
 	for ( let segment = oldSegments, left0 = segment * 2, offset = oldLen; segment < capSegments; segment++, left0 += 2, offset += 6 ) {
 		const right0 = left0 + 1
 		const left1 = left0 + 2
@@ -1392,6 +1480,8 @@ function emitDirectUnaliasedVariableLine(
 	const segmentStartSides = joinScratch.segmentStartSides
 	const segmentEndSides = joinScratch.segmentEndSides
 	const joinData = topo.joinData
+	const hasMultiSegRound = !!topo.hasMultiSegRound
+	const angleToSegments = hasMultiSegRound ? topo.joinSegments / Math.PI : 0
 
 	let minX = bounds[0], minY = bounds[1], minZ = bounds[2]
 	let maxX = bounds[3], maxY = bounds[4], maxZ = bounds[5]
@@ -1432,12 +1522,18 @@ function emitDirectUnaliasedVariableLine(
 	minY = Math.min( minY, Math.min( p2y, p3y ) ); maxY = Math.max( maxY, Math.max( p2y, p3y ) )
 	minZ = Math.min( minZ, Math.min( p2z, p3z ) ); maxZ = Math.max( maxZ, Math.max( p2z, p3z ) )
 
+	let extraVertex = segmentCount * 4
+	let extraOffset = extraVertex * 3
 	let indexOffset = segmentCount * 6
+	let changed = 0
+	let cachedAbsStep = -1
+	let cachedStepCos = 1
+	let cachedStepSin = 0
 
 	for (
 		let pointIndex = 1, incomingEnd0 = 2, ie0 = 6, pointOffset = 3, inSide3 = 0, info = JOIN_STRIDE;
 		pointIndex < pointCount - 1;
-		pointIndex++, incomingEnd0 += 4, ie0 += 12, pointOffset += 3, inSide3 += 3, info += JOIN_STRIDE, indexOffset += 3
+		pointIndex++, incomingEnd0 += 4, ie0 += 12, pointOffset += 3, inSide3 += 3, info += JOIN_STRIDE
 	) {
 		const centerX = points[pointOffset]
 		const centerY = points[pointOffset + 1]
@@ -1451,18 +1547,23 @@ function emitDirectUnaliasedVariableLine(
 		normals[ie0 + 9] = nx; normals[ie0 + 10] = ny; normals[ie0 + 11] = nz
 
 		const width = constantHalfWidth !== null ? constantHalfWidth : halfWidths[pointIndex]
-		const positiveTurn = joinData[info + JOIN_ANGLE] > 0
+		const angle = joinData[info + JOIN_ANGLE]
+		const scale = joinData[info + JOIN_SCALE]
+		const positiveTurn = angle > 0
 		const turnBit = positiveTurn ? 1 : 0
 		const innerBias = turnBit * 3
 		const outerBias = 3 - innerBias
 		const outerWidth = positiveTurn ? -width : width
-		const innerScale = -outerWidth * joinData[info + JOIN_SCALE]
+		const innerScale = -outerWidth * scale
 		const innerX = Math.fround( centerX + joinData[info + JOIN_MITER] * innerScale )
 		const innerY = Math.fround( centerY + joinData[info + JOIN_MITER + 1] * innerScale )
 		const innerZ = Math.fround( centerZ + joinData[info + JOIN_MITER + 2] * innerScale )
-		const inOuterX = Math.fround( centerX + segmentEndSides[inSide3] * outerWidth )
-		const inOuterY = Math.fround( centerY + segmentEndSides[inSide3 + 1] * outerWidth )
-		const inOuterZ = Math.fround( centerZ + segmentEndSides[inSide3 + 2] * outerWidth )
+		const inOuterX64 = centerX + segmentEndSides[inSide3] * outerWidth
+		const inOuterY64 = centerY + segmentEndSides[inSide3 + 1] * outerWidth
+		const inOuterZ64 = centerZ + segmentEndSides[inSide3 + 2] * outerWidth
+		const inOuterX = Math.fround( inOuterX64 )
+		const inOuterY = Math.fround( inOuterY64 )
+		const inOuterZ = Math.fround( inOuterZ64 )
 		const outOuterX = Math.fround( centerX + segmentStartSides[pointOffset] * outerWidth )
 		const outOuterY = Math.fround( centerY + segmentStartSides[pointOffset + 1] * outerWidth )
 		const outOuterZ = Math.fround( centerZ + segmentStartSides[pointOffset + 2] * outerWidth )
@@ -1483,14 +1584,118 @@ function emitDirectUnaliasedVariableLine(
 		minZ = Math.min( minZ, Math.min( innerZ, Math.min( inOuterZ, outOuterZ ) ) )
 		maxZ = Math.max( maxZ, Math.max( innerZ, Math.max( inOuterZ, outOuterZ ) ) )
 
-		indices[indexOffset] = incomingEnd0 + turnBit
-		indices[indexOffset + 1] = incomingEnd0 + outerBias
-		indices[indexOffset + 2] = incomingEnd0 + 1 + turnBit
+		const checkChanges = trackChanges && changed === 0
+		const roundSegs = hasMultiSegRound ? ( Math.ceil( Math.abs( angle ) * angleToSegments ) || 1 ) : 1
+		if ( roundSegs <= 1 ) {
+			const i0 = incomingEnd0 + turnBit
+			const i1 = incomingEnd0 + outerBias
+			const i2 = incomingEnd0 + 1 + turnBit
+			if ( checkChanges ) {
+				changed |= ( indices[indexOffset] ^ i0 ) | ( indices[indexOffset + 1] ^ i1 ) | ( indices[indexOffset + 2] ^ i2 )
+			}
+			indices[indexOffset] = i0
+			indices[indexOffset + 1] = i1
+			indices[indexOffset + 2] = i2
+			indexOffset += 3
+		} else {
+			const pivot = incomingEnd0 + turnBit
+			const outerStart = incomingEnd0 + 1 - turnBit
+			const outerEnd = incomingEnd0 + 3 - turnBit
+			const startRadialX = inOuterX64 - centerX
+			const startRadialY = inOuterY64 - centerY
+			const startRadialZ = inOuterZ64 - centerZ
+			const crossX = ny * startRadialZ - nz * startRadialY
+			const crossY = nz * startRadialX - nx * startRadialZ
+			const crossZ = nx * startRadialY - ny * startRadialX
+			const dotN = nx * startRadialX + ny * startRadialY + nz * startRadialZ
+			const axisDotX = nx * dotN
+			const axisDotY = ny * dotN
+			const axisDotZ = nz * dotN
+			const baseX = centerX + axisDotX
+			const baseY = centerY + axisDotY
+			const baseZ = centerZ + axisDotZ
+			const radX = startRadialX - axisDotX
+			const radY = startRadialY - axisDotY
+			const radZ = startRadialZ - axisDotZ
+			let stepCos, stepSin
+			if ( roundSegs === 2 ) {
+				stepCos = 1 / scale
+				const unitInset = joinData[info + JOIN_INSET]
+				stepSin = ( positiveTurn ? unitInset : -unitInset ) * stepCos
+			} else if ( roundSegs === 4 ) {
+				const cHalf = 1 / scale
+				const unitInset = joinData[info + JOIN_INSET]
+				const sHalf = ( positiveTurn ? unitInset : -unitInset ) * cHalf
+				stepCos = Math.sqrt( 0.5 + 0.5 * cHalf )
+				stepSin = sHalf / ( 2 * stepCos )
+			} else if ( roundSegs === 8 ) {
+				const cHalf = 1 / scale
+				const unitInset = joinData[info + JOIN_INSET]
+				const sHalf = ( positiveTurn ? unitInset : -unitInset ) * cHalf
+				const cQuarter = Math.sqrt( 0.5 + 0.5 * cHalf )
+				stepCos = Math.sqrt( 0.5 + 0.5 * cQuarter )
+				stepSin = sHalf / ( 4 * cQuarter * stepCos )
+			} else {
+				const absStep = Math.abs( angle ) / roundSegs
+				if ( absStep !== cachedAbsStep ) {
+					cachedAbsStep = absStep
+					cachedStepCos = Math.cos( absStep )
+					cachedStepSin = Math.sin( absStep )
+				}
+				stepCos = cachedStepCos
+				stepSin = positiveTurn ? cachedStepSin : -cachedStepSin
+			}
+			let cosine = stepCos
+			let sine = stepSin
+			let prevVertex = outerStart
+			for ( let segment = 1; segment < roundSegs; segment++ ) {
+				const fx = Math.fround( baseX + radX * cosine + crossX * sine )
+				const fy = Math.fround( baseY + radY * cosine + crossY * sine )
+				const fz = Math.fround( baseZ + radZ * cosine + crossZ * sine )
+				positions[extraOffset] = fx
+				positions[extraOffset + 1] = fy
+				positions[extraOffset + 2] = fz
+				normals[extraOffset] = nx
+				normals[extraOffset + 1] = ny
+				normals[extraOffset + 2] = nz
+				extraOffset += 3
+				if ( fx < minX ) minX = fx
+				if ( fx > maxX ) maxX = fx
+				if ( fy < minY ) minY = fy
+				if ( fy > maxY ) maxY = fy
+				if ( fz < minZ ) minZ = fz
+				if ( fz > maxZ ) maxZ = fz
+				const nextFanVertex = extraVertex++
+				const t1 = positiveTurn ? prevVertex : nextFanVertex
+				const t2 = positiveTurn ? nextFanVertex : prevVertex
+				if ( checkChanges ) {
+					changed |= ( indices[indexOffset] ^ pivot ) | ( indices[indexOffset + 1] ^ t1 ) | ( indices[indexOffset + 2] ^ t2 )
+				}
+				indices[indexOffset] = pivot
+				indices[indexOffset + 1] = t1
+				indices[indexOffset + 2] = t2
+				indexOffset += 3
+				prevVertex = nextFanVertex
+				const nextCos = cosine * stepCos - sine * stepSin
+				sine = sine * stepCos + cosine * stepSin
+				cosine = nextCos
+			}
+			const f1 = positiveTurn ? prevVertex : outerEnd
+			const f2 = positiveTurn ? outerEnd : prevVertex
+			if ( checkChanges ) {
+				changed |= ( indices[indexOffset] ^ pivot ) | ( indices[indexOffset + 1] ^ f1 ) | ( indices[indexOffset + 2] ^ f2 )
+			}
+			indices[indexOffset] = pivot
+			indices[indexOffset + 1] = f1
+			indices[indexOffset + 2] = f2
+			indexOffset += 3
+		}
 	}
 
+	if ( changed !== 0 ) indexWriteChanged = true
 	writeTopoBaseQuads(
 		indices, 0, positions, normals, null,
-		0, segmentCount, trackChanges, true, skipTopoBaseQuadWrite
+		0, segmentCount, trackChanges && !indexWriteChanged, true, skipTopoBaseQuadWrite
 	)
 
 	if ( !line.isFloat32Input ) assertFloat32PathSegments( points, false, 0 )
@@ -1500,7 +1705,7 @@ function emitDirectUnaliasedVariableLine(
 	return indexOffset
 }
 
-function emitDirectAliasedVariableLine( line, positions, normals, indices, bounds ) {
+function emitDirectAliasedVariableLine( line, positions, normals, indices, bounds, trackChanges = false ) {
 	const topo = line.topology
 	const points = line.points
 	const normalsSource = line.normals
@@ -1513,6 +1718,10 @@ function emitDirectAliasedVariableLine( line, positions, normals, indices, bound
 	const joinData = topo.joinData
 	const isMiterJoin = topo.joinType === 'miter'
 	const joinLimit = topo.joinLimit
+	const hasMultiSegRound = !!topo.hasMultiSegRound
+	const angleToSegments = hasMultiSegRound ? topo.joinSegments / Math.PI : 0
+	let extraVertex = topo.usedBaseCount ?? segmentCount * 4
+	let extraOffset = extraVertex * 3
 
 	let minX = bounds[0], minY = bounds[1], minZ = bounds[2]
 	let maxX = bounds[3], maxY = bounds[4], maxZ = bounds[5]
@@ -1533,6 +1742,11 @@ function emitDirectAliasedVariableLine( line, positions, normals, indices, bound
 	minY = Math.min( minY, Math.min( p0y, p1y ) ); maxY = Math.max( maxY, Math.max( p0y, p1y ) )
 	minZ = Math.min( minZ, Math.min( p0z, p1z ) ); maxZ = Math.max( maxZ, Math.max( p0z, p1z ) )
 
+	let changed = 0
+	if ( trackChanges ) {
+		changed |= indices[0] | ( indices[1] ^ 1 ) | ( indices[2] ^ 2 ) |
+			( indices[3] ^ 2 ) | ( indices[4] ^ 1 ) | ( indices[5] ^ 3 )
+	}
 	indices[0] = 0; indices[1] = 1; indices[2] = 2
 	indices[3] = 2; indices[4] = 1; indices[5] = 3
 
@@ -1541,6 +1755,9 @@ function emitDirectAliasedVariableLine( line, positions, normals, indices, bound
 	let nextVertex = 4
 	let quadIndexOffset = 6
 	let extraIndexOffset = segmentCount * 6
+	let cachedAbsStep = -1
+	let cachedStepCos = 1
+	let cachedStepSin = 0
 
 	for (
 		let pointIndex = 1, pointOffset = 3, inSide3 = 0, info = JOIN_STRIDE;
@@ -1584,6 +1801,14 @@ function emitDirectAliasedVariableLine( line, positions, normals, indices, bound
 			const curEndLeft = nextVertex
 			const curEndRight = nextVertex + 1
 			nextVertex += 2
+			if ( trackChanges ) {
+				changed |= ( indices[quadIndexOffset] ^ prevEndLeft ) |
+					( indices[quadIndexOffset + 1] ^ curEndLeft ) |
+					( indices[quadIndexOffset + 2] ^ prevEndRight ) |
+					( indices[quadIndexOffset + 3] ^ prevEndRight ) |
+					( indices[quadIndexOffset + 4] ^ curEndLeft ) |
+					( indices[quadIndexOffset + 5] ^ curEndRight )
+			}
 			indices[quadIndexOffset] = prevEndLeft
 			indices[quadIndexOffset + 1] = curEndLeft
 			indices[quadIndexOffset + 2] = prevEndRight
@@ -1613,9 +1838,12 @@ function emitDirectAliasedVariableLine( line, positions, normals, indices, bound
 		const innerX = Math.fround( centerX + joinData[info + JOIN_MITER] * innerScale )
 		const innerY = Math.fround( centerY + joinData[info + JOIN_MITER + 1] * innerScale )
 		const innerZ = Math.fround( centerZ + joinData[info + JOIN_MITER + 2] * innerScale )
-		const inOuterX = Math.fround( centerX + segmentEndSides[inSide3] * outerWidth )
-		const inOuterY = Math.fround( centerY + segmentEndSides[inSide3 + 1] * outerWidth )
-		const inOuterZ = Math.fround( centerZ + segmentEndSides[inSide3 + 2] * outerWidth )
+		const inOuterX64 = centerX + segmentEndSides[inSide3] * outerWidth
+		const inOuterY64 = centerY + segmentEndSides[inSide3 + 1] * outerWidth
+		const inOuterZ64 = centerZ + segmentEndSides[inSide3 + 2] * outerWidth
+		const inOuterX = Math.fround( inOuterX64 )
+		const inOuterY = Math.fround( inOuterY64 )
+		const inOuterZ = Math.fround( inOuterZ64 )
 		const outOuterX = Math.fround( centerX + segmentStartSides[pointOffset] * outerWidth )
 		const outOuterY = Math.fround( centerY + segmentStartSides[pointOffset + 1] * outerWidth )
 		const outOuterZ = Math.fround( centerZ + segmentStartSides[pointOffset + 2] * outerWidth )
@@ -1625,19 +1853,12 @@ function emitDirectAliasedVariableLine( line, positions, normals, indices, bound
 			positions[per3] = innerX; positions[per3 + 1] = innerY; positions[per3 + 2] = innerZ
 			positions[csl3] = outOuterX; positions[csl3 + 1] = outOuterY; positions[csl3 + 2] = outOuterZ
 			positions[csr3] = innerX; positions[csr3 + 1] = innerY; positions[csr3 + 2] = innerZ
-			indices[extraIndexOffset] = prevEndRight
-			indices[extraIndexOffset + 1] = prevEndLeft
-			indices[extraIndexOffset + 2] = curStartLeft
 		} else {
 			positions[pel3] = innerX; positions[pel3 + 1] = innerY; positions[pel3 + 2] = innerZ
 			positions[per3] = inOuterX; positions[per3 + 1] = inOuterY; positions[per3 + 2] = inOuterZ
 			positions[csl3] = innerX; positions[csl3 + 1] = innerY; positions[csl3 + 2] = innerZ
 			positions[csr3] = outOuterX; positions[csr3 + 1] = outOuterY; positions[csr3 + 2] = outOuterZ
-			indices[extraIndexOffset] = prevEndLeft
-			indices[extraIndexOffset + 1] = curStartRight
-			indices[extraIndexOffset + 2] = prevEndRight
 		}
-		extraIndexOffset += 3
 
 		minX = Math.min( minX, Math.min( innerX, Math.min( inOuterX, outOuterX ) ) )
 		maxX = Math.max( maxX, Math.max( innerX, Math.max( inOuterX, outOuterX ) ) )
@@ -1646,6 +1867,127 @@ function emitDirectAliasedVariableLine( line, positions, normals, indices, bound
 		minZ = Math.min( minZ, Math.min( innerZ, Math.min( inOuterZ, outOuterZ ) ) )
 		maxZ = Math.max( maxZ, Math.max( innerZ, Math.max( inOuterZ, outOuterZ ) ) )
 
+		const checkChanges = trackChanges && changed === 0
+		const roundSegs = hasMultiSegRound ? ( Math.ceil( Math.abs( angle ) * angleToSegments ) || 1 ) : 1
+		if ( roundSegs <= 1 ) {
+			const i0 = positiveTurn ? prevEndRight : prevEndLeft
+			const i1 = positiveTurn ? prevEndLeft : curStartRight
+			const i2 = positiveTurn ? curStartLeft : prevEndRight
+			if ( checkChanges ) {
+				changed |= ( indices[extraIndexOffset] ^ i0 ) |
+					( indices[extraIndexOffset + 1] ^ i1 ) |
+					( indices[extraIndexOffset + 2] ^ i2 )
+			}
+			indices[extraIndexOffset] = i0
+			indices[extraIndexOffset + 1] = i1
+			indices[extraIndexOffset + 2] = i2
+			extraIndexOffset += 3
+		} else {
+			const pivot = positiveTurn ? prevEndRight : prevEndLeft
+			const outerStart = positiveTurn ? prevEndLeft : prevEndRight
+			const outerEnd = positiveTurn ? curStartLeft : curStartRight
+			const startRadialX = inOuterX64 - centerX
+			const startRadialY = inOuterY64 - centerY
+			const startRadialZ = inOuterZ64 - centerZ
+			const crossX = ny * startRadialZ - nz * startRadialY
+			const crossY = nz * startRadialX - nx * startRadialZ
+			const crossZ = nx * startRadialY - ny * startRadialX
+			const dotN = nx * startRadialX + ny * startRadialY + nz * startRadialZ
+			const axisDotX = nx * dotN
+			const axisDotY = ny * dotN
+			const axisDotZ = nz * dotN
+			const baseX = centerX + axisDotX
+			const baseY = centerY + axisDotY
+			const baseZ = centerZ + axisDotZ
+			const radX = startRadialX - axisDotX
+			const radY = startRadialY - axisDotY
+			const radZ = startRadialZ - axisDotZ
+			let stepCos, stepSin
+			if ( roundSegs === 2 ) {
+				stepCos = 1 / scale
+				const unitInset = joinData[info + JOIN_INSET]
+				stepSin = ( positiveTurn ? unitInset : -unitInset ) * stepCos
+			} else if ( roundSegs === 4 ) {
+				const cHalf = 1 / scale
+				const unitInset = joinData[info + JOIN_INSET]
+				const sHalf = ( positiveTurn ? unitInset : -unitInset ) * cHalf
+				stepCos = Math.sqrt( 0.5 + 0.5 * cHalf )
+				stepSin = sHalf / ( 2 * stepCos )
+			} else if ( roundSegs === 8 ) {
+				const cHalf = 1 / scale
+				const unitInset = joinData[info + JOIN_INSET]
+				const sHalf = ( positiveTurn ? unitInset : -unitInset ) * cHalf
+				const cQuarter = Math.sqrt( 0.5 + 0.5 * cHalf )
+				stepCos = Math.sqrt( 0.5 + 0.5 * cQuarter )
+				stepSin = sHalf / ( 4 * cQuarter * stepCos )
+			} else {
+				const absStep = Math.abs( angle ) / roundSegs
+				if ( absStep !== cachedAbsStep ) {
+					cachedAbsStep = absStep
+					cachedStepCos = Math.cos( absStep )
+					cachedStepSin = Math.sin( absStep )
+				}
+				stepCos = cachedStepCos
+				stepSin = positiveTurn ? cachedStepSin : -cachedStepSin
+			}
+			let cosine = stepCos
+			let sine = stepSin
+			let prevVertex = outerStart
+			for ( let segment = 1; segment < roundSegs; segment++ ) {
+				const fx = Math.fround( baseX + radX * cosine + crossX * sine )
+				const fy = Math.fround( baseY + radY * cosine + crossY * sine )
+				const fz = Math.fround( baseZ + radZ * cosine + crossZ * sine )
+				positions[extraOffset] = fx
+				positions[extraOffset + 1] = fy
+				positions[extraOffset + 2] = fz
+				normals[extraOffset] = nx
+				normals[extraOffset + 1] = ny
+				normals[extraOffset + 2] = nz
+				extraOffset += 3
+				if ( fx < minX ) minX = fx
+				if ( fx > maxX ) maxX = fx
+				if ( fy < minY ) minY = fy
+				if ( fy > maxY ) maxY = fy
+				if ( fz < minZ ) minZ = fz
+				if ( fz > maxZ ) maxZ = fz
+				const nextFanVertex = extraVertex++
+				const t1 = positiveTurn ? prevVertex : nextFanVertex
+				const t2 = positiveTurn ? nextFanVertex : prevVertex
+				if ( checkChanges ) {
+					changed |= ( indices[extraIndexOffset] ^ pivot ) |
+						( indices[extraIndexOffset + 1] ^ t1 ) |
+						( indices[extraIndexOffset + 2] ^ t2 )
+				}
+				indices[extraIndexOffset] = pivot
+				indices[extraIndexOffset + 1] = t1
+				indices[extraIndexOffset + 2] = t2
+				extraIndexOffset += 3
+				prevVertex = nextFanVertex
+				const nextCos = cosine * stepCos - sine * stepSin
+				sine = sine * stepCos + cosine * stepSin
+				cosine = nextCos
+			}
+			const f1 = positiveTurn ? prevVertex : outerEnd
+			const f2 = positiveTurn ? outerEnd : prevVertex
+			if ( checkChanges ) {
+				changed |= ( indices[extraIndexOffset] ^ pivot ) |
+					( indices[extraIndexOffset + 1] ^ f1 ) |
+					( indices[extraIndexOffset + 2] ^ f2 )
+			}
+			indices[extraIndexOffset] = pivot
+			indices[extraIndexOffset + 1] = f1
+			indices[extraIndexOffset + 2] = f2
+			extraIndexOffset += 3
+		}
+
+		if ( trackChanges ) {
+			changed |= ( indices[quadIndexOffset] ^ curStartLeft ) |
+				( indices[quadIndexOffset + 1] ^ curEndLeft ) |
+				( indices[quadIndexOffset + 2] ^ curStartRight ) |
+				( indices[quadIndexOffset + 3] ^ curStartRight ) |
+				( indices[quadIndexOffset + 4] ^ curEndLeft ) |
+				( indices[quadIndexOffset + 5] ^ curEndRight )
+		}
 		indices[quadIndexOffset] = curStartLeft
 		indices[quadIndexOffset + 1] = curEndLeft
 		indices[quadIndexOffset + 2] = curStartRight
@@ -1678,6 +2020,7 @@ function emitDirectAliasedVariableLine( line, positions, normals, indices, bound
 	minZ = Math.min( minZ, Math.min( p2z, p3z ) ); maxZ = Math.max( maxZ, Math.max( p2z, p3z ) )
 
 	if ( !line.isFloat32Input ) assertFloat32PathSegments( points, false, 0 )
+	if ( changed !== 0 ) indexWriteChanged = true
 
 	lastBoundsMinX = minX; lastBoundsMinY = minY; lastBoundsMinZ = minZ
 	lastBoundsMaxX = maxX; lastBoundsMaxY = maxY; lastBoundsMaxZ = maxZ
@@ -1692,8 +2035,6 @@ const singlePassProbeNormals = new Float32Array( 24 )
 const singlePassProbeUvs = new Float32Array( 16 )
 const singlePassProbeIndices16 = new Uint16Array( 15 )
 const singlePassProbeIndices32 = new Uint32Array( 15 )
-let singlePassMiterWarmedUp = false
-let singlePassVariableWarmedUp = false
 const singlePassCapFrame = { normals: singlePassEndNormals, endNormalOffset: 3 }
 const singlePassCapPath = {
 	points: null,
@@ -1964,7 +2305,11 @@ function emitSinglePassOpenMiterSurface( points, pointCount, isFloat32Input, hal
 	return totalLength
 }
 
-function emitSinglePassOpenVariableSurface( points, pointCount, isFloat32Input, halfWidth, surface, join, positions, normals, indices, skipTopoBaseQuadWrite ) {
+function emitSinglePassOpenVariableSurface(
+	points, pointCount, isFloat32Input, halfWidth, surface, join,
+	positions, normals, indices, skipTopoBaseQuadWrite, trackChanges = false,
+	roundCos1 = ( join.type === 'round' ? Math.cos( Math.PI / join.segments ) : -2 )
+) {
 	const segmentCount = pointCount - 1
 	const epsSq = EPSILON * EPSILON
 	const safeRatio = 0.45
@@ -1975,7 +2320,7 @@ function emitSinglePassOpenVariableSurface( points, pointCount, isFloat32Input, 
 	const joinLimit = join.limit
 	const joinSegments = join.segments
 	const minVariableScale = joinType === 'miter' ? joinLimit : -1
-	const singleSegCos = joinType === 'round' ? Math.cos( Math.PI / joinSegments ) + 1e-12 : -2
+	const singleSegCos = joinType === 'round' ? roundCos1 + 1e-12 : -2
 
 	let nxPt = points[0], nyPt = points[1], nzPt = points[2]
 	let prevX = points[3], prevY = points[4], prevZ = points[5]
@@ -2020,6 +2365,7 @@ function emitSinglePassOpenVariableSurface( points, pointCount, isFloat32Input, 
 	let minZ = Math.min( innerZ, inOuterZ ), maxZ = Math.max( innerZ, inOuterZ )
 
 	let indexOffset = segmentCount * 6
+	let changed = 0
 	let maxFiniteScale = Math.SQRT2
 	let tanX = 0, tanY = 0, tanZ = 0
 	let nx = 0, ny = 0, nz = 0
@@ -2165,9 +2511,15 @@ function emitSinglePassOpenVariableSurface( points, pointCount, isFloat32Input, 
 		minZ = Math.min( minZ, Math.min( innerZ, Math.min( inOuterZ, outOuterZ ) ) )
 		maxZ = Math.max( maxZ, Math.max( innerZ, Math.max( inOuterZ, outOuterZ ) ) )
 
-		indices[indexOffset] = incomingEnd0 + turnBit
-		indices[indexOffset + 1] = incomingEnd0 + outerBias
-		indices[indexOffset + 2] = incomingEnd0 + 1 + turnBit
+		const i0 = incomingEnd0 + turnBit
+		const i1 = incomingEnd0 + outerBias
+		const i2 = incomingEnd0 + 1 + turnBit
+		if ( trackChanges ) {
+			changed |= ( indices[indexOffset] ^ i0 ) | ( indices[indexOffset + 1] ^ i1 ) | ( indices[indexOffset + 2] ^ i2 )
+		}
+		indices[indexOffset] = i0
+		indices[indexOffset + 1] = i1
+		indices[indexOffset + 2] = i2
 	}
 
 	if ( !fixedUp ) {
@@ -2222,9 +2574,10 @@ function emitSinglePassOpenVariableSurface( points, pointCount, isFloat32Input, 
 	if ( !( c <= 1e30 && halfWidth >= c * 2e-6 && ( isFloat32Input || minLen >= maxMag * 1e-5 ) ) ) return -1
 	if ( !isFloat32Input && pointCount * 3 === points.length ) assertFloat32PathSegments( points, false, 0 )
 
+	if ( changed !== 0 ) indexWriteChanged = true
 	writeTopoBaseQuads(
 		indices, 0, positions, normals, null,
-		0, segmentCount, false, true, skipTopoBaseQuadWrite
+		0, segmentCount, trackChanges && !indexWriteChanged, true, skipTopoBaseQuadWrite
 	)
 
 	lastBoundsMinX = minX; lastBoundsMinY = minY; lastBoundsMinZ = minZ
@@ -2232,7 +2585,10 @@ function emitSinglePassOpenVariableSurface( points, pointCount, isFloat32Input, 
 	return totalLength
 }
 
-function canDirectUnaliasedFirstJoin( path, frame, maxHalfWidth, join ) {
+function canDirectUnaliasedFirstJoin(
+	path, frame, maxHalfWidth, join,
+	roundCos1 = ( join.type === 'round' ? Math.cos( Math.PI / join.segments ) : -2 )
+) {
 	if ( path.pointCount < 3 ) return false
 	const directions = path.segmentDirections
 	const normals = frame.normals
@@ -2262,7 +2618,7 @@ function canDirectUnaliasedFirstJoin( path, frame, maxHalfWidth, join ) {
 	const cosine = cNorm * cNorm - qNorm * qNorm
 	const sine = 2 * cNorm * qNorm
 	const absSine = Math.abs( sine )
-	const singleSegCos = join.type === 'round' ? Math.cos( Math.PI / join.segments ) + 1e-12 : -2
+	const singleSegCos = join.type === 'round' ? roundCos1 + 1e-12 : -2
 	if ( cosine <= REVERSAL_SPLIT_DOT || ( cosine > 0 && absSine <= 1e-8 ) || cosine < singleSegCos ) return false
 	const scale = ls * invC
 	if ( scale > 16 || ( join.type === 'miter' && scale <= join.limit ) ) return false
@@ -2271,7 +2627,10 @@ function canDirectUnaliasedFirstJoin( path, frame, maxHalfWidth, join ) {
 	return insetLen <= segmentLengths[0] * 0.45 && insetLen <= segmentLengths[1] * 0.45
 }
 
-function emitDirectStreamVariableLine( line, positions, normals, indices, bounds, skipTopoBaseQuadWrite ) {
+function emitDirectStreamVariableLine(
+	line, positions, normals, indices, bounds, skipTopoBaseQuadWrite, trackChanges = false,
+	roundCos1 = ( line.topology.join.type === 'round' ? Math.cos( Math.PI / line.topology.join.segments ) : -2 )
+) {
 	const topo = line.topology
 	const path = topo.path
 	const frame = topo.frame
@@ -2290,7 +2649,7 @@ function emitDirectStreamVariableLine( line, positions, normals, indices, bounds
 	const safeRatio = 0.45
 	const isMiterJoin = join.type === 'miter'
 	const joinLimit = join.limit
-	const singleSegCos = join.type === 'round' ? Math.cos( Math.PI / join.segments ) + 1e-12 : -2
+	const singleSegCos = join.type === 'round' ? roundCos1 + 1e-12 : -2
 
 	let minX = bounds[0], minY = bounds[1], minZ = bounds[2]
 	let maxX = bounds[3], maxY = bounds[4], maxZ = bounds[5]
@@ -2344,6 +2703,7 @@ function emitDirectStreamVariableLine( line, positions, normals, indices, bounds
 	minZ = Math.min( minZ, Math.min( p2z, p3z ) ); maxZ = Math.max( maxZ, Math.max( p2z, p3z ) )
 
 	let indexOffset = segmentCount * 6
+	let changed = 0
 
 	let inDirX = d0x, inDirY = d0y, inDirZ = d0z
 	let prevSegLen = segmentLengths[0]
@@ -2445,18 +2805,25 @@ function emitDirectStreamVariableLine( line, positions, normals, indices, bounds
 		minZ = Math.min( minZ, Math.min( innerZ, Math.min( inOuterZ, outOuterZ ) ) )
 		maxZ = Math.max( maxZ, Math.max( innerZ, Math.max( inOuterZ, outOuterZ ) ) )
 
-		indices[indexOffset] = incomingEnd0 + turnBit
-		indices[indexOffset + 1] = incomingEnd0 + outerBias
-		indices[indexOffset + 2] = incomingEnd0 + 1 + turnBit
+		const i0 = incomingEnd0 + turnBit
+		const i1 = incomingEnd0 + outerBias
+		const i2 = incomingEnd0 + 1 + turnBit
+		if ( trackChanges ) {
+			changed |= ( indices[indexOffset] ^ i0 ) | ( indices[indexOffset + 1] ^ i1 ) | ( indices[indexOffset + 2] ^ i2 )
+		}
+		indices[indexOffset] = i0
+		indices[indexOffset + 1] = i1
+		indices[indexOffset + 2] = i2
 	}
 
 	const maxVertexMag = topo.maxCoordMagnitude + maxHalfWidth * maxFiniteScale
 	if ( !( maxVertexMag <= 1e30 && topo.minHalfWidth >= maxVertexMag * 2e-6 ) ) return -1
 	if ( !line.isFloat32Input ) assertFloat32PathSegments( points, false, 0 )
 
+	if ( changed !== 0 ) indexWriteChanged = true
 	writeTopoBaseQuads(
 		indices, 0, positions, normals, null,
-		0, segmentCount, false, true, skipTopoBaseQuadWrite
+		0, segmentCount, trackChanges && !indexWriteChanged, true, skipTopoBaseQuadWrite
 	)
 
 	lastBoundsMinX = minX; lastBoundsMinY = minY; lastBoundsMinZ = minZ
@@ -2464,10 +2831,13 @@ function emitDirectStreamVariableLine( line, positions, normals, indices, bounds
 	return indexOffset
 }
 
-function materializeDirectStreamFallback( line, lineIndex, options ) {
+function materializeDirectStreamFallback(
+	line, lineIndex, options,
+	roundCos1 = ( options.join.type === 'round' ? Math.cos( Math.PI / options.join.segments ) : -2 )
+) {
 	const topo = line.topology
 	const { path, frame, topologyNeeds, minHalfWidth, maxHalfWidth, maxCoordMagnitude } = topo
-	const joinData = computeJoinInfos( path, frame, maxHalfWidth, options.join )
+	const joinData = computeJoinInfos( path, frame, maxHalfWidth, options.join, roundCos1 )
 	const innerFactors = resolveInnerJoinFootprints( path, joinData, line.halfWidths, maxHalfWidth, options.join, lineIndex )
 	const topologyMode = getVariableTopologyMode( path, options.join, options.cap )
 	let offsets = null
@@ -2488,17 +2858,22 @@ function materializeDirectStreamFallback( line, lineIndex, options ) {
 	line.fastCanonicalQuads = fastCanonicalQuads
 	line.offsets = offsets
 	if ( topologyMode === 'full' ) {
-		if ( fastCanonicalQuads && !lastJoinHasMultiSegRound ) {
+		if ( fastCanonicalQuads ) {
 			const segmentCount = path.segmentCount
 			const lastSegOffset = ( segmentCount - 1 ) * 3
 			writeSegmentSide( joinScratch.segmentStartSides, 0, frame.normals, 0, path.segmentDirections, 0 )
 			writeSegmentSide( joinScratch.segmentEndSides, lastSegOffset, frame.normals, ( path.pointCount - 1 ) * 3, path.segmentDirections, lastSegOffset )
 			const aliasedCount = lastJoinHasAliased ? lastJoinAliasedCount : 0
+			const usedBaseCount = segmentCount * 4 - aliasedCount * 2
+			const extraRoundVertices = options.join.type === 'round' ? lastJoinExtraRoundVertices : 0
 			line.topology = {
 				directUnaliased: true,
 				hasAliases: lastJoinHasAliased,
+				hasMultiSegRound: lastJoinHasMultiSegRound,
 				joinType: options.join.type,
 				joinLimit: options.join.limit,
+				joinSegments: options.join.segments,
+				usedBaseCount,
 				joinData,
 				innerFactors,
 				positions: null,
@@ -2510,8 +2885,8 @@ function materializeDirectStreamFallback( line, lineIndex, options ) {
 				extraIndices: null,
 				extraIndexCount: 0,
 				pairVertices: null,
-				vertexCount: segmentCount * 4 - aliasedCount * 2,
-				indexCount: segmentCount * 6 + ( path.pointCount - 2 - aliasedCount ) * 3,
+				vertexCount: usedBaseCount + extraRoundVertices,
+				indexCount: segmentCount * 6 + ( path.pointCount - 2 - aliasedCount + extraRoundVertices ) * 3,
 				seamPair: null,
 			}
 		} else {
@@ -2531,10 +2906,9 @@ function emitVariableTopologyLine(
 ) {
 	const topo = line.topology
 	if ( topo.directUnaliased ) {
-		if ( trackChanges ) indexWriteChanged = true
 		const nextOffset = topo.hasAliases
-			? emitDirectAliasedVariableLine( line, positions, normals, indices, bounds )
-			: emitDirectUnaliasedVariableLine( line, positions, normals, indices, bounds, false, skipTopoBaseQuadWrite )
+			? emitDirectAliasedVariableLine( line, positions, normals, indices, bounds, trackChanges )
+			: emitDirectUnaliasedVariableLine( line, positions, normals, indices, bounds, trackChanges, skipTopoBaseQuadWrite )
 		bounds[0] = lastBoundsMinX; bounds[1] = lastBoundsMinY; bounds[2] = lastBoundsMinZ
 		bounds[3] = lastBoundsMaxX; bounds[4] = lastBoundsMaxY; bounds[5] = lastBoundsMaxZ
 		return nextOffset
@@ -2901,7 +3275,10 @@ function emitCompactStripLine(
 	return indexOffset
 }
 
-function buildSurfaceLine( line, lineIndex, options, usePooledLineArrays = false ) {
+function buildSurfaceLine(
+	line, lineIndex, options, usePooledLineArrays = false,
+	roundCos1 = ( options.join.type === 'round' ? Math.cos( Math.PI / options.join.segments ) : -2 )
+) {
 	const topologyNeeds = {
 		tangents: !!( options.needsTangents || options.surface.normalMap ),
 		uvs: !!(
@@ -2958,19 +3335,20 @@ function buildSurfaceLine( line, lineIndex, options, usePooledLineArrays = false
 		( typeof options.surface.bank === 'number' || options.surface.bank == null ) &&
 		minHalfWidth > 0 &&
 		( isFloat32Input || path.minSegmentLength >= maxCoordMagnitude * 1e-5 ) &&
-		canDirectUnaliasedFirstJoin( path, frame, maxHalfWidth, options.join )
+		canDirectUnaliasedFirstJoin( path, frame, maxHalfWidth, options.join, roundCos1 )
 	) {
 		directStream = true
 		topologyMode = 'full'
 		lastJoinHasSplit = false
 		lastJoinHasAliased = false
 		lastJoinHasMultiSegRound = false
+		lastJoinExtraRoundVertices = 0
 		lastFootprintClipped = false
 		lastFootprintCanonicalSafe = true
 		lastJoinMaxScale = 1
 		lastJoinMaxFiniteScale = Math.SQRT2
 	} else {
-		joinData = computeJoinInfos( path, frame, maxHalfWidth, options.join )
+		joinData = computeJoinInfos( path, frame, maxHalfWidth, options.join, roundCos1 )
 		innerFactors = resolveInnerJoinFootprints( path, joinData, halfWidths, maxHalfWidth, options.join, lineIndex )
 		topologyMode = getVariableTopologyMode( path, options.join, options.cap )
 		if ( topologyMode !== 'full' ) {
@@ -3022,7 +3400,6 @@ function buildSurfaceLine( line, lineIndex, options, usePooledLineArrays = false
 			fastCanonicalQuads &&
 			!path.closed &&
 			options.cap.type === 'butt' &&
-			!lastJoinHasMultiSegRound &&
 			!topologyNeeds.tangents &&
 			!topologyNeeds.uvs &&
 			!topologyNeeds.progress &&
@@ -3033,11 +3410,16 @@ function buildSurfaceLine( line, lineIndex, options, usePooledLineArrays = false
 			writeSegmentSide( joinScratch.segmentStartSides, 0, frame.normals, 0, path.segmentDirections, 0 )
 			writeSegmentSide( joinScratch.segmentEndSides, lastSegOffset, frame.normals, ( pointCount - 1 ) * 3, path.segmentDirections, lastSegOffset )
 			const aliasedCount = lastJoinHasAliased ? lastJoinAliasedCount : 0
+			const usedBaseCount = segmentCount * 4 - aliasedCount * 2
+			const extraRoundVertices = options.join.type === 'round' ? lastJoinExtraRoundVertices : 0
 			topology = {
 				directUnaliased: true,
 				hasAliases: lastJoinHasAliased,
+				hasMultiSegRound: lastJoinHasMultiSegRound,
 				joinType: options.join.type,
 				joinLimit: options.join.limit,
+				joinSegments: options.join.segments,
+				usedBaseCount,
 				joinData,
 				innerFactors,
 				positions: null,
@@ -3049,8 +3431,8 @@ function buildSurfaceLine( line, lineIndex, options, usePooledLineArrays = false
 				extraIndices: null,
 				extraIndexCount: 0,
 				pairVertices: null,
-				vertexCount: segmentCount * 4 - aliasedCount * 2,
-				indexCount: segmentCount * 6 + ( pointCount - 2 - aliasedCount ) * 3,
+				vertexCount: usedBaseCount + extraRoundVertices,
+				indexCount: segmentCount * 6 + ( pointCount - 2 - aliasedCount + extraRoundVertices ) * 3,
 				seamPair: null,
 			}
 		} else {
@@ -3737,7 +4119,7 @@ function emitFusedVariableSegmentVerticesAndJoins(
 					pointIndex, incomingInner, incomingOuter, outgoingOuter, outerSlot,
 					centerX, centerY, centerZ, angle,
 					nx, ny, nz,
-					roundSegs
+					roundSegs, scale, joinData[info + JOIN_INSET]
 				)
 			}
 		} else {
@@ -3872,7 +4254,7 @@ function emitVariableJoins(
 					pointIndex, incomingInner, incomingOuter, outgoingOuter, outerSlot,
 					centerX, centerY, centerZ, angle,
 					normalsSource[pointOffset], normalsSource[pointOffset + 1], normalsSource[pointOffset + 2],
-					roundSegs
+					roundSegs, scale, joinData[info + JOIN_INSET]
 				)
 			}
 		} else {
@@ -4081,6 +4463,7 @@ let lastJoinHasSplit = false
 let lastJoinHasAliased = false
 let lastJoinAliasedCount = 0
 let lastJoinHasMultiSegRound = false
+let lastJoinExtraRoundVertices = 0
 let lastJoinMaxScale = 0
 let lastJoinMaxFiniteScale = Math.SQRT2
 let lastJoinMaxUnitInset = 0
@@ -4114,6 +4497,7 @@ function computeCompactMiterOffsets( path, frame, maxHalfWidth, joinLimit, usePo
 	lastJoinHasSplit = false
 	lastJoinHasAliased = false
 	lastJoinHasMultiSegRound = false
+	lastJoinExtraRoundVertices = 0
 	lastFootprintClipped = false
 	lastFootprintCanonicalSafe = true
 
@@ -4200,7 +4584,10 @@ function computeCompactMiterOffsets( path, frame, maxHalfWidth, joinLimit, usePo
 	return offsets
 }
 
-function computeJoinInfos( path, frame, maxHalfWidth = 0, join = DEFAULT_JOIN_OPTIONS ) {
+function computeJoinInfos(
+	path, frame, maxHalfWidth = 0, join = DEFAULT_JOIN_OPTIONS,
+	roundCos1 = ( join.type === 'round' ? Math.cos( Math.PI / join.segments ) : -2 )
+) {
 	const pointCount = path.pointCount
 	const data = acquireScratch( 'data', pointCount * JOIN_STRIDE )
 	const segmentStartSides = acquireScratch( 'segmentStartSides', path.segmentCount * 3 )
@@ -4214,7 +4601,18 @@ function computeJoinInfos( path, frame, maxHalfWidth = 0, join = DEFAULT_JOIN_OP
 	const isMiterJoin = join.type === 'miter'
 	const isRoundJoin = join.type === 'round'
 	const joinLimit = join.limit
-	const singleSegCos = isRoundJoin ? Math.cos( Math.PI / join.segments ) + 1e-12 : -2
+	const joinSegments = join.segments
+	const segStepAngle = isRoundJoin ? Math.PI / joinSegments : 0
+	const c1 = isRoundJoin ? roundCos1 : -2
+	const singleSegCos = isRoundJoin ? c1 + 1e-12 : -2
+	const c2 = isRoundJoin && joinSegments >= 2 ? 2 * c1 * c1 - 1 : -2
+	const c3 = isRoundJoin && joinSegments >= 4 ? 2 * c1 * c2 - c1 : -2
+	const c4 = isRoundJoin && joinSegments >= 4 ? 2 * c2 * c2 - 1 : -2
+	const c7 = isRoundJoin && joinSegments >= 8 ? 2 * c3 * c4 - c1 : -2
+	const c8 = isRoundJoin && joinSegments >= 8 ? 2 * c4 * c4 - 1 : -2
+	const cos2Lo = joinSegments === 2 ? -2 : c2 + 1e-12
+	const cos4Lo = joinSegments === 4 ? -2 : c4 + 1e-12
+	const cos8Lo = joinSegments === 8 ? -2 : c8 + 1e-12
 	const hasCusps = path.hasCusps
 	const cusps = path.cusps
 	const normals = frame.normals
@@ -4228,6 +4626,10 @@ function computeJoinInfos( path, frame, maxHalfWidth = 0, join = DEFAULT_JOIN_OP
 	let hasAliased = false
 	let aliasedCount = 0
 	let hasMultiSegRound = false
+	let extraRoundVertices = 0
+	let prevCosine = -2
+	let prevAbsAngle = 0
+	const angleToSegments = isRoundJoin ? joinSegments / Math.PI : 0
 	let maxScale = 0
 	let maxFiniteScale = Math.SQRT2
 	let maxUnitInset = 0
@@ -4350,10 +4752,47 @@ function computeJoinInfos( path, frame, maxHalfWidth = 0, join = DEFAULT_JOIN_OP
 		// For round joins, |\sin(\theta)| < |\theta|, so whenever `cosine >= singleSegCos`
 		// (`|\theta| < \pi / segments`), storing `sine` instead of `Math.atan2( sine, cosine )`
 		// yields the exact same `roundSegs = 1` and `turnSign` without an `atan2` call.
-		const belowSingleSegCos = cosine < singleSegCos || pointIndex === 0
-		const exactAngleNeeded = isRoundJoin && belowSingleSegCos
-		if ( exactAngleNeeded ) hasMultiSegRound = true
-		data[info + JOIN_ANGLE] = isFlat ? 0 : ( exactAngleNeeded ? Math.atan2( sine, cosine ) : sine )
+		// Power-of-two segment buckets (`2, 4, 8`) also skip `atan2`: their emitter step
+		// `(cos(\theta / roundSegs), sin(\theta / roundSegs))` comes algebraically from `(scale, unitInset)`.
+		let angle
+		if ( isFlat ) {
+			angle = 0
+		} else if ( !isRoundJoin || ( pointIndex > 0 && cosine >= singleSegCos ) ) {
+			angle = sine
+		} else if ( pointIndex > 0 && invC !== 0 && cosine > REVERSAL_SPLIT_DOT ) {
+			if ( joinSegments >= 2 && cosine <= c1 - 1e-12 && cosine >= cos2Lo ) {
+				angle = ( sine > 0 ? 1.5 : -1.5 ) * segStepAngle
+				hasMultiSegRound = true
+				extraRoundVertices += 1
+			} else if ( joinSegments >= 4 && cosine <= c3 - 1e-12 && cosine >= cos4Lo ) {
+				angle = ( sine > 0 ? 3.5 : -3.5 ) * segStepAngle
+				hasMultiSegRound = true
+				extraRoundVertices += 3
+			} else if ( joinSegments >= 8 && cosine <= c7 - 1e-12 && cosine >= cos8Lo ) {
+				angle = ( sine > 0 ? 7.5 : -7.5 ) * segStepAngle
+				hasMultiSegRound = true
+				extraRoundVertices += 7
+			} else {
+				let absAngle
+				if ( cosine === prevCosine ) {
+					absAngle = prevAbsAngle
+				} else {
+					absAngle = Math.atan2( absSine, cosine )
+					prevCosine = cosine
+					prevAbsAngle = absAngle
+				}
+				angle = sine < 0 ? -absAngle : absAngle
+				const roundSegs = Math.ceil( absAngle * angleToSegments ) || 1
+				if ( roundSegs > 1 ) {
+					hasMultiSegRound = true
+					extraRoundVertices += roundSegs - 1
+				}
+			}
+		} else {
+			angle = Math.atan2( sine, cosine )
+			hasMultiSegRound = true
+		}
+		data[info + JOIN_ANGLE] = angle
 		data[info + JOIN_SCALE] = scale
 		data[info + JOIN_INSET] = unitInset
 		data[info + JOIN_MITER] = miterX
@@ -4365,6 +4804,7 @@ function computeJoinInfos( path, frame, maxHalfWidth = 0, join = DEFAULT_JOIN_OP
 	lastJoinHasAliased = hasAliased
 	lastJoinAliasedCount = aliasedCount
 	lastJoinHasMultiSegRound = hasMultiSegRound
+	lastJoinExtraRoundVertices = extraRoundVertices
 	lastJoinMaxScale = maxScale
 	lastJoinMaxFiniteScale = maxFiniteScale
 	lastJoinMaxUnitInset = maxUnitInset
@@ -4683,7 +5123,8 @@ function getHalfTurnTrigTable( segments ) {
 function emitRoundJoin(
 	state,
 	pointIndex, pivot, outerStart, outerEnd, outerSlot,
-	centerX, centerY, centerZ, angle, normalX, normalY, normalZ, segmentCount
+	centerX, centerY, centerZ, angle, normalX, normalY, normalZ, segmentCount,
+	scale, unitInset
 ) {
 	if ( state.vertexCount + segmentCount - 1 > state.vertexCapacity ) {
 		topoEnsureVertexCapacity( state, state.vertexCount + segmentCount - 1 )
@@ -4711,9 +5152,26 @@ function emitRoundJoin(
 	const radZ = startRadialZ - axisDotZ
 	const outerSide = outerSlot === 0 ? -1 : 1
 	const positiveTurn = angle > 0
-	const stepDelta = angle / segmentCount
-	const stepCos = Math.cos( stepDelta )
-	const stepSin = Math.sin( stepDelta )
+	let stepCos, stepSin
+	if ( segmentCount === 2 ) {
+		stepCos = 1 / scale
+		stepSin = ( positiveTurn ? unitInset : -unitInset ) * stepCos
+	} else if ( segmentCount === 4 ) {
+		const cHalf = 1 / scale
+		const sHalf = ( positiveTurn ? unitInset : -unitInset ) * cHalf
+		stepCos = Math.sqrt( 0.5 + 0.5 * cHalf )
+		stepSin = sHalf / ( 2 * stepCos )
+	} else if ( segmentCount === 8 ) {
+		const cHalf = 1 / scale
+		const sHalf = ( positiveTurn ? unitInset : -unitInset ) * cHalf
+		const cQuarter = Math.sqrt( 0.5 + 0.5 * cHalf )
+		stepCos = Math.sqrt( 0.5 + 0.5 * cQuarter )
+		stepSin = sHalf / ( 4 * cQuarter * stepCos )
+	} else {
+		const stepDelta = angle / segmentCount
+		stepCos = Math.cos( stepDelta )
+		stepSin = Math.sin( stepDelta )
+	}
 	let cosine = stepCos
 	let sine = stepSin
 	let prevVertex = outerStart

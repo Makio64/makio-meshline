@@ -22,7 +22,7 @@ This demo showcases MeshLine shadow casting and receiving with a dynamic multi-l
 - **3D cylindrical tube normals** reconstructed on camera-facing billboards so self-shadowing and light falloff avoid flat-ribbon shadow acne
 - **Dashed lines** properly cast shadows with gaps
 - **Dynamic lighting** with animated RGB spotlights
-- **Soft shadows** using `PCFShadowMap`, `light.shadow.radius`, and spotlight `penumbra`
+- **Soft shadows** without grain: a 3×3 `light.shadow.filterNode` on `PCFShadowMap` ([softShadowFilter.js](https://github.com/Makio64/makio-meshline/blob/main/demo/src/utils/softShadowFilter.js)), and spotlight `penumbra`
 
 ## Basic Setup
 
@@ -30,11 +30,10 @@ Enable shadow casting and receiving on your MeshLine:
 
 ```javascript
 import { MeshLine, circlePositions } from 'makio-meshline'
-import { Mesh, PCFSoftShadowMap, SpotLight } from 'three/webgpu'
+import { Mesh, SpotLight } from 'three/webgpu'
 
-// Enable shadows on the renderer
+// Enable shadows on the renderer (PCFShadowMap is the default type)
 renderer.shadowMap.enabled = true
-renderer.shadowMap.type = PCFSoftShadowMap
 
 // Create a light that casts shadows
 const light = new SpotLight( 0xffffff, 10 )
@@ -91,4 +90,4 @@ line.material.castShadowNode = vec4( 0.7, 0.7, 0.7, 1 )
 1. **Shadow Map Size** - Use appropriate shadow map resolution (1024x1024 is a good balance)
 2. **Shadow Bias** - Adjust `light.shadow.bias` to prevent shadow acne
 3. **Performance** - Shadows add rendering cost; use sparingly for best performance
-4. **Soft Shadows** - Use `PCFSoftShadowMap` for smoother shadow edges
+4. **Soft Shadows** - `WebGPURenderer` filters with `PCFShadowMap`; a larger `light.shadow.radius` softens edges but turns noisy, so the demo sets a `light.shadow.filterNode` that averages 3×3 taps instead

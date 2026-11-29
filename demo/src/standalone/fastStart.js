@@ -21,9 +21,15 @@
 import { WebGPUBackend } from 'three/webgpu'
 
 import { pipelineFingerprint, precompileRecording, recordingForDevice, sharePipelineCompiles } from './pipelineRecording.js'
-import { shouldUploadWithoutMapping, startCompileLanes, uploadWithoutMapping, yieldByTasks, yieldStartup } from './webkitStartup.js'
+import { installFreshShaderModules, shouldUploadWithoutMapping, startCompileLanes, uploadWithoutMapping, yieldByTasks, yieldStartup } from './webkitStartup.js'
 import { compactShaders } from './wgslCompact.js'
-import { cacheShaderModules, isWindowsPlatform, resolvePipelineConcurrency, warmShaderModulesInChunks } from './windowsStartup.js'
+import {
+	cacheShaderModules,
+	isWindowsPlatform,
+	peekEarlyWebGPUDevice,
+	resolvePipelineConcurrency,
+	warmShaderModulesInChunks,
+} from './windowsStartup.js'
 
 export { yieldStartup }
 
@@ -86,7 +92,12 @@ export function installFastStart( { recording, onProgress } = {} ) {
 	// Kept for good: the WGSL must not change between startup and later pipelines.
 	compactShaders()
 
-	// The first device the page asks for: three's, inside renderer.init().
+	// Pick up `<head>` early WebGPU (`window.__earlyWebGPU`) if already in flight or resolved.
+	peekEarlyWebGPUDevice().then( device => {
+		if ( device ) onDevice( device )
+	} )
+
+	// Fallback when `<head>` early WebGPU was skipped: hook Three's `requestDevice` inside renderer.init().
 	if ( globalThis.GPUAdapter ) {
 		const prototype = GPUAdapter.prototype
 		const requestDevice = prototype.requestDevice
@@ -119,11 +130,14 @@ export function installFastStart( { recording, onProgress } = {} ) {
 }
 
 function onDevice( device ) {
+	if ( !device || state.device ) return
 	// What a recording made now will be played on.
 	if ( globalThis.__pipelineCapture ) globalThis.__pipelineCapture.fingerprint = pipelineFingerprint( device )
 	if ( state.finished ) return
 	const concurrency = resolvePipelineConcurrency()
 	if ( !state.capturing ) {
+		// `?freshmodules=on`: under every other wrapper of the device, so that they see its stand-ins.
+		installFreshShaderModules( device )
 		state.shaderCache = cacheShaderModules( device )
 		// Install compile lanes inside sharePipelineCompiles so deduplicated unique requests mirror once.
 		state.lanes = startCompileLanes( device )

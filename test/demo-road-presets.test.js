@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 
 import { fitRoadControlsToSurface, measureRoadSurfaceClearance } from '../demo/src/utils/roadClearance.js'
-import { serializeRoad } from '../demo/src/utils/roadSave.js'
+import { createShareUrl, serializeRoad } from '../demo/src/utils/roadSave.js'
 import MeshLineSurfaceGeometry from '../src/MeshLineSurfaceGeometry.js'
 
 // Load the actual Vite module in Node, resolving its aliases without copying the presets.
@@ -18,7 +18,7 @@ const source = ( await readFile( routeUrl, 'utf8' ) ).replace( /from '(@\/[^']+|
 const routeModuleUrl = `data:text/javascript;base64,${Buffer.from( source ).toString( 'base64' )}`
 const route = await import( routeModuleUrl )
 
-const stageStubUrl = `data:text/javascript;base64,${Buffer.from( 'export default { listen() {} }' ).toString( 'base64' )}`
+const stageStubUrl = `data:text/javascript;base64,${Buffer.from( 'export default { listen( target, ...args ) { target.addEventListener( ...args ) } }' ).toString( 'base64' )}`
 const savesSource = ( await readFile( new URL( '../demo/src/utils/surfaceRoadSaves.js', import.meta.url ), 'utf8' ) ).replace( /from '(@\/[^']+)'/g, ( _, specifier ) => {
 	const url = specifier === '@/makio/three/stage3d' ? stageStubUrl
 		: specifier === '@/utils/surfaceRoadRoute' ? routeModuleUrl
@@ -86,6 +86,86 @@ const createSaves = () => {
 	const saves = Object.assign( Object.create( RoadSaves.prototype ), { demo, ui, suspendAutosave: false } )
 	return { saves, demo, ui, calls }
 }
+
+test( 'a share link opened in a tab already on the editor loads its road, and Back brings the last one back', t => {
+	t.mock.timers.enable( { apis: ['setTimeout'] } )
+	const PAGE = 'https://meshline-demo.makio.io/examples/surface-road'
+	const moved = x => serializeRoad( { name: `Moved by ${x}`, controls: route.defaultControls().map( control => ( { ...control, x: control.x + x } ) ) } )
+	const own = moved( 1 )
+	const shared = moved( 2 )
+	t.after( () => {
+		delete globalThis.window
+		delete globalThis.document
+	} )
+	globalThis.document = { createElement: () => new EventTarget() }
+
+	// With the Navigation API the router pushes the hash itself; without it the browser changes the hash.
+	for ( const navigation of [new EventTarget(), undefined] ) {
+		const location = { href: PAGE, get pathname() { return new URL( this.href ).pathname } }
+		globalThis.window = Object.assign( new EventTarget(), { location, navigation } )
+		const change = ( href, navigationType ) => {
+			location.href = href
+			if ( navigation ) navigation.dispatchEvent( Object.assign( new Event( 'currententrychange' ), { navigationType } ) )
+			else if ( navigationType !== 'replace' ) window.dispatchEvent( new Event( 'hashchange' ) )
+		}
+		window.history = { replaceState: ( state, title, url ) => change( url, 'replace' ) }
+
+		const { demo, ui, calls } = createSaves()
+		const saves = demo.saves = new RoadSaves( demo )
+		let autosave = own
+		saves.saveStore = { available: true, list: () => [], get: () => autosave, autosave: record => autosave = record }
+		const expectRoad = ( record, message, loads ) => {
+			assert.deepEqual( demo.controls, record.controls )
+			assert.equal( ui.saveMessage, message )
+			assert.equal( calls.length, loads )
+		}
+
+		change( createShareUrl( PAGE, shared ), 'push' )
+		assert.equal( calls.length, 0, 'before there is an editor, init() reads the address' )
+		change( PAGE, 'traverse' )
+		demo.editor = { isDragging: false }
+		saves.restoreSavedRoad()
+		expectRoad( own, 'Restored last road', 1 )
+
+		saves.scheduleAutosave()
+		change( createShareUrl( PAGE, shared ), 'push' )
+		t.mock.timers.tick( 1000 )
+		expectRoad( shared, 'Loaded shared road', 2 )
+		assert.equal( autosave, own, 'looking at a shared road leaves the last one as it was' )
+
+		change( PAGE, 'traverse' )
+		expectRoad( own, 'Restored last road', 3 )
+		change( createShareUrl( PAGE, shared ), 'traverse' )
+		expectRoad( shared, 'Loaded shared road', 4 )
+
+		// The first edit saves the road on screen and takes the link out of the address, which loads nothing.
+		saves.scheduleAutosave()
+		t.mock.timers.tick( 1000 )
+		assert.equal( location.href, PAGE )
+		assert.deepEqual( autosave.controls, shared.controls )
+		expectRoad( shared, 'Loaded shared road', 4 )
+
+		// A link whose road cannot be built leaves the one on screen, and the saved one, alone.
+		const broken = serializeRoad( { name: 'Two points', controls: route.defaultControls().slice( 0, 2 ) } )
+		change( createShareUrl( PAGE, broken ), 'push' )
+		t.mock.timers.tick( 1000 )
+		expectRoad( shared, 'Saved road could not be restored', 4 )
+		assert.deepEqual( autosave.controls, shared.controls )
+
+		// Back with nothing saved to go back to: the default road, as on a first visit.
+		const defaults = { controls: route.defaultControls() }
+		demo.resetRoad = () => demo.setControls( defaults.controls )
+		autosave = null
+		change( PAGE, 'traverse' )
+		expectRoad( defaults, '', 5 )
+		change( createShareUrl( PAGE, shared ), 'push' )
+		expectRoad( shared, 'Loaded shared road', 6 )
+
+		// Leaving the page: the path changes before the demo is disposed.
+		if ( navigation ) change( PAGE.replace( 'surface-road', 'waves' ), 'push' )
+		expectRoad( shared, 'Loaded shared road', 6 )
+	}
+} )
 
 test( 'legacy open-road saves enter the circuit editor and export as loops', () => {
 	const legacy = serializeRoad( { name: 'Legacy valley', roadWidth: 8, controls: route.defaultControls() } )

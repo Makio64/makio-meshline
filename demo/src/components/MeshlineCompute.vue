@@ -2,24 +2,24 @@
 	<aside
 		v-show="!noUI"
 		class="MeshlineComputeGui"
-		:data-mode="params.mode"
 		:data-open="params.open ? 'true' : 'false'"
-		aria-label="Compute curve controls"
+		:style="{ '--topo-accent': accent }"
+		aria-label="Fur controls"
 		@pointerdown.stop
 	>
 		<header class="MeshlineComputeGui__header">
 			<div class="MeshlineComputeGui__titleGroup">
 				<span class="MeshlineComputeGui__dot" aria-hidden="true" />
-				<span class="MeshlineComputeGui__title">Compute</span>
+				<span class="MeshlineComputeGui__title">Groom</span>
 				<span class="MeshlineComputeGui__badge" aria-live="polite">
-					{{ activeModeLabel }} · {{ params.curveCount }} curves
+					{{ styleLabel }} · {{ strandsLabel }} strands
 				</span>
 			</div>
 			<button
 				type="button"
 				class="MeshlineComputeGui__collapse"
 				:aria-expanded="String( params.open )"
-				:aria-label="params.open ? 'Collapse compute controls' : 'Expand compute controls'"
+				:aria-label="params.open ? 'Collapse fur controls' : 'Expand fur controls'"
 				:title="params.open ? 'Collapse controls' : 'Expand controls'"
 				@click="params.open = !params.open"
 			>
@@ -31,31 +31,67 @@
 
 		<div class="MeshlineComputeGui__telemetry" role="status" aria-live="polite">
 			<div class="MeshlineComputeGui__stat">
-				<span class="MeshlineComputeGui__statLabel">Curves</span>
-				<strong class="MeshlineComputeGui__statValue">{{ params.curveCount }}</strong>
+				<span class="MeshlineComputeGui__statLabel">Strands</span>
+				<strong class="MeshlineComputeGui__statValue">{{ strandsLabel }}</strong>
 			</div>
 			<div class="MeshlineComputeGui__stat">
 				<span class="MeshlineComputeGui__statLabel">Points</span>
-				<strong class="MeshlineComputeGui__statValue">{{ pointCountLabel }}</strong>
+				<strong class="MeshlineComputeGui__statValue">{{ pointsLabel }}</strong>
 			</div>
 			<div class="MeshlineComputeGui__stat">
-				<span class="MeshlineComputeGui__statLabel">Solver</span>
-				<strong class="MeshlineComputeGui__statValue">{{ activeModeLabel }}</strong>
+				<span class="MeshlineComputeGui__statLabel">Mood</span>
+				<strong class="MeshlineComputeGui__statValue">{{ params.mood }}</strong>
 			</div>
 		</div>
 
 		<div v-show="params.open" class="MeshlineComputeGui__body">
-			<div class="MeshlineComputeGui__toggles" role="group" aria-label="Simulation mode">
+			<div class="MeshlineComputeGui__toggles" role="group" aria-label="Hairstyle">
 				<button
-					v-for="mode in modes"
-					:key="mode.id"
+					v-for="style in api.styles"
+					:key="style.id"
 					type="button"
 					class="MeshlineComputeGui__toggle"
-					:aria-pressed="String( params.mode === mode.id )"
-					@click="api.setMode( mode.id )"
+					:data-control-id="`style-${style.id}`"
+					:aria-pressed="String( params.style === style.id )"
+					@click="api.setStyle( style.id )"
 				>
-					<span class="MeshlineComputeGui__toggleDot" aria-hidden="true" />
-					<span>{{ mode.label }}</span>
+					{{ style.label }}
+				</button>
+			</div>
+
+			<div class="MeshlineComputeGui__swatches" role="group" aria-label="Coat">
+				<button
+					v-for="coat in api.coats"
+					:key="coat.id"
+					type="button"
+					class="MeshlineComputeGui__swatch"
+					:data-control-id="`coat-${coat.id}`"
+					:style="{ '--swatch': coat.colors[0], '--swatch-other': coat.colors[1] }"
+					:aria-pressed="String( params.coat === coat.id )"
+					:aria-label="coat.label"
+					:title="coat.label"
+					@click="api.setCoat( coat.id )"
+				/>
+			</div>
+
+			<div
+				v-for="row in rows"
+				:key="row.id"
+				class="MeshlineComputeGui__row"
+				role="group"
+				:aria-label="row.label"
+			>
+				<span class="MeshlineComputeGui__rowLabel" aria-hidden="true">{{ row.label }}</span>
+				<button
+					v-for="option in row.options"
+					:key="option.id"
+					type="button"
+					class="MeshlineComputeGui__toggle"
+					:data-control-id="`${row.id}-${option.id}`"
+					:aria-pressed="String( row.value === option.id )"
+					@click="row.pick( option.id )"
+				>
+					{{ option.label }}
 				</button>
 			</div>
 
@@ -64,7 +100,7 @@
 					v-for="slider in sliders"
 					:key="slider.id"
 					class="MeshlineComputeGui__control"
-					:style="{ '--slider-fill-color': slider.color, '--slider-progress': slider.progress }"
+					:style="{ '--slider-progress': slider.progress }"
 				>
 					<div class="MeshlineComputeGui__controlHeader">
 						<label :for="slider.id">{{ slider.label }}</label>
@@ -83,6 +119,15 @@
 					>
 				</div>
 			</div>
+
+			<div class="MeshlineComputeGui__actions">
+				<button type="button" class="MeshlineComputeGui__action" data-control-id="shake" @click="api.shake()">
+					<span>Shake</span><kbd>Space</kbd>
+				</button>
+				<button type="button" class="MeshlineComputeGui__action" data-control-id="roll" @click="api.roll()">
+					<span>Roll</span><kbd>R</kbd>
+				</button>
+			</div>
 		</div>
 	</aside>
 </template>
@@ -90,15 +135,10 @@
 <script>
 import { noUI } from '@/makio/utils/detect'
 
-const POINTS_PER_CURVE = 64
-
-const MODES = [
-	{ id: 'autonomous', label: 'Galaxy' },
-	{ id: 'follow', label: 'Follow' },
-	{ id: 'field', label: 'Field' },
-]
+const POINTS_PER_STRAND = 10
 
 const progressPercent = ( value, min, max ) => `${Math.max( 0, Math.min( 100, ( ( value - min ) / ( max - min ) ) * 100 ) ).toFixed( 1 )}%`
+const thousands = value => value >= 1000 ? `${( value / 1000 ).toFixed( value % 1000 ? 1 : 0 )}k` : String( value )
 
 export default {
 	name: 'MeshlineComputeUI',
@@ -108,89 +148,70 @@ export default {
 	data() {
 		return {
 			noUI,
-			modes: MODES,
 		}
 	},
 	computed: {
 		params() {
 			return this.api.params
 		},
-		activeModeLabel() {
-			const match = this.modes.find( mode => mode.id === this.params.mode )
-			return match ? match.label : 'Galaxy'
+		styleLabel() {
+			return this.api.styles.find( style => style.id === this.params.style )?.label ?? ''
 		},
-		pointCountLabel() {
-			const total = this.params.curveCount * POINTS_PER_CURVE
-			return total >= 1000 ? `${( total / 1000 ).toFixed( 1 )}k` : String( total )
+		accent() {
+			return this.api.coats.find( coat => coat.id === this.params.coat )?.accent ?? '#ff8fb0'
+		},
+		rows() {
+			return [
+				{ id: 'ears', label: 'Ears', options: this.api.earKinds, value: this.params.ears, pick: id => this.api.setEars( id ) },
+				{ id: 'nose', label: 'Nose', options: this.api.noses, value: this.params.nose, pick: id => this.api.setNose( id ) },
+			]
+		},
+		strandsLabel() {
+			return thousands( this.params.strands )
+		},
+		pointsLabel() {
+			return thousands( this.params.strands * POINTS_PER_STRAND )
 		},
 		sliders() {
 			const { params } = this
 			return [
 				{
-					id: 'meshline-compute-curves',
-					label: 'Curves',
-					min: 16,
-					max: 320,
-					step: 1,
-					value: params.curveCount,
-					display: String( params.curveCount ),
-					ariaText: `${params.curveCount} curves`,
-					color: '#ff7a9e',
-					progress: progressPercent( params.curveCount, 16, 320 ),
-					onInput: value => this.api.setCurveCount( value, false ),
-					onChange: value => this.api.setCurveCount( value, true ),
+					id: 'groom-strands',
+					label: 'Strands',
+					min: 6000,
+					max: 60000,
+					step: 2000,
+					value: params.strands,
+					display: thousands( params.strands ),
+					ariaText: `${params.strands} strands`,
+					progress: progressPercent( params.strands, 6000, 60000 ),
+					onInput: value => this.api.setStrands( value, false ),
+					onChange: value => this.api.setStrands( value, true ),
 				},
 				{
-					id: 'meshline-compute-mouse',
-					label: 'Mouse strength',
-					min: 0,
-					max: 24,
-					step: 0.1,
-					value: params.mouseStrength,
-					display: params.mouseStrength.toFixed( 1 ),
-					ariaText: `mouse strength ${params.mouseStrength.toFixed( 1 )}`,
-					color: '#fb923c',
-					progress: progressPercent( params.mouseStrength, 0, 24 ),
-					onInput: value => this.api.setMouseStrength( value ),
-				},
-				{
-					id: 'meshline-compute-curl',
-					label: 'Curl strength',
-					min: 0,
-					max: 5,
-					step: 0.05,
-					value: params.curlStrength,
-					display: params.curlStrength.toFixed( 2 ),
-					ariaText: `curl strength ${params.curlStrength.toFixed( 2 )}`,
-					color: '#a78bfa',
-					progress: progressPercent( params.curlStrength, 0, 5 ),
-					onInput: value => this.api.setCurlStrength( value ),
-				},
-				{
-					id: 'meshline-compute-stiffness',
-					label: 'Stiffness',
-					min: 0,
-					max: 1,
-					step: 0.01,
-					value: params.stiffness,
-					display: params.stiffness.toFixed( 2 ),
-					ariaText: `stiffness ${params.stiffness.toFixed( 2 )}`,
-					color: '#38bdf8',
-					progress: progressPercent( params.stiffness, 0, 1 ),
-					onInput: value => this.api.setStiffness( value ),
-				},
-				{
-					id: 'meshline-compute-dash',
-					label: 'Dash spacing',
+					id: 'groom-length',
+					label: 'Length',
 					min: 0.5,
-					max: 4,
-					step: 0.01,
-					value: params.dashSpacing,
-					display: params.dashSpacing.toFixed( 2 ),
-					ariaText: `dash spacing ${params.dashSpacing.toFixed( 2 )}`,
-					color: '#34d399',
-					progress: progressPercent( params.dashSpacing, 0.5, 4 ),
-					onInput: value => this.api.setDashSpacing( value ),
+					max: 1.6,
+					step: 0.05,
+					value: params.length,
+					display: `×${params.length.toFixed( 2 )}`,
+					ariaText: `fur length ${params.length.toFixed( 2 )} times`,
+					progress: progressPercent( params.length, 0.5, 1.6 ),
+					onInput: value => this.api.setLength( value, false ),
+					onChange: value => this.api.setLength( value, true ),
+				},
+				{
+					id: 'groom-breeze',
+					label: 'Breeze',
+					min: 0,
+					max: 1.5,
+					step: 0.05,
+					value: params.breeze,
+					display: params.breeze.toFixed( 2 ),
+					ariaText: `breeze ${params.breeze.toFixed( 2 )}`,
+					progress: progressPercent( params.breeze, 0, 1.5 ),
+					onInput: value => this.api.setBreeze( value ),
 				},
 			]
 		},
@@ -200,7 +221,8 @@ export default {
 
 <style lang="stylus" scoped>
 .MeshlineComputeGui
-	--topo-accent #ff7a9e
+	--topo-accent #ff8fb0
+	--slider-fill-color var(--topo-accent)
 	position fixed
 	top calc(18px + var(--sait, 0px))
 	left calc(18px + var(--sail, 0px))
@@ -210,23 +232,20 @@ export default {
 	box-sizing border-box
 	width unquote('min(292px, calc(100vw - 88px))')
 	padding 12px 14px
-	border 1px solid rgba(255, 255, 255, .11)
-	border-radius 18px
-	background rgba(7, 11, 20, .78)
-	box-shadow 0 18px 42px rgba(0, 0, 0, .42), inset 0 1px 0 rgba(255, 255, 255, .06)
+	border 1px solid rgba(255, 255, 255, .9)
+	border-radius 20px
+	background rgba(255, 255, 255, .7)
+	box-shadow 0 14px 34px rgba(120, 70, 110, .16), inset 0 1px 0 rgba(255, 255, 255, .8)
 	backdrop-filter blur(16px)
 	-webkit-backdrop-filter blur(16px)
-	color rgba(241, 245, 249, .9)
+	color #5a4658
 	font 500 11px/1.25 'Inter', system-ui, -apple-system, sans-serif
 	font-variant-numeric tabular-nums
 	text-align left
 	user-select none
-
-	&[data-mode='follow']
-		--topo-accent #38bdf8
-
-	&[data-mode='field']
-		--topo-accent #a78bfa
+	max-height unquote('calc(100vh - 36px - var(--sait, 0px))')
+	overflow-y auto
+	scrollbar-width none
 
 	&__header
 		display flex
@@ -246,11 +265,10 @@ export default {
 		height 7px
 		border-radius 50%
 		background var(--topo-accent)
-		box-shadow 0 0 10px var(--topo-accent)
-		transition background .2s ease, box-shadow .2s ease
+		transition background .2s ease
 
 	&__title
-		color #fff
+		color #4a3848
 		font-size 10.5px
 		font-weight 750
 		letter-spacing .1em
@@ -258,25 +276,15 @@ export default {
 
 	&__badge
 		padding 3px 8px
-		border 1px solid rgba(255, 122, 158, .3)
+		border 1px solid unquote('color-mix(in srgb, var(--topo-accent) 45%, transparent)')
 		border-radius 999px
-		background rgba(255, 122, 158, .12)
-		color #fda4af
+		background unquote('color-mix(in srgb, var(--topo-accent) 16%, transparent)')
+		color #6b4a62
 		font-size 9.5px
 		font-weight 700
 		letter-spacing .04em
 		white-space nowrap
 		transition border-color .2s ease, background .2s ease, color .2s ease
-
-	&[data-mode='follow'] &__badge
-		border-color rgba(56, 189, 248, .28)
-		background rgba(56, 189, 248, .12)
-		color #7dd3fc
-
-	&[data-mode='field'] &__badge
-		border-color rgba(167, 139, 250, .32)
-		background rgba(167, 139, 250, .14)
-		color #ddd6fe
 
 	&__collapse
 		appearance none
@@ -286,10 +294,10 @@ export default {
 		width 26px
 		height 26px
 		padding 0
-		border 1px solid rgba(255, 255, 255, .1)
-		border-radius 8px
-		background rgba(255, 255, 255, .05)
-		color rgba(226, 232, 240, .78)
+		border 1px solid rgba(90, 70, 88, .14)
+		border-radius 9px
+		background rgba(255, 255, 255, .6)
+		color rgba(90, 70, 88, .8)
 		cursor pointer
 		transition background .16s ease, border-color .16s ease, color .16s ease
 
@@ -300,9 +308,9 @@ export default {
 			transform rotate(-90deg)
 
 		&:hover
-			border-color rgba(255, 255, 255, .22)
-			background rgba(255, 255, 255, .11)
-			color #fff
+			border-color rgba(90, 70, 88, .3)
+			background #fff
+			color #4a3848
 
 		&:focus-visible
 			outline 2px solid var(--topo-accent)
@@ -313,9 +321,9 @@ export default {
 		grid-template-columns repeat(3, minmax(0, 1fr))
 		gap 6px
 		padding 7px 10px
-		border 1px solid rgba(255, 255, 255, .07)
-		border-radius 12px
-		background rgba(15, 23, 42, .52)
+		border 1px solid rgba(255, 255, 255, .7)
+		border-radius 13px
+		background unquote('color-mix(in srgb, var(--topo-accent) 12%, rgba(255, 255, 255, .6))')
 
 	&__stat
 		display grid
@@ -323,14 +331,14 @@ export default {
 		min-width 0
 
 	&__statLabel
-		color rgba(186, 206, 228, .62)
+		color rgba(90, 70, 88, .62)
 		font-size 9px
 		font-weight 650
 		letter-spacing .06em
 		text-transform uppercase
 
 	&__statValue
-		color #fff
+		color #4a3848
 		font-size 13px
 		font-weight 760
 		letter-spacing -.02em
@@ -342,7 +350,29 @@ export default {
 	&__toggles
 		display grid
 		grid-template-columns repeat(3, minmax(0, 1fr))
-		gap 6px
+		gap 5px
+
+	&__row
+		display flex
+		align-items center
+		gap 4px
+
+		.MeshlineComputeGui__toggle
+			flex 1 1 0
+			min-width 0
+			min-height 26px
+			padding 0 2px
+			font-size 8.5px
+			letter-spacing .02em
+
+	&__rowLabel
+		flex none
+		width 30px
+		color rgba(90, 70, 88, .62)
+		font-size 9px
+		font-weight 650
+		letter-spacing .06em
+		text-transform uppercase
 
 	&__toggle
 		appearance none
@@ -351,51 +381,98 @@ export default {
 		justify-content center
 		gap 6px
 		min-height 30px
-		padding 0 8px
-		border 1px solid rgba(255, 255, 255, .1)
-		border-radius 10px
-		background rgba(255, 255, 255, .04)
-		color rgba(226, 232, 240, .72)
-		font 650 10px/1 'Inter', system-ui, -apple-system, sans-serif
-		letter-spacing .05em
+		padding 0 4px
+		border 1px solid rgba(90, 70, 88, .12)
+		border-radius 11px
+		background rgba(255, 255, 255, .55)
+		color rgba(90, 70, 88, .78)
+		font 650 9.5px/1 'Inter', system-ui, -apple-system, sans-serif
+		letter-spacing .04em
 		text-transform uppercase
 		white-space nowrap
 		cursor pointer
 		transition border-color .16s ease, background .16s ease, color .16s ease
 
 		&:hover
-			background rgba(255, 255, 255, .09)
-			color #fff
+			background #fff
+			color #4a3848
 
 		&:focus-visible
 			outline 2px solid var(--topo-accent)
 			outline-offset 2px
 
 		&[aria-pressed='true']
-			border-color rgba(255, 122, 158, .42)
-			background rgba(255, 122, 158, .16)
-			color #fff
+			border-color var(--topo-accent)
+			background unquote('color-mix(in srgb, var(--topo-accent) 30%, #fff)')
+			color #4a3848
 
-			.MeshlineComputeGui__toggleDot
-				background var(--topo-accent)
-				box-shadow 0 0 8px var(--topo-accent)
-				opacity 1
+	&__swatches
+		display flex
+		justify-content space-between
+		gap 6px
+		padding 0 2px
 
-	&[data-mode='follow'] &__toggle[aria-pressed='true']
-		border-color rgba(56, 189, 248, .42)
-		background rgba(56, 189, 248, .16)
-
-	&[data-mode='field'] &__toggle[aria-pressed='true']
-		border-color rgba(167, 139, 250, .42)
-		background rgba(167, 139, 250, .16)
-
-	&__toggleDot
-		width 6px
-		height 6px
+	&__swatch
+		appearance none
+		width 28px
+		height 28px
+		padding 0
+		border 3px solid #fff
 		border-radius 50%
-		background currentColor
-		opacity .45
-		transition background .16s ease, box-shadow .16s ease, opacity .16s ease
+		background linear-gradient(135deg, var(--swatch) 0 52%, var(--swatch-other) 52% 100%)
+		box-shadow 0 0 0 1px rgba(90, 70, 88, .14)
+		cursor pointer
+		transition transform .16s ease, box-shadow .16s ease
+
+		&:hover
+			transform scale(1.1)
+
+		&:focus-visible
+			outline 2px solid var(--topo-accent)
+			outline-offset 2px
+
+		&[aria-pressed='true']
+			box-shadow 0 0 0 2px var(--topo-accent)
+
+	&__actions
+		display grid
+		grid-template-columns repeat(2, minmax(0, 1fr))
+		gap 6px
+
+	&__action
+		appearance none
+		display flex
+		align-items center
+		justify-content center
+		gap 8px
+		min-height 34px
+		border 0
+		border-radius 12px
+		background var(--topo-accent)
+		color #fff
+		font 700 11px/1 'Inter', system-ui, -apple-system, sans-serif
+		letter-spacing .05em
+		text-transform uppercase
+		text-shadow 0 1px 0 rgba(90, 40, 70, .25)
+		cursor pointer
+		transition transform .12s ease, filter .16s ease
+
+		kbd
+			padding 2px 5px
+			border-radius 5px
+			background rgba(255, 255, 255, .3)
+			font inherit
+			font-size 9.5px
+
+		&:hover
+			filter brightness(1.05)
+
+		&:active
+			transform scale(.97)
+
+		&:focus-visible
+			outline 2px solid #4a3848
+			outline-offset 2px
 
 	&__sliders
 		display grid
@@ -412,14 +489,14 @@ export default {
 		gap 8px
 
 		label
-			color rgba(203, 213, 225, .78)
+			color rgba(90, 70, 88, .8)
 			font-size 10px
 			font-weight 600
 			letter-spacing .02em
 			cursor pointer
 
 		strong
-			color #f8fafc
+			color #4a3848
 			font-size 10.5px
 			font-weight 700
 
@@ -428,8 +505,8 @@ export default {
 		--slider-thumb-size 13px
 		--slider-track-radius 999px
 		--slider-thumb-radius 50%
-		--slider-track-color rgba(255, 255, 255, .14)
-		--slider-thumb-color #f8fafc
+		--slider-track-color rgba(90, 70, 88, .14)
+		--slider-thumb-color #fff
 		appearance none
 		inline-size 100%
 		block-size 18px
@@ -455,7 +532,7 @@ export default {
 		border 2px solid var(--slider-fill-color)
 		border-radius var(--slider-thumb-radius)
 		background var(--slider-thumb-color)
-		box-shadow 0 2px 6px rgba(0, 0, 0, .4)
+		box-shadow 0 2px 6px rgba(90, 50, 80, .25)
 		transition transform .12s ease
 
 	input[type='range']:hover::-webkit-slider-thumb
@@ -478,7 +555,7 @@ export default {
 		border 2px solid var(--slider-fill-color)
 		border-radius var(--slider-thumb-radius)
 		background var(--slider-thumb-color)
-		box-shadow 0 2px 6px rgba(0, 0, 0, .4)
+		box-shadow 0 2px 6px rgba(90, 50, 80, .25)
 
 	input[type='range']:focus-visible
 		outline 2px solid var(--slider-fill-color)
@@ -499,7 +576,27 @@ export default {
 		&__collapse,
 		&__collapse svg,
 		&__toggle,
-		&__toggleDot,
+		&__swatch,
+		&__action,
 		input[type='range']::-webkit-slider-thumb
 			transition none
+</style>
+
+<style lang="stylus">
+// The hint takes the top of the page, centred in the room the controls leave until the page is
+// wide (they end 310px from the left, the Demos button starts 106px from the right), and the foot
+// of a narrow page.
+.DemoHint[data-beside-controls]
+	left 50%
+	transform translateX(-50%)
+	&.is-hidden
+		transform translate(-50%, -4px)
+	@media (min-width: 701px) and (max-width: 1100px)
+		left calc(50% + 102px)
+		// As wide as its text rather than the room right of `left`, up to the room it has.
+		width max-content
+		max-width calc(100vw - 440px)
+	@media (max-width: 700px)
+		top auto
+		bottom calc(156px + var(--saib, 0px))
 </style>

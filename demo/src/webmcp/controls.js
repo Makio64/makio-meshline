@@ -4,7 +4,7 @@
 // Plain DOM, so every demo is covered without changes.
 
 const SCOPES = '.DemoControls, .ExampleView'
-const FIELDS = 'button, input[type="range"], input[type="checkbox"], select'
+const FIELDS = 'button, input[type="range"], input[type="checkbox"], input[type="color"], select'
 
 const SKIP = '.DemoFailure, .CodeButton' // the failure card is read apart; site navigation is open_demo's job
 
@@ -64,6 +64,7 @@ function describeField( element ) {
 		}
 	}
 	if ( element.type === 'checkbox' ) return { ...common( element, label, 'checkbox' ), checked: element.checked, element }
+	if ( element.type === 'color' ) return { ...common( element, label, 'color' ), value: element.value, element }
 	return {
 		...common( element, label, 'slider' ),
 		value: Number( element.value ),
@@ -121,6 +122,13 @@ export function sliderValue( control, value ) {
 	return Number( Math.min( snapped, control.max ).toFixed( 10 ) )
 }
 
+// "#f80", "ff8800" or "#FF8800" as the "#ff8800" a colour input holds, or null.
+export function colorValue( value ) {
+	const hex = String( value ?? '' ).trim().replace( /^#/, '' ).toLowerCase()
+	if ( /^[0-9a-f]{3}$/.test( hex ) ) return `#${[...hex].map( digit => digit + digit ).join( '' )}`
+	return /^[0-9a-f]{6}$/.test( hex ) ? `#${hex}` : null
+}
+
 const fire = element => {
 	element.dispatchEvent( new Event( 'input', { bubbles: true } ) )
 	element.dispatchEvent( new Event( 'change', { bubbles: true } ) )
@@ -143,6 +151,13 @@ export function useControl( control, value ) {
 		element.value = String( next )
 		fire( element )
 		return { done: `Set ${control.label} to ${element.value}.` }
+	}
+	if ( control.type === 'color' ) {
+		const next = colorValue( value )
+		if ( next === null ) return { error: `"${control.label}" is a color: pass a hex color such as "#ff8800" as value.` }
+		element.value = next
+		fire( element )
+		return { done: `Set ${control.label} to ${next}.` }
 	}
 	if ( control.type === 'checkbox' && typeof value === 'boolean' && value === control.checked ) return { done: `${control.label} was already ${value ? 'on' : 'off'}.` }
 	element.click()

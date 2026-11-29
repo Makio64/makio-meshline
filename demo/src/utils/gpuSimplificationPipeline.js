@@ -4,6 +4,7 @@
  * the dataset, so switching datasets never recompiles a shader.
  */
 import { storage, uint, uniform } from 'three/tsl'
+import * as THREE from 'three/webgpu'
 import { IndirectStorageBufferAttribute, Matrix4, StorageBufferAttribute, Vector2 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
@@ -215,7 +216,20 @@ export class SimplificationPipeline {
 		const wallStart = performance.now()
 		let cpuSubmitMs, gpuComputeMs, gpuTimingSource
 
-		if ( renderer.hasFeature( 'timestamp-query' ) ) {
+		// three r188 times passes with a GPUTimer and dropped resolveTimestampsAsync(); r187 has only the latter.
+		if ( THREE.GPUTimer && renderer.hasFeature( 'timestamp-query' ) ) {
+			if ( this.needsWarmup ) {
+				this.needsWarmup = false
+				this.dispatch()
+				await queue.onSubmittedWorkDone()
+				if ( isStale() ) return
+			}
+			this.timer ??= new THREE.GPUTimer( renderer )
+			this.timer.begin()
+			cpuSubmitMs = this.dispatch()
+			gpuComputeMs = await this.timer.end()
+			gpuTimingSource = 'timestamp-query'
+		} else if ( renderer.hasFeature( 'timestamp-query' ) ) {
 			const previousTrackTimestamp = backend.trackTimestamp
 			let renderDrain
 			backend.trackTimestamp = true

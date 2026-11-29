@@ -12,10 +12,14 @@ import {
 } from '../demo/src/standalone/wgslCompact.js'
 import {
 	cacheShaderModules,
+	consumeEarlyWebGPUDevice,
 	isFirefoxBrowser,
 	isWindowsPlatform,
+	peekEarlyWebGPUDevice,
 	resolvePipelineConcurrency,
 	resolvePowerPreference,
+	shouldCacheShaderModules,
+	THREE_WEBGPU_FEATURES,
 	warmShaderModulesInChunks,
 	warmTransferPipelines,
 } from '../demo/src/standalone/windowsStartup.js'
@@ -125,6 +129,28 @@ test( 'cacheShaderModules deduplicates identical WGSL per GPUDevice, respects ma
 	assert.equal( compiled.length, 5, 'evicted shader-a recompiles once' )
 
 	cache.unwrap()
+	assert.equal( device.createShaderModule, nativeCreate )
+} )
+
+test( 'cacheShaderModules keeps modules everywhere but WebKit, and ?shadercache decides', () => {
+	assert.equal( shouldCacheShaderModules( '', MAC_CHROME_UA ), true )
+	assert.equal( shouldCacheShaderModules( '', WIN_CHROME_UA ), true )
+	assert.equal( shouldCacheShaderModules( '', SAFARI_UA ), false )
+	assert.equal( shouldCacheShaderModules( '?platform=webkit', MAC_CHROME_UA ), false )
+	assert.equal( shouldCacheShaderModules( '?shadercache=on', SAFARI_UA ), true )
+	assert.equal( shouldCacheShaderModules( '?shadercache=off', WIN_CHROME_UA ), false )
+
+	const nativeCreate = desc => ( { code: desc.code } )
+	const device = { createShaderModule: nativeCreate }
+	const cache = cacheShaderModules( device, { nav: SAFARI_UA } )
+	assert.equal( device.createShaderModule, nativeCreate, 'WebKit keeps three creating its own modules' )
+	assert.notEqual( device.createShaderModule( { code: 'a' } ), device.createShaderModule( { code: 'a' } ) )
+	assert.equal( cache.size(), 0 )
+	cache.unwrap()
+
+	const forced = cacheShaderModules( device, { nav: SAFARI_UA, search: '?shadercache=on' } )
+	assert.equal( device.createShaderModule( { code: 'a' } ), device.createShaderModule( { code: 'a' } ) )
+	forced.unwrap()
 	assert.equal( device.createShaderModule, nativeCreate )
 } )
 
@@ -371,4 +397,31 @@ test( 'wgslCompact optimizes WGSL for Tint/DXC: swizzle-aware privates, unused s
 
 	assert.equal( canonicalizeHelperOrder( shaderOrderA ), shaderOrderB )
 	assert.equal( compactWGSL( shaderOrderA ), compactWGSL( shaderOrderB ) )
+} )
+
+test( 'peekEarlyWebGPUDevice and consumeEarlyWebGPUDevice hand off valid <head> GPUDevices once and ignore lost/failed devices', async () => {
+	assert.equal( THREE_WEBGPU_FEATURES.includes( 'core-features-and-limits' ), true )
+	assert.equal( THREE_WEBGPU_FEATURES.includes( 'timestamp-query' ), true )
+
+	const mockDevice = { label: 'early-gpu' }
+	const host = {
+		__earlyWebGPU: Promise.resolve( { device: mockDevice, lost: false, t0: 1, tReady: 32 } ),
+	}
+
+	assert.equal( await peekEarlyWebGPUDevice( host ), mockDevice )
+	assert.equal( await consumeEarlyWebGPUDevice( host ), mockDevice )
+	assert.equal( host.__earlyWebGPU, null )
+	assert.equal( await consumeEarlyWebGPUDevice( host ), undefined )
+
+	const lostHost = {
+		__earlyWebGPU: Promise.resolve( { device: mockDevice, lost: true } ),
+	}
+	assert.equal( await peekEarlyWebGPUDevice( lostHost ), undefined )
+	assert.equal( await consumeEarlyWebGPUDevice( lostHost ), undefined )
+
+	const failedHost = {
+		__earlyWebGPU: Promise.reject( new Error( 'adapter unavailable' ) ),
+	}
+	assert.equal( await peekEarlyWebGPUDevice( failedHost ), undefined )
+	assert.equal( await consumeEarlyWebGPUDevice( failedHost ), undefined )
 } )

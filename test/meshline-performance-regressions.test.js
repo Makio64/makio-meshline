@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { Fn, uint, uniform, vec3 } from 'three/tsl'
-import { Box3, Frustum, Matrix4, NodeMaterial, PerspectiveCamera, Ray, Raycaster, Scene, StorageBufferAttribute, Vector3 } from 'three/webgpu'
+import { Fn, uint, uniform, vec3, vec4 } from 'three/tsl'
+import { Box3, DataTexture, Frustum, Matrix4, Mesh, NodeMaterial, PerspectiveCamera, Ray, Raycaster, REVISION, Scene, StorageBufferAttribute, Vector3 } from 'three/webgpu'
 
 import MeshLine from '../src/MeshLine.js'
 import MeshLineCompute from '../src/MeshLineCompute.js'
@@ -135,11 +135,11 @@ test( 'billboard vertex graph projects each point once and reuses projected dire
 			assert.equal( ( shader.match( /cameraProjectionMatrix \* vec4/g ) || [] ).length, 0 )
 			// Encoded side is decoded linearly from `abs(joinRole)` without a `< 1.5` branch.
 			assert.doesNotMatch( shader, /1\.5/ )
-			// Two raw projected deltas, the miter sum, and the blended perpendicular;
-			// the fold's half-turn sine reuses `rawTurnDot = dot(projectedDir1, projectedDir2)`.
-			// The 3D turn takes one inverse square root per view-space body, emitted once, and no acos().
-			assert.equal( ( shader.match( /\blength\(/g ) || [] ).length, 4 )
-			assert.equal( ( shader.match( /\binverse[Ss]qrt\(/g ) || [] ).length, 2 )
+			// Only `dirSum.length()` remains a `length()`; raw projected deltas, `foldBlend`,
+			// and the unscaled bisector perpendicular (`unitPerp`) use `dot` + `inverseSqrt`,
+			// plus two `inverseSqrt`s for the 3D `turnCos3` check, and no `acos()`.
+			assert.equal( ( shader.match( /\blength\(/g ) || [] ).length, 1 )
+			assert.equal( ( shader.match( /\binverse[Ss]qrt\(/g ) || [] ).length, 6 )
 			assert.doesNotMatch( shader, /\bacos\(/ )
 			for ( const value of exactFoldValues ) assert.doesNotMatch( shader, value )
 			// Default folds are resolved in the vertex stage: a discard anywhere in
@@ -171,11 +171,11 @@ test( 'exact folds clip in the fragment stage while two-point GPU lines keep the
 		assert.match( exact.vertexShader, /\bfoldRadiusPx\b/ )
 		assert.doesNotMatch( exact.vertexShader, /\bbaseRadiusPx\b/ )
 		assert.equal( ( exact.vertexShader.match( /cameraProjectionMatrix \* vec4/g ) || [] ).length, 0 )
-		assert.equal( ( exact.vertexShader.match( /\blength\(/g ) || [] ).length, 4 )
+		assert.equal( ( exact.vertexShader.match( /\blength\(/g ) || [] ).length, 1 )
 		// What the default shader leaves out lives here, with the 3D turn still
 		// emitted once.
 		for ( const value of exactFoldValues ) assert.match( exact.vertexShader, value )
-		assert.equal( ( exact.vertexShader.match( /\binverse[Ss]qrt\(/g ) || [] ).length, 2 )
+		assert.equal( ( exact.vertexShader.match( /\binverse[Ss]qrt\(/g ) || [] ).length, 7 )
 
 		const round = build( { lines: points, join: { type: 'round' } } )
 		assert.match( round.fragmentShader, /\bdiscard\b/ )
@@ -342,7 +342,7 @@ test( 'MeshLineGPUPath vertex shader uses 2D projection column reads, read-only 
 	assert.doesNotMatch( graph.vertexShader, /cameraProjectionMatrix \* modelViewMatrix/ )
 	assert.equal( ( graph.vertexShader.match( /modelViewMatrix \* vec4/g ) || [] ).length, 4 )
 	assert.equal( ( graph.vertexShader.match( /cameraProjectionMatrix \* vec4/g ) || [] ).length, 0 )
-	assert.equal( ( graph.vertexShader.match( /\blength\s*\(/g ) || [] ).length, 4 )
+	assert.equal( ( graph.vertexShader.match( /\blength\s*\(/g ) || [] ).length, 1 )
 	assert.match( graph.vertexShader, /cameraProjectionMatrix\[\s*0u?\s*\]\.xy/ )
 	assert.match( graph.vertexShader, /cameraProjectionMatrix\[\s*1u?\s*\]\.xy/ )
 	assert.doesNotMatch( graph.vertexShader, /var<storage,\s*read_write>/ )
@@ -447,7 +447,7 @@ test( 'dashed fragment shaders use fract without step, shadow vertex shader avoi
 	const shadowGraph = buildShaderGraph( renderer, shadowLine )
 	// 3 centerline samples (pos, prev, next) inside castShadowPositionNode + 1 final positionLocal transform = 4
 	assert.equal( ( shadowGraph.vertexShader.match( /modelViewMatrix \* vec4/g ) || [] ).length, 4 )
-	assert.equal( ( shadowGraph.vertexShader.match( /\blength\s*\(/g ) || [] ).length, 6 )
+	assert.equal( ( shadowGraph.vertexShader.match( /\blength\s*\(/g ) || [] ).length, 1 )
 	assert.doesNotMatch( shadowGraph.vertexShader, /cameraWorldMatrix \* vec4|modelWorldMatrixInverse \* vec4/ )
 	assert.match( shadowGraph.vertexShader, /cameraWorldMatrix\[\s*0u?\s*\]\.xyz/ )
 	// The world offset is computed once and scales the three columns of the inverse
@@ -1474,19 +1474,20 @@ test( 'Round 5 shader and math optimizations eliminate redundant sqrts, normaliz
 		const renderer = createRenderer( forceWebGL )
 		const points = new Float32Array( [0, 0, 0, 1, 0, 0, 1, 1, 0, 2, 1, 0] )
 
-		// 1. Default geometry fold mode reuses `sinHalfTurn` in `foldBlend` (only 2 explicit `sqrt(` calls:
-		// `sinHalfTurn` and `splitWeight.sqrt()`).
+		// 1. Default geometry fold mode reuses `sinHalfTurnSq` in `foldBlend` via `inverseSqrt`
+		// and fuses `sqrt(splitWeight * sinHalfTurnSq)` into a single `sqrt(` call.
 		const defaultLine = new MeshLine( { lines: points } ).build()
 		const defaultGraph = buildShaderGraph( renderer, defaultLine )
-		assert.match( defaultGraph.vertexShader, /\bsinHalfTurn\b/ )
-		assert.doesNotMatch( defaultGraph.vertexShader, /\btanHalfTurn\b/ )
-		assert.equal( ( defaultGraph.vertexShader.match( /\bsqrt\(/g ) || [] ).length, 2 )
+		assert.match( defaultGraph.vertexShader, /\bsinHalfTurnSq\b/ )
+		assert.doesNotMatch( defaultGraph.vertexShader, /\btanHalfTurn\b|\bsinHalfTurn\b/ )
+		assert.equal( ( defaultGraph.vertexShader.match( /\bsqrt\(/g ) || [] ).length, 1 )
 		defaultLine.dispose()
 
-		// 2. Round joins (`authored = 0`) omit the 3D `turnCos3` calculation and its two `inverseSqrt` calls.
+		// 2. Round joins (`authored = 0`) omit the 3D `turnCos3` calculation and its two `inverseSqrt` calls
+		// (5 vs 7 in exact miter: 2 raw deltas + `foldBlend` + `miterFactor` + `unitPerp`).
 		const roundLine = new MeshLine( { lines: points, join: { type: 'round' } } ).build()
 		const roundGraph = buildShaderGraph( renderer, roundLine )
-		assert.equal( ( roundGraph.vertexShader.match( /\binverse[Ss]qrt\(/g ) || [] ).length, 0 )
+		assert.equal( ( roundGraph.vertexShader.match( /\binverse[Ss]qrt\(/g ) || [] ).length, 5 )
 		roundLine.dispose()
 
 		// 3. Shadow-receiving lines construct unit tube normals directly without `.normalize()` or `length(`,
@@ -1626,4 +1627,738 @@ test( 'Round 6 shader and math optimizations eliminate redundant fragment divisi
 		Math.sin = originalSin
 	}
 } )
+
+test( 'Round 7 branchless billboard shaders, zero-attribute dynamic storage, surface index dirty-tracking, and GPU path/compute fast paths', async () => {
+	const wgslRenderer = createRenderer( false )
+	const glslRenderer = createRenderer( true )
+	const points = new Float32Array( [0, 0, 0, 1, 0.5, 0, 2, 0.8, 0, 3, 0.2, 0] )
+
+	// 1. Billboard vertex shaders evaluate joinRole/side/outgoing/bodyDirection/vFoldSplit branchlessly
+	// without intra-warp `if (...joinRole...)` divergence on both WGSL and GLSL backends.
+	for ( const renderer of [wgslRenderer, glslRenderer] ) {
+		const exactLine = new MeshLine( { lines: points, join: { type: 'miter', fold: 'exact' } } ).build()
+		const exactGraph = buildShaderGraph( renderer, exactLine )
+		assert.doesNotMatch( exactGraph.vertexShader, /if\s*\([^)]*joinRole/ )
+		assert.equal( ( exactGraph.vertexShader.match( /\blength\s*\(/g ) || [] ).length, 1 )
+		exactLine.dispose()
+	}
+
+	// 2. `dynamic('storage')` builds a zero-vertex-attribute procedural template on WebGPU:
+	// no `joinRole`, `progress`, or `endpoint` buffers on geometry, and zero `@location` vertex inputs in WGSL.
+	const storageLine = new MeshLine( { lines: points.slice(), dynamic: 'storage' } ).build()
+	storageLine._onBeforeRender( wgslRenderer )
+	assert.equal( storageLine.positionStorage !== null, true )
+	assert.equal( storageLine.geometry.getAttribute( 'joinRole' ), undefined )
+	assert.equal( storageLine.geometry.getAttribute( 'progress' ), undefined )
+	assert.equal( storageLine.geometry.getAttribute( 'endpoint' ), undefined )
+	assert.equal( storageLine.geometry.getAttribute( 'previous' ), undefined )
+	assert.equal( storageLine.geometry.getAttribute( 'next' ), undefined )
+	const storageGraph = buildShaderGraph( wgslRenderer, storageLine )
+	assert.doesNotMatch( storageGraph.vertexShader, /@location\(/ )
+	assert.equal( ( storageGraph.vertexShader.match( /\blength\s*\(/g ) || [] ).length, 1 )
+	assert.equal( ( storageGraph.vertexShader.match( /\bsqrt\s*\(/g ) || [] ).length, 1 )
+
+	// Switching back to `dynamic( true )` restores standard vertex attributes cleanly.
+	storageLine.dynamic( true )
+	storageLine._onBeforeRender( wgslRenderer )
+	assert.equal( storageLine.positionStorage, null )
+	assert.equal( storageLine.geometry.getAttribute( 'joinRole' ) !== undefined, true )
+	assert.equal( storageLine.geometry.getAttribute( 'position' ) !== undefined, true )
+	storageLine.dispose()
+
+	// `lineCoord.y` in fragment hooks derives side from `joinRole` without allocating a `side` attribute or warning.
+	const coordLine = new MeshLine( { lines: points } )
+		.fragmentColorFn( color => vec3( color.r, lineCoord.y.abs(), color.b ).toVec4() )
+		.build()
+	assert.equal( coordLine.geometry.getAttribute( 'side' ), undefined )
+	const coordGraph = buildShaderGraph( wgslRenderer, coordLine )
+	assert.match( coordGraph.fragmentShader, /vLineCoord/ )
+	coordLine.dispose()
+
+	// 3. Dynamic non-miter `MeshLineSurfaceGeometry` (`bevel` / `round` single-pass, direct-stream, and aliased)
+	// avoids redundant GPU index buffer uploads when turn signs stay unchanged, uploads when a turn flips,
+	// and restricts `index.updateRanges` to active/cleared indices when spare capacity exists.
+	const arcA = new Float32Array( [0, 0, 0, 2, 0, 0.3, 4, 0, 0.9, 6, 0, 1.8, 8, 0, 3.0] )
+	const arcB = new Float32Array( [0, 0, 0, 2, 0, 0.35, 4, 0, 1.0, 6, 0, 1.95, 8, 0, 3.2] )
+	const arcFlip = new Float32Array( [0, 0, 0, 2, 0, -0.35, 4, 0, -1.0, 6, 0, -1.95, 8, 0, -3.2] )
+
+	for ( const surfaceOptions of [
+		{ join: 'bevel' },
+		{ join: { type: 'round', segments: 4 } },
+		{ join: 'bevel', widthCallback: t => 0.8 + 0.2 * t },
+		{ join: 'bevel', lines: new Float32Array( [0, 0, 0, 2, 0, 0, 4, 0, 0, 6, 0, 0.6, 8, 0, 1.6] ) },
+	] ) {
+		const initial = surfaceOptions.lines ?? arcA
+		const surface = new MeshLineSurfaceGeometry( {
+			lines: initial.slice(),
+			dynamic: true,
+			lineWidth: 0.2,
+			...surfaceOptions,
+		} )
+		const indexAttr = surface.getIndex()
+		const v0 = indexAttr.version
+		const nextSameTopology = surfaceOptions.lines
+			? new Float32Array( [0, 0, 0, 2, 0, 0, 4, 0, 0, 6, 0, 0.7, 8, 0, 1.8] )
+			: arcB
+		surface.setPositions( nextSameTopology )
+		assert.equal( surface.getIndex(), indexAttr )
+		assert.equal( indexAttr.version, v0 )
+
+		const nextFlippedTopology = surfaceOptions.lines
+			? new Float32Array( [0, 0, 0, 2, 0, 0, 4, 0, 0, 6, 0, -0.7, 8, 0, -1.8] )
+			: arcFlip
+		surface.setPositions( nextFlippedTopology )
+		assert.equal( surface.getIndex(), indexAttr )
+		assert.equal( indexAttr.version, v0 + 1 )
+		surface.dispose()
+	}
+
+	// Spare index capacity partial upload range check
+	const grownSurface = new MeshLineSurfaceGeometry( {
+		lines: createWave( 6, 0.5, 0 ),
+		dynamic: true,
+		lineWidth: 0.1,
+		join: 'bevel',
+	} )
+	grownSurface.setPositions( createWave( 8, 0.5, 0 ) ) // triggers 1.5x capacity growth
+	const spareIndex = grownSurface.getIndex()
+	assert.equal( spareIndex.array.length > grownSurface.indexCount, true )
+	grownSurface.setPositions( arcA ) // shrinks within CAPACITY_SHRINK while keeping buffer
+	assert.equal( grownSurface.getIndex(), spareIndex )
+	const shrinkCount = grownSurface.indexCount
+	const vAfterShrink = spareIndex.version
+	grownSurface.setPositions( arcB ) // unchanged turn signs -> zero upload
+	assert.equal( spareIndex.version, vAfterShrink )
+	grownSurface.setPositions( arcFlip ) // flipped turn signs -> partial upload of [0, shrinkCount) only
+	assert.equal( spareIndex.version, vAfterShrink + 1 )
+	assert.deepEqual( spareIndex.updateRanges, [{ start: 0, count: shrinkCount }] )
+	grownSurface.dispose()
+
+	// 4. `MeshLineGPUPath` coherent frustum fast-accept & zero `length(` in advanced topology mode,
+	// plus `MeshLineCompute` `mouseDistSq < mouseRadiusSq` guard and `inverseSqrt` constraint loop.
+	const stubRenderer = {
+		isWebGPURenderer: true,
+		backend: { isWebGPUBackend: true, device: {} },
+		async init() {},
+		async computeAsync() {},
+		getSize( target ) {
+			return target.set( 800, 600 )
+		},
+	}
+	const advPath = new MeshLineGPUPath( {
+		lines: points,
+		lineWidth: 0.3,
+		join: { type: 'round', segments: 6 },
+		cap: { type: 'round', segments: 6 },
+	} )
+	assert.equal( await advPath.prepare( stubRenderer, new PerspectiveCamera() ), true )
+	const advGraph = buildShaderGraph( wgslRenderer, advPath.gpuMesh )
+	assert.equal( ( advGraph.vertexShader.match( /\blength\s*\(/g ) || [] ).length, 0 )
+	assert.match( advGraph.vertexShader, /<\s*0\.0/ )
+	advPath.dispose()
+
+	const buildComputeShader = computeNode => {
+		const builder = wgslRenderer.backend.createNodeBuilder( null, wgslRenderer )
+		builder.compute = computeNode
+		return builder.build().computeShader
+	}
+	const computeLines = new MeshLineCompute( { curveCount: 4, pointsPerCurve: 8 } ).build()
+	const mainComputeShader = buildComputeShader( computeLines._computeNode )
+	const constraintShader = buildComputeShader( computeLines._distanceComputeNode )
+	assert.equal( ( mainComputeShader.match( /\blength\s*\(/g ) || [] ).length, 0 )
+	assert.match( mainComputeShader, /mouseDistSq\s*</ )
+	assert.equal( ( constraintShader.match( /\blength\s*\(/g ) || [] ).length, 1 )
+	computeLines.dispose()
+} )
+
+test( 'Round 8 direct u32 storage indexing, branchless WGSL/GLSL control flow, direct multi-segment round joins, and 4x culling chunk bounds', async () => {
+	const wgslRenderer = createRenderer( false )
+	const glslRenderer = createRenderer( true )
+	const points = new Float32Array( [0, 0, 0, 1, 0.5, 0, 2, 0.8, 0, 3, 0.2, 0] )
+
+	// 1. Direct `u32` storage indexing (`dynamic('storage')` and `storagePositions(..., { snap: true })`):
+	// zero `round()` calls, omits `storedProgress` unless read by a hook, and preserves `.morph()` / `.toBuffer()`.
+	const plainStorage = new MeshLine( { lines: points.slice(), dynamic: 'storage' } ).build()
+	plainStorage._onBeforeRender( wgslRenderer )
+	const plainStorageGraph = buildShaderGraph( wgslRenderer, plainStorage )
+	assert.match( plainStorageGraph.vertexShader, /\bstoredPointIdx\b/ )
+	assert.doesNotMatch( plainStorageGraph.vertexShader, /\bround\s*\(/ )
+	assert.doesNotMatch( plainStorageGraph.vertexShader, /\bstoredProgress\b/ )
+	plainStorage.dispose()
+
+	const progressCompute = new MeshLineCompute( {
+		curveCount: 4,
+		pointsPerCurve: 8,
+		widthFn: Fn( ( [w, progress] ) => w.mul( progress.add( 0.5 ) ) ),
+	} ).build()
+	const progressComputeGraph = buildShaderGraph( wgslRenderer, progressCompute )
+	assert.doesNotMatch( progressComputeGraph.vertexShader, /@location\(/ )
+	assert.match( progressComputeGraph.vertexShader, /\bstoredPointIdx\b/ )
+	assert.match( progressComputeGraph.vertexShader, /\bstoredProgress\b/ )
+	assert.doesNotMatch( progressComputeGraph.vertexShader, /\bround\s*\(/ )
+	progressCompute.dispose()
+
+	const bufA = new StorageBufferAttribute( new Float32Array( 4 * 4 ), 4 )
+	const bufB = new StorageBufferAttribute( new Float32Array( 4 * 4 ), 4 )
+	const morphFactor = uniform( 0.35 )
+	const morphedGeo = new MeshLineGeometry( { _templatePointCount: 4 } )
+	const morphedMat = new MeshLineNodeMaterial( {
+		segments: 3,
+		_proceduralOpenSegments: 3,
+		gpuPositionNode: storagePositions( bufA, { pointsPerLine: 4, snap: true, toBuffer: bufB, morph: morphFactor } ),
+	} )
+	const morphedStorage = new Mesh( morphedGeo, morphedMat )
+	const morphedGraph = buildShaderGraph( wgslRenderer, morphedStorage )
+	assert.doesNotMatch( morphedGraph.vertexShader, /@location\(/ )
+	assert.match( morphedGraph.vertexShader, /\bstoredPointIdx\b/ )
+	assert.doesNotMatch( morphedGraph.vertexShader, /\bround\s*\(/ )
+	assert.equal( ( morphedGraph.vertexShader.match( /\.value\[/g ) || [] ).length, 6 )
+	morphedGeo.dispose()
+	morphedMat.dispose()
+
+	// 2. `MeshLineCompute` vertex shader uses zero-attribute procedural `u32` storage reads (3 buffer reads per vertex instead of 6).
+	const computeLines = new MeshLineCompute( { curveCount: 4, pointsPerCurve: 8 } ).build()
+	const computeRenderGraph = buildShaderGraph( wgslRenderer, computeLines )
+	assert.doesNotMatch( computeRenderGraph.vertexShader, /@location\(/ )
+	assert.doesNotMatch( computeRenderGraph.vertexShader, /\bround\s*\(/ )
+	assert.doesNotMatch( computeRenderGraph.vertexShader, /\bstoredProgress\b/ )
+	assert.equal( ( computeRenderGraph.vertexShader.match( /\.value\[/g ) || [] ).length, 3 )
+	computeLines.dispose()
+
+	// 3. Branchless billboard WGSL/GLSL control flow: zero intra-quad `joinRole` branches in vertex shader
+	// (only NaN/endpoint/foldJointRow guards remain) and zero `else` branches in exact-fold fragment shader.
+	for ( const renderer of [wgslRenderer, glslRenderer] ) {
+		const defaultLine = new MeshLine( { lines: points } ).build()
+		const defaultGraph = buildShaderGraph( renderer, defaultLine )
+		assert.equal( ( defaultGraph.vertexShader.match( /\bif\s*\(/g ) || [] ).length <= 7, true )
+		defaultLine.dispose()
+
+		const exactLine = new MeshLine( { lines: points, join: { type: 'miter', fold: 'exact' } } ).build()
+		const exactGraph = buildShaderGraph( renderer, exactLine )
+		assert.equal( ( exactGraph.fragmentShader.match( /\bif\s*\(/g ) || [] ).length <= 3, true )
+		assert.doesNotMatch( exactGraph.fragmentShader, /\belse\b/ )
+		exactLine.dispose()
+	}
+
+	// 4. Direct multi-segment round-join (`segments: 8`) surface emission (`emitDirectUnaliasedVariableLine` and
+	// `emitDirectAliasedVariableLine`) matches batch `buildVariableTopology` oracle at 0-ULP parity, and
+	// short-circuited XOR index tracking skips GPU index uploads when adaptive `roundSegs` stay unchanged.
+	const fillerPts = new Float32Array( [0, 10, 0, 2, 10, 0, 4, 10, 1] )
+	const sharpRoundPtsA = new Float32Array( [
+		0, 0, 0,
+		3, 0, 0,
+		3, 0, 3,
+		6, 0.4, 3,
+		6, 0.8, 0,
+	] )
+	const sharpRoundPtsB = new Float32Array( [
+		0, 0, 0,
+		3.2, 0, 0,
+		3.2, 0, 3.2,
+		6.4, 0.4, 3.2,
+		6.4, 0.8, 0,
+	] )
+	const gentleRoundPts = new Float32Array( [
+		0, 0, 0,
+		3, 0, 0,
+		6, 0, 0.35,
+		9, 0, 0.75,
+		12, 0, 1.2,
+	] )
+	const aliasedRoundPts = new Float32Array( [
+		0, 0, 0,
+		2, 0, 0,
+		4, 0, 0,
+		4, 0, 3,
+		7, 0, 3,
+		10, 0, 3,
+		10, 0, 6,
+	] )
+
+	for ( const [label, testPts, expectAliases] of [
+		['unaliased-round8', sharpRoundPtsA, false],
+		['aliased-round8', aliasedRoundPts, true],
+	] ) {
+		const directOpts = {
+			lineWidth: 0.4,
+			join: { type: 'round', segments: 8 },
+			cap: { type: 'butt' },
+		}
+		const single = new MeshLineSurfaceGeometry( { lines: testPts.slice(), ...directOpts } )
+		const batch = new MeshLineSurfaceGeometry( { lines: [testPts.slice(), fillerPts], ...directOpts } )
+		assert.equal( single._surfaceLines[0].topology.directUnaliased, true, `${label} should use direct variable emitter` )
+		assert.equal( single._surfaceLines[0].topology.hasAliases, expectAliases, `${label} alias flag` )
+
+		const vCount = single.getAttribute( 'position' ).count
+		const iCount = single.getIndex().count
+		for ( const attrName of ['position', 'normal'] ) {
+			assert.deepEqual(
+				Array.from( single.getAttribute( attrName ).array ),
+				Array.from( batch.getAttribute( attrName ).array.subarray( 0, vCount * 3 ) ),
+				`${label} ${attrName} 0-ULP parity`
+			)
+		}
+		assert.deepEqual(
+			Array.from( single.getIndex().array ),
+			Array.from( batch.getIndex().array.subarray( 0, iCount ) ),
+			`${label} index 0-ULP parity`
+		)
+		assert.deepEqual( boxToArray( single.boundingBox ), boxToArray( batch._surfaceLines[0].boundingBox ?? single.boundingBox ) )
+		single.dispose()
+		batch.dispose()
+
+		const fullOpts = {
+			lineWidth: 0.4,
+			join: { type: 'round', segments: 8 },
+			cap: { type: 'round', segments: 6 },
+			needsTangents: true,
+			needsUV: true,
+			needsProgress: true,
+			needsSide: true,
+		}
+		const singleFull = new MeshLineSurfaceGeometry( { lines: testPts.slice(), ...fullOpts } )
+		const batchFull = new MeshLineSurfaceGeometry( { lines: [testPts.slice(), fillerPts], ...fullOpts } )
+		const fullVCount = singleFull.getAttribute( 'position' ).count
+		const fullICount = singleFull.getIndex().count
+		for ( const [attrName, itemSize] of [['position', 3], ['normal', 3], ['tangent', 4], ['uv', 2], ['progress', 1], ['side', 1]] ) {
+			assert.deepEqual(
+				Array.from( singleFull.getAttribute( attrName ).array ),
+				Array.from( batchFull.getAttribute( attrName ).array.subarray( 0, fullVCount * itemSize ) ),
+				`${label} full ${attrName} 0-ULP parity`
+			)
+		}
+		assert.deepEqual(
+			Array.from( singleFull.getIndex().array ),
+			Array.from( batchFull.getIndex().array.subarray( 0, fullICount ) ),
+			`${label} full index 0-ULP parity`
+		)
+		singleFull.dispose()
+		batchFull.dispose()
+	}
+
+	const dynRound = new MeshLineSurfaceGeometry( {
+		lines: sharpRoundPtsA.slice(),
+		dynamic: true,
+		lineWidth: 0.4,
+		join: { type: 'round', segments: 8 },
+	} )
+	const dynRoundIdx = dynRound.getIndex()
+	const dynRoundV0 = dynRoundIdx.version
+	// Same 90-degree turn angles -> identical adaptive roundSegs -> zero index upload!
+	dynRound.setPositions( sharpRoundPtsB )
+	assert.equal( dynRound.getIndex(), dynRoundIdx )
+	assert.equal( dynRoundIdx.version, dynRoundV0 )
+
+	// Shallower turns reduce adaptive roundSegs -> index buffer updates and matches fresh batch oracle!
+	dynRound.setPositions( gentleRoundPts )
+	assert.equal( dynRoundIdx.version, dynRoundV0 + 1 )
+	const gentleBatchRef = new MeshLineSurfaceGeometry( {
+		lines: [gentleRoundPts.slice(), fillerPts],
+		lineWidth: 0.4,
+		join: { type: 'round', segments: 8 },
+	} )
+	assert.deepEqual(
+		Array.from( dynRound.getAttribute( 'position' ).array.subarray( 0, dynRound.vertexCount * 3 ) ),
+		Array.from( gentleBatchRef.getAttribute( 'position' ).array.subarray( 0, dynRound.vertexCount * 3 ) )
+	)
+	assert.deepEqual(
+		Array.from( dynRound.getIndex().array.subarray( 0, dynRound.indexCount ) ),
+		Array.from( gentleBatchRef.getIndex().array.subarray( 0, dynRound.indexCount ) )
+	)
+	dynRound.dispose()
+	gentleBatchRef.dispose()
+
+	// 5. `MeshLineCullingSystem` 4x `_meshLineQuadReplicaVersion` fast path matches per-vertex scan
+	// and automatically invalidates if a caller mutates a non-zero quad corner with `needsUpdate = true`.
+	const mockCullRenderer = {
+		isWebGPURenderer: true,
+		_initialized: true,
+		backend: { isWebGPUBackend: true, device: {} },
+		_compilationPromises: null,
+		_attributes: { update() {} },
+		async init() {},
+		async compileAsync() {},
+		compute() {},
+		async computeAsync() {},
+	}
+	const cullScene = new Scene()
+	const cullCam = new PerspectiveCamera( 60, 1, 0.1, 200 )
+	cullCam.position.set( 0, 0, 20 )
+	cullCam.updateMatrixWorld( true )
+	cullCam.projectionMatrixInverse.copy( cullCam.projectionMatrix ).invert()
+
+	const cullPts = createWave( 64, 2.0, -5 )
+	const fastCullLine = new MeshLine( { lines: cullPts.slice(), lineWidth: 0.3 } ).build()
+	const slowCullLine = new MeshLine( { lines: cullPts.slice(), lineWidth: 0.3 } ).build()
+	assert.equal(
+		fastCullLine.geometry.getAttribute( 'position' )._meshLineQuadReplicaVersion,
+		fastCullLine.geometry.getAttribute( 'position' ).version
+	)
+	delete slowCullLine.geometry.getAttribute( 'position' )._meshLineQuadReplicaVersion
+
+	cullScene.add( fastCullLine, slowCullLine )
+	const culling = new MeshLineCullingSystem( mockCullRenderer, cullScene, {
+		minIndices: 0,
+		minChunks: 0,
+		autoUpdate: false,
+	} )
+	const fastHandle = culling.add( fastCullLine, { chunkSize: 12 } )
+	const slowHandle = culling.add( slowCullLine, { chunkSize: 12 } )
+	assert.deepEqual(
+		Array.from( fastHandle._resources.bounds ),
+		Array.from( slowHandle._resources.bounds )
+	)
+
+	// Mutate vertex 3 (fourth corner of quad 0) directly and mark `needsUpdate = true`:
+	// `position.version` increments past `_meshLineQuadReplicaVersion`, so refresh must scan all 4 corners.
+	const posAttr = fastCullLine.geometry.getAttribute( 'position' )
+	posAttr.setX( 3, 500 )
+	posAttr.needsUpdate = true
+	assert.equal( fastHandle._syncDynamicData(), true )
+	assert.equal( fastHandle._resources.bounds[0] + fastHandle._resources.bounds[4] >= 500, true )
+
+	culling.dispose()
+	fastCullLine.dispose()
+	slowCullLine.dispose()
+} )
+
+test( 'Round 9 shared neighbor slabs, read-only pattern pools, algebraic round joins, and steady-state draw fast paths stay exact', () => {
+	// 1. Single-line MeshLineGeometry shared neighbor slab: position/previous/next view one Float32Array
+	// at +0 / +12 / +24 float offsets (+48 bytes per 4-vertex point) with 0-ULP batch parity.
+	const openPts = createWave( 33, 2.5, -3 )
+	const otherPts = createWave( 5, 1.0, 10 )
+	const singleOpen = new MeshLineGeometry( {
+		lines: openPts.slice(),
+		needsPositions: true,
+		needsPrevious: true,
+		needsNext: true,
+		needsSide: true,
+		needsProgress: true,
+		needsUV: true,
+	} )
+	const batchOpen = new MeshLineGeometry( {
+		lines: [openPts.slice(), otherPts.slice()],
+		needsPositions: true,
+		needsPrevious: true,
+		needsNext: true,
+		needsSide: true,
+		needsProgress: true,
+		needsUV: true,
+	} )
+
+	const posArr = singleOpen.getAttribute( 'position' ).array
+	const prevArr = singleOpen.getAttribute( 'previous' ).array
+	const nextArr = singleOpen.getAttribute( 'next' ).array
+	assert.equal( posArr.buffer, prevArr.buffer )
+	assert.equal( posArr.buffer, nextArr.buffer )
+	assert.equal( posArr.byteOffset, prevArr.byteOffset + 48 )
+	assert.equal( nextArr.byteOffset, posArr.byteOffset + 48 )
+
+	const openVertFloats = 33 * 4 * 3
+	assert.deepEqual(
+		Array.from( posArr ),
+		Array.from( batchOpen.getAttribute( 'position' ).array.subarray( 0, openVertFloats ) )
+	)
+	assert.deepEqual(
+		Array.from( prevArr ),
+		Array.from( batchOpen.getAttribute( 'previous' ).array.subarray( 0, openVertFloats ) )
+	)
+	assert.deepEqual(
+		Array.from( nextArr ),
+		Array.from( batchOpen.getAttribute( 'next' ).array.subarray( 0, openVertFloats ) )
+	)
+	assert.deepEqual(
+		Array.from( singleOpen.getAttribute( 'progress' ).array ),
+		Array.from( batchOpen.getAttribute( 'progress' ).array.subarray( 0, 33 * 4 ) )
+	)
+	assert.deepEqual(
+		Array.from( singleOpen.getAttribute( 'uv' ).array ),
+		Array.from( batchOpen.getAttribute( 'uv' ).array.subarray( 0, 33 * 4 * 2 ) )
+	)
+
+	// Closed loop slab + boundary/seam setPositionRange parity + widthCallback rollback safety
+	const closedPts = new Float32Array( [
+		0, 0, 0,
+		4, 0, 0,
+		4, 3, 1,
+		0, 3, -1,
+	] )
+	const singleClosed = new MeshLineGeometry( { lines: closedPts.slice(), closed: true } )
+	const batchClosed = new MeshLineGeometry( { lines: [closedPts.slice(), otherPts.slice()], closed: [true, false] } )
+	const closedVertFloats = 5 * 4 * 3
+	assert.equal(
+		singleClosed.getAttribute( 'position' ).array.buffer,
+		singleClosed.getAttribute( 'previous' ).array.buffer
+	)
+	assert.deepEqual(
+		Array.from( singleClosed.getAttribute( 'previous' ).array ),
+		Array.from( batchClosed.getAttribute( 'previous' ).array.subarray( 0, closedVertFloats ) )
+	)
+	assert.deepEqual(
+		Array.from( singleClosed.getAttribute( 'next' ).array ),
+		Array.from( batchClosed.getAttribute( 'next' ).array.subarray( 0, closedVertFloats ) )
+	)
+
+	const seamPatch = new Float32Array( [0.5, -0.5, 2.0] )
+	singleClosed.setPositionRange( seamPatch, 0 )
+	batchClosed.setPositionRange( seamPatch, 0, { lineIndex: 0 } )
+	assert.deepEqual(
+		Array.from( singleClosed.getAttribute( 'position' ).array ),
+		Array.from( batchClosed.getAttribute( 'position' ).array.subarray( 0, closedVertFloats ) )
+	)
+	assert.deepEqual(
+		Array.from( singleClosed.getAttribute( 'previous' ).array ),
+		Array.from( batchClosed.getAttribute( 'previous' ).array.subarray( 0, closedVertFloats ) )
+	)
+	assert.deepEqual(
+		Array.from( singleClosed.getAttribute( 'next' ).array ),
+		Array.from( batchClosed.getAttribute( 'next' ).array.subarray( 0, closedVertFloats ) )
+	)
+
+	let throwWidth = false
+	const rollbackGeo = new MeshLineGeometry( {
+		lines: openPts.slice(),
+		needsWidth: true,
+		widthCallback: t => {
+			if ( throwWidth && t > 0.5 ) throw new Error( 'width boom' )
+			return 1 + t
+		},
+	} )
+	const beforeRollbackPos = Array.from( rollbackGeo.getAttribute( 'position' ).array )
+	const beforeRollbackPrev = Array.from( rollbackGeo.getAttribute( 'previous' ).array )
+	const beforeRollbackNext = Array.from( rollbackGeo.getAttribute( 'next' ).array )
+	throwWidth = true
+	assert.throws( () => rollbackGeo.setPositions( createWave( 33, 9.0, 100 ) ), /width boom/ )
+	assert.deepEqual( Array.from( rollbackGeo.getAttribute( 'position' ).array ), beforeRollbackPos )
+	assert.deepEqual( Array.from( rollbackGeo.getAttribute( 'previous' ).array ), beforeRollbackPrev )
+	assert.deepEqual( Array.from( rollbackGeo.getAttribute( 'next' ).array ), beforeRollbackNext )
+
+	// 2. Shared read-only joinRole, side, and canonical index templates stay immutable across
+	// pool growth (multiple generations), dynamic shrink, and topology transitions.
+	const sharedA = new MeshLineGeometry( { lines: createWave( 16, 1, 0 ), needsSide: true } )
+	const sharedB = new MeshLineGeometry( { lines: createWave( 24, 1, 2 ), needsSide: true, usage: 35048 } )
+	assert.equal( sharedA.getAttribute( 'joinRole' ).array.buffer, sharedB.getAttribute( 'joinRole' ).array.buffer )
+	assert.equal( sharedA.getAttribute( 'side' ).array.buffer, sharedB.getAttribute( 'side' ).array.buffer )
+	assert.equal( sharedA.getIndex().array.buffer, sharedB.getIndex().array.buffer )
+
+	const snapshotJoinRoleA = Array.from( sharedA.getAttribute( 'joinRole' ).array )
+	const snapshotIndexA = Array.from( sharedA.getIndex().array )
+	// Force pool growth to a newer generation, then shrink sharedB (which still points at Generation 1).
+	const sharedGrow = new MeshLineGeometry( { lines: createWave( 4096, 1, 0 ), needsSide: true } )
+	sharedB.setPositions( createWave( 6, 1, 0 ) )
+	assert.deepEqual( Array.from( sharedA.getAttribute( 'joinRole' ).array ), snapshotJoinRoleA )
+	assert.deepEqual( Array.from( sharedA.getIndex().array ), snapshotIndexA )
+	assert.notEqual( sharedB.getIndex().array.buffer, sharedA.getIndex().array.buffer )
+
+	const surfA = new MeshLineSurfaceGeometry( { lines: createWave( 20, 1, 0 ), lineWidth: 0.4 } )
+	const surfB = new MeshLineSurfaceGeometry( { lines: createWave( 30, 1, 1 ), lineWidth: 0.4, usage: 35048 } )
+	assert.equal( surfA.getIndex().array.buffer, surfB.getIndex().array.buffer )
+	const surfAIndexView = surfA.getIndex().array
+	const snapshotSurfIndexA = Array.from( surfAIndexView )
+	surfA.setPositions( createWave( 20, 2, 3 ) )
+	assert.equal( surfA.getIndex().array, surfAIndexView )
+	// Force compact surface index pool growth, then shrink surfB and switch topology to bevel:
+	const surfGrow = new MeshLineSurfaceGeometry( { lines: createWave( 4096, 1, 0 ), lineWidth: 0.4 } )
+	surfB.setPositions( createWave( 8, 1, 0 ) )
+	assert.deepEqual( Array.from( surfA.getIndex().array ), snapshotSurfIndexA )
+	assert.notEqual( surfB.getIndex().array.buffer, surfA.getIndex().array.buffer )
+	surfA.buildLine( { lines: createWave( 20, 1, 0 ), lineWidth: 0.4, join: { type: 'bevel' } } )
+	assert.notEqual( surfA.getIndex().array.buffer, surfGrow.getIndex().array.buffer )
+
+	// 3. Algebraic power-of-two (2, 4, 8) round-join stepping in MeshLineSurfaceGeometry:
+	// zero atan2, zero sin, and <= 1 cos call across 2-seg (~35 deg), 4-seg (~80 deg), and 8-seg (~170 deg) corners.
+	const deg35 = 35 * Math.PI / 180
+	const deg115 = 115 * Math.PI / 180
+	const deg285 = 285 * Math.PI / 180
+	const algebraicRoundPts = new Float32Array( [
+		0, 0, 0,
+		4, 0, 0,
+		4 + 4 * Math.cos( deg35 ), 4 * Math.sin( deg35 ), 0,
+		4 + 4 * Math.cos( deg35 ) + 4 * Math.cos( deg115 ), 4 * Math.sin( deg35 ) + 4 * Math.sin( deg115 ), 0,
+		4 + 4 * Math.cos( deg35 ) + 4 * Math.cos( deg115 ) + 4 * Math.cos( deg285 ),
+		4 * Math.sin( deg35 ) + 4 * Math.sin( deg115 ) + 4 * Math.sin( deg285 ),
+		0,
+	] )
+	const origAtan2 = Math.atan2
+	const origCos = Math.cos
+	const origSin = Math.sin
+	let atan2Count = 0
+	let cosCount = 0
+	let sinCount = 0
+	Math.atan2 = ( y, x ) => {
+		atan2Count++
+		return origAtan2( y, x )
+	}
+	Math.cos = x => {
+		cosCount++
+		return origCos( x )
+	}
+	Math.sin = x => {
+		sinCount++
+		return origSin( x )
+	}
+	let algSingle
+	try {
+		algSingle = new MeshLineSurfaceGeometry( {
+			lines: algebraicRoundPts,
+			lineWidth: 0.5,
+			join: { type: 'round', segments: 8 },
+			cap: { type: 'butt' },
+		} )
+	} finally {
+		Math.atan2 = origAtan2
+		Math.cos = origCos
+		Math.sin = origSin
+	}
+	assert.equal( atan2Count, 0 )
+	assert.equal( sinCount, 0 )
+	assert.equal( cosCount <= 1, true )
+
+	const algBatch = new MeshLineSurfaceGeometry( {
+		lines: [algebraicRoundPts, new Float32Array( [0, 10, 0, 2, 10, 0] )],
+		lineWidth: 0.5,
+		join: { type: 'round', segments: 8 },
+		cap: { type: 'butt' },
+	} )
+	assert.deepEqual(
+		Array.from( algSingle.getAttribute( 'position' ).array ),
+		Array.from( algBatch.getAttribute( 'position' ).array.subarray( 0, algSingle.vertexCount * 3 ) )
+	)
+	assert.deepEqual(
+		Array.from( algSingle.getAttribute( 'normal' ).array ),
+		Array.from( algBatch.getAttribute( 'normal' ).array.subarray( 0, algSingle.vertexCount * 3 ) )
+	)
+	assert.deepEqual(
+		Array.from( algSingle.getIndex().array ),
+		Array.from( algBatch.getIndex().array.subarray( 0, algSingle.indexCount ) )
+	)
+
+	// 4. Lazy instance-attribute tracking & steady-state _onBeforeRender fast path
+	const plainLine = new MeshLine().lines( createWave( 8, 1, 0 ) ).build()
+	assert.equal( plainLine._renderedInstanceAttributes, null )
+	assert.equal( plainLine._pendingInstanceAttributes, null )
+	const stubRenderer = { backend: { isWebGPUBackend: true } }
+	plainLine._onBeforeRender( stubRenderer )
+	plainLine._onBeforeRender( stubRenderer )
+	assert.equal( plainLine.geometry._renderer, stubRenderer )
+	assert.equal( plainLine._renderedInstanceAttributes, null )
+
+	const instLine = new MeshLine( { lines: createWave( 8, 1, 0 ), instances: 4 } ).build()
+	const instOffset = instLine.addInstanceAttribute( 'instOffset', 3 )
+	assert.equal( instLine._pendingInstanceAttributes instanceof Set, true )
+	instLine.setInstanceValue( 'instOffset', 0, [1, 2, 3] )
+	assert.equal( instOffset.updateRanges.length, 0 )
+	instLine._onBeforeRender( stubRenderer )
+	assert.equal( instLine._pendingInstanceAttributes, null )
+	assert.equal( instLine._renderedInstanceAttributes instanceof WeakSet, true )
+	instLine.setInstanceValue( 'instOffset', 1, [4, 5, 6] )
+	assert.equal( instOffset.updateRanges.length, 1 )
+
+	singleOpen.dispose()
+	batchOpen.dispose()
+	singleClosed.dispose()
+	batchClosed.dispose()
+	rollbackGeo.dispose()
+	sharedA.dispose()
+	sharedB.dispose()
+	sharedGrow.dispose()
+	surfA.dispose()
+	surfB.dispose()
+	surfGrow.dispose()
+	algSingle.dispose()
+	algBatch.dispose()
+	plainLine.dispose()
+	instLine.dispose()
+} )
+
+test( 'Round 10 procedural UVs, universal procedural templates, widthFn arity, SSA consts, and ring-buffer u32 snap', () => {
+	const wgslRenderer = createRenderer( false )
+	const glslRenderer = createRenderer( true )
+	const points = new Float32Array( [0, 0, 0, 1, 0.5, 0, 2, 0.8, 0, 3, 0.2, 0] )
+	const texture = new DataTexture( new Uint8Array( [255, 255, 255, 255] ), 1, 1 )
+
+	// 1. Procedural UVs: billboard map/alphaMap/uvFn/fragmentColorFn/discardFn derive uv from vProgress/vSide
+	// without allocating an `uv` vertex buffer; explicit `needsUV( true )` still allocates it.
+	for ( const [label, opts] of [
+		['map', { map: texture }],
+		['alphaMap', { alphaMap: texture }],
+		['uvFn', { map: texture, uvFn: coords => coords.mul( 2 ) }],
+		['fragmentColorFn', { fragmentColorFn: ( color, lineUv ) => vec4( color.rgb.mul( lineUv.x ), color.a ) }],
+		['discardFn', { discardFn: ( progress, side, lineUv ) => lineUv.y.greaterThan( 0.5 ) }],
+	] ) {
+		const autoLine = new MeshLine( { lines: points, ...opts } ).build()
+		assert.equal( autoLine.geometry.getAttribute( 'uv' ), undefined, `${label} omits redundant uv attribute` )
+		assert.ok( autoLine.geometry.getAttribute( 'progress' ), `${label} keeps progress attribute` )
+		for ( const renderer of [wgslRenderer, glslRenderer] ) {
+			const graph = buildShaderGraph( renderer, autoLine )
+			assert.match( graph.fragmentShader, /vProgress/ )
+			assert.match( graph.fragmentShader, /vSide/ )
+		}
+		autoLine.dispose()
+
+		const explicitLine = new MeshLine( { lines: points, needsUV: true, ...opts } ).build()
+		assert.ok( explicitLine.geometry.getAttribute( 'uv' ), `${label} explicit needsUV keeps uv attribute` )
+		explicitLine.dispose()
+	}
+
+	// 2. Universal zero-attribute procedural template for open gpuPositionNode lines (including instancing and ring-buffer head)
+	const procLine = new MeshLine()
+		.instances( 8 )
+		.segments( 7 )
+		.gpuPositionNode( Fn( ( [progress] ) => vec3( progress, progress, 0 ) ) )
+		.fragmentColorFn( ( color, lineUv ) => vec4( color.rgb.mul( lineUv.x ), color.a ) )
+		.build()
+	procLine.addInstanceAttributes( { offset: 3, phase: 1 } )
+	assert.deepEqual( Object.keys( procLine.geometry.attributes ).sort(), ['offset', 'phase', 'position'] )
+	const procGraph = buildShaderGraph( wgslRenderer, procLine )
+	assert.match( procGraph.vertexShader, /\bstoredPointIdx\b/ )
+	assert.doesNotMatch( procGraph.vertexShader, /@location\(\s*0\s*\)\s+position/ )
+	procLine.dispose()
+
+	const ringBuffer = new StorageBufferAttribute( 4 * 8, 4 )
+	const head = uniform( 2, 'uint' )
+	const ringLine = new MeshLine()
+		.instances( 4 )
+		.segments( 7 )
+		.gpuPositionNode( storagePositions( ringBuffer, { pointsPerLine: 8, head, snap: true } ) )
+		.build()
+	const ringGraph = buildShaderGraph( wgslRenderer, ringLine )
+	assert.doesNotMatch( ringGraph.vertexShader, /@location\(/ )
+	assert.doesNotMatch( ringGraph.vertexShader, /\bround\s*\(/ )
+	assert.match( ringGraph.vertexShader, /\bstoredHeadBase\b/ )
+	assert.equal( ( ringGraph.vertexShader.match( /\.value\[/g ) || [] ).length, 3 )
+	ringLine.dispose()
+
+	// 3. widthFn that omits `side` evaluates once per vertex instead of 3x; 3-arg widthFn still evaluates foldWidth
+	const width2 = new MeshLine( {
+		lines: points,
+		widthFn: ( w, progress ) => w.mul( progress.add( 0.5 ) ),
+	} ).build()
+	const width2Shader = buildShaderGraph( wgslRenderer, width2 ).vertexShader
+	assert.doesNotMatch( width2Shader, /\bfoldWidth\b/ )
+	width2.dispose()
+
+	const width3 = new MeshLine( {
+		lines: points,
+		widthFn: ( w, progress, side ) => w.mul( progress.add( side ) ),
+	} ).build()
+	const width3Shader = buildShaderGraph( wgslRenderer, width3 ).vertexShader
+	assert.match( width3Shader, /\bfoldWidth\b/ )
+	width3.dispose()
+
+	// 4. SSA .toConst() and branchless dir1Raw/dir2Raw sharply reduce private globals and vertex branches
+	const plainLine = new MeshLine( { lines: points } ).build()
+	const plainVertex = buildShaderGraph( wgslRenderer, plainLine ).vertexShader
+	const privateVarCount = ( plainVertex.match( /\bvar<private>\s+/g ) || [] ).length
+	const vertexIfCount = ( plainVertex.match( /\bif\s*\(/g ) || [] ).length
+	const threeRevision = Number.parseInt( REVISION, 10 )
+	const maxPrivateVars = Number.isFinite( threeRevision ) && threeRevision < 187 ? 32 : 12
+	assert.equal( privateVarCount <= maxPrivateVars, true, `expected <= ${maxPrivateVars} var<private>, got ${privateVarCount}` )
+	assert.equal( vertexIfCount <= 5, true, `expected <= 5 vertex if(), got ${vertexIfCount}` )
+	plainLine.dispose()
+	texture.dispose()
+} )
+
+
+
 

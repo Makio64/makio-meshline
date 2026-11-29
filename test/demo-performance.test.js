@@ -84,12 +84,12 @@ test( 'Venus builds its ray-casting BVH with the default split strategy', async 
 	assert.doesNotMatch( stripComments( rings ), /\bSAH\b|targetLeafSize|maxLeafTris/ )
 } )
 
-test( 'Verlet Ropes measures links and clamps speed without Math.hypot()', async () => {
-	const physics = await read( 'demo/src/utils/verletRopesPhysics.js' )
+test( 'Willow measures links and clamps speed without Math.hypot()', async () => {
+	const physics = await read( 'demo/src/utils/willowPhysics.js' )
 	const link = stripComments( slice( physics, '\nfunction projectCpuLink(', '\n}\n' ) )
-	// The CPU stepper's own step 2, not the WebGPU solver's comment of the same name.
+	// The CPU stepper's own step 1, not the WebGPU solver's comment of the same name.
 	const stepper = slice( physics, '\nexport function stepRopesCpu(', '\n}\n' )
-	const integrate = stripComments( slice( stepper, '// 2. Time-corrected Verlet integration.', '\n\t\t}\n' ) )
+	const integrate = stripComments( slice( stepper, '// 1. Time-corrected Verlet integration', '\n\t\t}\n' ) )
 
 	// Both run for every point of every rope each step.
 	assert.match( link, /const distance = / )
@@ -115,4 +115,21 @@ test( 'GPU Path builds its grid from Float32Arrays', async () => {
 	// The library takes a Float32Array as it is, and converts a nested array on every build.
 	assert.equal( ( source.match( /lines\.push\( straightLineBetween\( /g ) || [] ).length, 2 )
 	assert.doesNotMatch( source, /lines\.push\( \[/ )
+} )
+
+test( 'Fur Dance draws its dense smooth coat in the view only and keeps shadow passes opaque', async () => {
+	const source = await read( 'demo/src/demos/furDance.js' )
+
+	assert.match( source, /useOpaqueShadowPass\( light \)/ )
+	assert.equal( ( source.match( /\.needsUV\( false \)/g ) || [] ).length, 3 )
+	assert.match( source, /storagePositions\( buffers\.coat, \{ pointsPerLine: COAT_POINTS, snap: true \} \)/ )
+	assert.match( source, /stage3d\.renderer\.compute\( fur\.coatPass \)/ )
+	assert.match( source, /stage3d\.camera\.layers\.enable\( VIEW_ONLY \)/ )
+	assert.match( source, /stage3d\.own\( \(\) => stage3d\.camera\.layers\.disable\( VIEW_ONLY \) \)/ )
+	assert.match( source, /fur\.coat\.layers\.set\( VIEW_ONLY \)/ )
+	// The mirror draws every guide strand; the shadow map and the stand-in draw half of them, twice as wide.
+	assert.match( source, /fur\.line\.layers\.set\( MIRROR_ONLY \)/ )
+	assert.match( source, /fur\.far = new MeshLine\(\)\s+\.instances\( count >> 1 \)/ )
+	assert.match( source, /fur\.far\.layers\.set\( STAND_IN_LAYER \)/ )
+	assert.match( source, /light\.shadow\.camera\.layers\.set\( 0 \)\s+light\.shadow\.camera\.layers\.enable\( STAND_IN_LAYER \)/ )
 } )

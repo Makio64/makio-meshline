@@ -63,7 +63,7 @@ const curves = new MeshLineCompute( {
 } ).build()
 ```
 
-Use `MeshLine` for ordinary WebGPU/WebGL2 lines. Use `MeshLineCompute` when curve state should live and evolve on the GPU.
+Use `MeshLine` for ordinary WebGPU/WebGL2 lines. Use `MeshLineCompute` when curve state should live and evolve on the GPU. With `homes()`, `pinRoots()` and `forceFn()` it simulates curves rooted on a surface, such as fur or grass, from your own rest pose and force.
 
 ---
 

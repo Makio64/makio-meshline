@@ -583,10 +583,12 @@ export default {
 	left calc(18px + var(--sail, 0px))
 	gap 10px
 	width unquote('min(400px, calc(100vw - 368px))')
-	max-height calc(100vh - 36px - var(--sait, 0px) - var(--saib, 0px))
+	// It ends above the demo bar at the foot of the page, which a short page brings under it.
+	max-height calc(100vh - 86px - var(--sait, 0px) - var(--saib, 0px))
 
 	&.no-menu
 		width unquote('min(320px, calc(100vw - 324px))')
+		max-height calc(100vh - 36px - var(--sait, 0px) - var(--saib, 0px))
 
 .code-header
 	display flex
@@ -1010,12 +1012,12 @@ export default {
 		bottom calc(114px + var(--saib, 0px))
 		left calc(8px + var(--sail, 0px))
 		width auto
-		max-height min(52vh, 440px)
+		max-height unquote('min(52vh, 440px)')
 
 		&.no-menu
 			top auto
 			width auto
-			max-height min(52vh, 440px)
+			max-height unquote('min(52vh, 440px)')
 
 		&.is-mobile-open
 			display flex

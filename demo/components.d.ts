@@ -14,6 +14,7 @@ declare module 'vue' {
     BurgerButton: typeof import('./src/components/ui/BurgerButton.vue')['default']
     CodeButton: typeof import('./src/components/ui/CodeButton.vue')['default']
     FeatureGallery: typeof import('./src/components/FeatureGallery.vue')['default']
+    FurDance: typeof import('./src/components/FurDance.vue')['default']
     GpuCulling: typeof import('./src/components/GpuCulling.vue')['default']
     GpuSimplification: typeof import('./src/components/GpuSimplification.vue')['default']
     Heist: typeof import('./src/components/Heist.vue')['default']

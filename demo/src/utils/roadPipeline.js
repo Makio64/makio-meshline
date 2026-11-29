@@ -32,10 +32,9 @@ export function createRoadPipeline() {
 
 	// Spatial denoising avoids trails behind the fast-moving cars. Material UVs
 	// never enter the screen-space filter: render it to its own half-size texture.
-	const denoisePass = denoise( aoPass.getTextureNode(), depth, normals, camera )
-	denoisePass.radius.value = 3
-	denoisePass.depthPhi.value = 0.3
-	denoisePass.normalPhi.value = 8
+	const denoisePass = denoise( aoPass.getTextureNode(), { depth, normal: normals, camera } )
+	denoisePass.planePhi.value = 0.2
+	denoisePass.normalPhi.value = 32
 	const denoisedAO = rtt( denoisePass, null, null, {
 		resolutionScale: 0.5,
 		depthBuffer: false,

@@ -1,7 +1,7 @@
 import { LoadingManager, NoToneMapping, PCFShadowMap, PerspectiveCamera, Scene, WebGPURenderer } from 'three/webgpu'
 
 import { keepCoreModeOnWebKit, resizeIfChanged } from '../../standalone/webkitStartup'
-import { cacheShaderModules, resolvePowerPreference, warmTransferPipelines } from '../../standalone/windowsStartup'
+import { cacheShaderModules, consumeEarlyWebGPUDevice, resolvePowerPreference, warmTransferPipelines } from '../../standalone/windowsStartup'
 import stage from '../core/stage'
 import OrbitControl from './controls/OrbitControl'
 
@@ -26,15 +26,19 @@ class Stage3D {
 		this.maxPixelRatio = options.maxPixelRatio ?? this.maxPixelRatio ?? Infinity
 		this._warmPromise = ( async () => {
 			try {
+				const params = new URLSearchParams( window.location.search )
+				const forceWebGL = params.has( 'webgl' )
 				const powerPreference = resolvePowerPreference( window.location?.search ?? '' )
+				const earlyDevice = forceWebGL ? undefined : await consumeEarlyWebGPUDevice()
 				const renderer = new WebGPURenderer( {
 					antialias: true,
 					alpha: false,
 					...( powerPreference ? { powerPreference } : {} ),
+					...( earlyDevice ? { device: earlyDevice } : {} ),
 					// `?webgl` exercises every demo's WebGL2 fallback on a WebGPU browser.
-					forceWebGL: new URLSearchParams( window.location.search ).has( 'webgl' ),
+					forceWebGL,
 					// `?timing` records GPU pass durations into `renderer.info.*.timestamp`.
-					trackTimestamp: new URLSearchParams( window.location.search ).has( 'timing' ),
+					trackTimestamp: params.has( 'timing' ),
 				} )
 				this.renderer = renderer
 
@@ -64,6 +68,9 @@ class Stage3D {
 				if ( renderer.inspector?.domElement ) {
 					document.body.appendChild( renderer.inspector.domElement )
 				}
+
+				// `?shaderaudit` warns of the pipelines built once a demo plays: `window.__shaders.report()`.
+				if ( new URLSearchParams( window.location.search ).has( 'shaderaudit' ) ) ( await import( '../../utils/shaderAudit' ) ).installShaderAudit( renderer, { stage: this } )
 
 				renderer.setAnimationLoop( this.update )
 				return renderer

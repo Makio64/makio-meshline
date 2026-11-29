@@ -62,7 +62,7 @@ if ( shaderTests.length === 0 ) throw new Error( 'No test/*.test.js file imports
 // What the shader tests import. Each profile runs a copy below its consumer, so
 // the tests and the library resolve that profile's `three`; src/ links its own
 // node_modules/three (the pinned release), so node_modules folders stay behind.
-const shaderTestSources = ['src', 'test', 'demo/src/utils', 'docs/.vitepress/theme']
+const shaderTestSources = ['src', 'test', 'demo/src/utils', 'docs/.vitepress/theme', 'docs/public/llms-full.txt']
 
 const argumentsSet = new Set( process.argv.slice( 2 ) )
 const knownArguments = new Set( ['--include-dev-canary', '--dev-canary-only', '--list'] )
@@ -247,7 +247,9 @@ try {
 	// One snapshot for every profile, taken with the tarball.
 	const shaderTestSnapshot = resolve( temporaryDirectory, 'shader-tests' )
 	for ( const source of shaderTestSources ) {
-		await cp( resolve( rootDirectory, source ), resolve( shaderTestSnapshot, source ), {
+		const target = resolve( shaderTestSnapshot, source )
+		await mkdir( dirname( target ), { recursive: true } )
+		await cp( resolve( rootDirectory, source ), target, {
 			recursive: true,
 			filter: path => basename( path ) !== 'node_modules',
 		} )

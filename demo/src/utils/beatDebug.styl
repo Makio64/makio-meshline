@@ -1,0 +1,91 @@
+// What the music detector feels, over the page: under the Sound panel, above the Code button, and on a phone above the demo's name.
+// Dressed like the demo panels: the same glass, header and row grid, as wide as them.
+.BeatDebug
+	--beat-middle #ff6a2b
+	--beat-tip #ffd56e
+	position fixed
+	right calc(18px + var(--sair, 0px))
+	bottom calc(72px + var(--saib, 0px))
+	z-index 24
+	display none
+	box-sizing border-box
+	width 280px
+	padding 0 14px 12px
+	border 1px solid rgba(255, 255, 255, 0.1)
+	border-radius 20px
+	background rgba(8, 9, 12, 0.72)
+	box-shadow 0 12px 30px rgba(0, 0, 0, 0.3)
+	backdrop-filter blur(14px)
+	-webkit-backdrop-filter blur(14px)
+	color rgba(244, 245, 247, 0.62)
+	font 500 12px/1.25 'Inter', system-ui, -apple-system, sans-serif
+	text-align left
+	user-select none
+	&.is-visible
+		display block
+	canvas
+		display block
+	@media (max-width: 720px)
+		right calc(12px + var(--sair, 0px))
+		bottom calc(150px + var(--saib, 0px))
+
+.BeatDebug__head
+	display flex
+	align-items center
+	gap 8px
+	height 40px
+	margin 0 -4px 0 -1px
+	white-space nowrap
+
+.BeatDebug__mark
+	flex none
+	width 10px
+	height 10px
+	border-radius 50%
+	background linear-gradient(135deg, var(--beat-middle), var(--beat-tip))
+	box-shadow inset 0 0 0 1px rgba(255, 255, 255, 0.25)
+
+.BeatDebug__title
+	color #fff
+	font-weight 600
+
+.BeatDebug__note
+	flex 1
+	min-width 0
+	overflow hidden
+	text-overflow ellipsis
+
+.BeatDebug__close
+	appearance none
+	display inline-flex
+	align-items center
+	justify-content center
+	flex none
+	width 28px
+	height 28px
+	margin 0
+	padding 0
+	border 0
+	border-radius 50%
+	background transparent
+	color rgba(244, 245, 247, 0.62)
+	cursor pointer
+	transition background 0.16s ease, color 0.16s ease
+	svg
+		fill none
+		stroke currentColor
+		stroke-width 1.6
+		stroke-linecap round
+	&:hover
+		background rgba(255, 255, 255, 0.08)
+		color #fff
+	&:focus-visible
+		outline 2px solid var(--beat-middle)
+		outline-offset 2px
+	@media (pointer: coarse)
+		width 40px
+		height 40px
+
+@media (prefers-reduced-motion: reduce)
+	.BeatDebug__close
+		transition none

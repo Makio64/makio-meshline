@@ -3,6 +3,7 @@ import { color, cos, Fn, fwidth, mix, normalWorld, positionWorld, positionWorldD
 import { DirectionalLight, Fog, HemisphereLight, Mesh, MeshStandardNodeMaterial, PlaneGeometry, RepeatWrapping, TextureLoader } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { useOpaqueShadowPass } from '@/utils/opaqueShadowNode'
 import { terrainHeight } from '@/utils/surfaceRoadRoute'
 
 // The haze on the horizon, which the fog fades the terrain into.
@@ -35,6 +36,7 @@ function createSun() {
 	sun.shadow.normalBias = 0.05
 	Object.assign( sun.shadow.camera, { near: 1, far: 170, left: -SHADOW_EXTENT, right: SHADOW_EXTENT, top: SHADOW_EXTENT, bottom: -SHADOW_EXTENT } )
 	sun.shadow.camera.updateProjectionMatrix()
+	useOpaqueShadowPass( sun )
 	return sun
 }
 
@@ -63,17 +65,17 @@ const sky = Fn( () => {
  * the same grass: the road's verges and embankments grow into the meadow they
  * stand on. Those take `grass` alone, since no survey was drawn on an earthwork.
  */
-function createGroundColors() {
-	const noise = stage3d.own( new TextureLoader().load( '/textures/noises/perlin/rgb-256x256.png' ) )
+function createGroundColors( noiseTexture = null ) {
+	const noise = noiseTexture ?? stage3d.own( new TextureLoader().load( '/textures/noises/perlin/rgb-256x256.png' ) )
 	noise.wrapS = RepeatWrapping
 	noise.wrapT = RepeatWrapping
 
 	const grass = Fn( () => {
 		const ground = positionWorld.xz
 		// Three octaves of one noise: meadows from above, tufts from a car, blades from the driver's seat.
-		const meadows = texture( noise, ground.div( 150 ) ).r
-		const tufts = texture( noise, ground.div( 13 ) ).g
-		const blades = texture( noise, ground.div( 1.7 ) ).b
+		const meadows = texture( noise, ground.div( 150 ) ).r.toConst()
+		const tufts = texture( noise, ground.div( 13 ) ).g.toConst()
+		const blades = texture( noise, ground.div( 1.7 ) ).b.toConst()
 		const dryness = positionWorld.y.mul( 0.2 ).add( meadows ).smoothstep( 0.2, 0.9 )
 		return mix( color( LUSH_COLOR ), color( DRY_COLOR ), dryness ).mul( tufts.mul( 0.2 ).add( blades.mul( 0.16 ) ).add( 0.82 ) )
 	} )()
@@ -81,13 +83,13 @@ function createGroundColors() {
 	const surveyed = Fn( () => {
 		const ground = positionWorld.xz
 		const height = positionWorld.y
-		const slope = normalWorld.xz.length().div( normalWorld.y ).max( 1e-4 )
+		const slope = normalWorld.xz.length().div( normalWorld.y ).max( 1e-4 ).toConst()
 
 		// A line `pixels` wide wherever the height crosses a multiple of `interval`.
 		const contour = ( interval, pixels ) => {
-			const level = height.div( interval )
-			const toLine = level.sub( 0.5 ).fract().sub( 0.5 ).abs()
-			const perPixel = fwidth( level )
+			const level = height.div( interval ).toConst()
+			const toLine = level.sub( 0.5 ).fract().sub( 0.5 ).abs().toConst()
+			const perPixel = fwidth( level ).toConst()
 			return toLine.div( perPixel ).smoothstep( pixels - 0.5, pixels + 0.5 ).oneMinus()
 				// Level ground would spread its line into a blotch: keep it under a metre wide.
 				.mul( toLine.mul( interval ).div( slope ).smoothstep( 0.3, 0.5 ).oneMinus() )
@@ -97,10 +99,10 @@ function createGroundColors() {
 		const contours = contour( CONTOUR_STEP, 0.6 ).mul( 0.16 ).add( contour( CONTOUR_STEP * CONTOUR_INDEX, 1.1 ).mul( 0.2 ) )
 
 		// Metres to the nearest grid line on each axis: a cross is a short stroke of both.
-		const toGrid = ground.div( SURVEY_GRID ).sub( 0.5 ).fract().sub( 0.5 ).abs().mul( SURVEY_GRID )
-		const perPixel = fwidth( ground )
-		const stroke = toGrid.div( perPixel ).smoothstep( 0.4, 1.4 ).oneMinus()
-		const arm = toGrid.smoothstep( SURVEY_ARM - 0.1, SURVEY_ARM + 0.1 ).oneMinus()
+		const toGrid = ground.div( SURVEY_GRID ).sub( 0.5 ).fract().sub( 0.5 ).abs().mul( SURVEY_GRID ).toConst()
+		const perPixel = fwidth( ground ).toConst()
+		const stroke = toGrid.div( perPixel ).smoothstep( 0.4, 1.4 ).oneMinus().toConst()
+		const arm = toGrid.smoothstep( SURVEY_ARM - 0.1, SURVEY_ARM + 0.1 ).oneMinus().toConst()
 		const cross = stroke.x.mul( arm.y ).max( stroke.y.mul( arm.x ) )
 			.mul( perPixel.length().smoothstep( 0.1, 0.4 ).oneMinus() )
 
@@ -140,8 +142,8 @@ function createTerrain( surveyed ) {
 }
 
 /** Build the staging, and hand back the colour node of its grass for whatever is to blend into the meadow. */
-export function createRoadScenery() {
-	const { grass, surveyed } = createGroundColors()
+export function createRoadScenery( { noiseTexture = null } = {} ) {
+	const { grass, surveyed } = createGroundColors( noiseTexture )
 	stage3d.scene.backgroundNode = sky()
 	stage3d.scene.fog = new Fog( SKY_COLOR, FOG_NEAR, stage3d.camera.far )
 	stage3d.renderer.shadowMap.enabled = true

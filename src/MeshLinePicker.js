@@ -46,6 +46,11 @@ class MeshLinePickingMaterial extends MeshLineNodeMaterial {
 		this._slot.value = slot / 255
 	}
 
+	customProgramCacheKey() {
+		if ( this.constructor !== MeshLinePickingMaterial ) return super.customProgramCacheKey()
+		return `${this.type}:${this._graphKey()}:${+( this.options?.instanceCount > 0 )}`
+	}
+
 	buildLine( options = {} ) {
 		super.buildLine( {
 			...options,
@@ -78,7 +83,7 @@ class MeshLinePickingMaterial extends MeshLineNodeMaterial {
 	setupShaders( builder ) {
 		super.setupShaders( builder )
 
-		const slotF = this._slot
+		const slotF = uniform( 0 ).onObjectUpdate( frame => frame.material?._slot?.value ?? 0 )
 		const instanced = this.options && this.options.instanceCount > 0
 
 		this.colorNode = instanced
@@ -288,7 +293,7 @@ export default class MeshLinePicker {
 			const data = await this.renderer.readRenderTargetPixelsAsync(
 				this._target, 0, 0, ts, ts, 0
 			)
-			const buffer = new Uint8Array( data )
+			const buffer = data instanceof Uint8Array ? data : new Uint8Array( data )
 			const packedStride = ts * 4
 			const stride = buffer.length === packedStride * ts ? packedStride : this._bytesPerRow
 

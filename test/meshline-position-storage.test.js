@@ -56,7 +56,10 @@ test( 'a WebGPU renderer moves a storage line into one storage buffer', () => {
 	assert.equal( line.geometry.getAttribute( 'position' ).count, 50 * 4 )
 	assert.equal( line.count, 1 )
 	assert.equal( line.frustumCulled, false )
-	assert.ok( buildShaderGraph( createRenderer(), line ).vertexShader.includes( 'round' ) )
+	const storedShader = buildShaderGraph( createRenderer(), line ).vertexShader
+	assert.match( storedShader, /var<storage,\s*read>/ )
+	assert.match( storedShader, /storedPointIdx/ )
+	assert.doesNotMatch( storedShader, /\bround\s*\(/ )
 
 	// Moving the points touches the storage buffer and nothing else.
 	const versions = Object.values( line.geometry.attributes ).map( attribute => attribute.version )
@@ -230,7 +233,9 @@ test( 'antialias() rebuilds the material of a stored line from its storage optio
 			assert.equal( line.material.transparent, enabled )
 			assert.deepEqual( line.material.resolution.value.toArray(), [640, 480] )
 			const { vertexShader } = buildShaderGraph( createRenderer(), line )
-			assert.match( vertexShader, /round/ )
+			assert.match( vertexShader, /var<storage,\s*read>/ )
+			assert.match( vertexShader, /storedPointIdx/ )
+			assert.doesNotMatch( vertexShader, /\bround\s*\(/ )
 			assert.doesNotMatch( vertexShader, /\bprevious\b/ )
 		}
 		assert.deepEqual( warnings.filter( warning => /not found on geometry/.test( warning ) ), [] )
@@ -326,8 +331,8 @@ test( 'raycasting and picking follow the stored points', () => {
 
 test( 'snapped storage positions read each stored point once', () => {
 	const buffer = new StorageBufferAttribute( 64, 4 )
-	const build = snap => {
-		const line = new MeshLine().instances( 1 ).segments( 63 ).gpuPositionNode( storagePositions( buffer, { pointsPerLine: 64, snap } ) ).build()
+	const build = ( snap, segments = 63 ) => {
+		const line = new MeshLine().instances( 1 ).segments( segments ).gpuPositionNode( storagePositions( buffer, { pointsPerLine: 64, snap } ) ).build()
 		const { vertexShader } = buildShaderGraph( createRenderer(), line )
 		line.dispose()
 		return vertexShader
@@ -337,5 +342,13 @@ test( 'snapped storage positions read each stored point once', () => {
 	const snapped = build( true )
 	assert.ok( reads( snapped ) > 0 )
 	assert.equal( reads( snapped ) * 2, reads( interpolated ) )
-	assert.match( snapped, /round/ )
+	// Exact segment match on an open procedural line indexes directly in u32 without round() or @location attributes.
+	assert.match( snapped, /\bstoredPointIdx\b/ )
+	assert.doesNotMatch( snapped, /\bround\s*\(/ )
+	assert.doesNotMatch( snapped, /@location\(/ )
+
+	// Resampled segment counts keep the float-to-u32 round() fallback.
+	const resampled = build( true, 31 )
+	assert.match( resampled, /\bround\s*\(/ )
+	assert.equal( reads( resampled ), reads( snapped ) )
 } )

@@ -201,7 +201,24 @@ export function createRoadSounds() {
 		else CUES[name]( ...args )
 	}
 
-	for ( const name of Object.keys( CUES ) ) fetchSample( name )
+	let preloaded = false
+	let idleHandle = null
+	let usingIdleCallback = false
+
+	function preloadSamples() {
+		if ( preloaded || disposed ) return
+		preloaded = true
+		for ( const name of Object.keys( CUES ) ) fetchSample( name )
+	}
+
+	if ( typeof window !== 'undefined' ) {
+		if ( typeof window.requestIdleCallback === 'function' ) {
+			usingIdleCallback = true
+			idleHandle = window.requestIdleCallback( preloadSamples, { timeout: 1500 } )
+		} else {
+			idleHandle = setTimeout( preloadSamples, 120 )
+		}
+	}
 
 	return {
 		get enabled() {
@@ -209,6 +226,7 @@ export function createRoadSounds() {
 		},
 
 		play( name, ...args ) {
+			preloadSamples()
 			if ( !enabled || !CUES[name] || !ensureContext() ) return
 			if ( ctx.state === 'running' ) {
 				render( name, args )
@@ -228,6 +246,11 @@ export function createRoadSounds() {
 
 		dispose() {
 			disposed = true
+			if ( idleHandle !== null ) {
+				if ( usingIdleCallback ) window.cancelIdleCallback?.( idleHandle )
+				else clearTimeout( idleHandle )
+				idleHandle = null
+			}
 			ctx?.close().catch( () => {} )
 			ctx = null
 		},

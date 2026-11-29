@@ -4,6 +4,7 @@ import stage3d from '@/makio/three/stage3d'
 import { noUI } from '@/makio/utils/detect'
 import keyboard from '@/makio/utils/input/keyboard'
 import { menuOpen } from '@/store'
+import { keepHintsClearOf } from '@/utils/demoHint'
 
 const isTyping = target => target?.matches?.( 'input:not([type="range"]), textarea, select, [contenteditable="true"]' )
 const sliderProgress = ( value, min, max ) => `${Math.max( 0, Math.min( 100, ( ( value - min ) / ( max - min ) ) * 100 ) ).toFixed( 1 )}%`
@@ -23,7 +24,7 @@ export function onShortcut( key, handler ) {
  * slider items `{ id, label, min?, max?, step?, value?, format?, ariaValueText?, onInput }`,
  * or `'divider'`.
  * A button with `pressed` is a toggle, one without is a plain accent action.
- * `key` adds a keyboard shortcut for `onClick`.
+ * `key` adds a keyboard shortcut for `onClick`. `setAccent( color )` recolours the pill.
  */
 export function createDemoControls( items, { accent = '#7dd3fc', label = 'Demo controls' } = {} ) {
 	for ( const { key, onClick } of items ) {
@@ -38,6 +39,7 @@ export function createDemoControls( items, { accent = '#7dd3fc', label = 'Demo c
 		setLabel: ( id, text ) => { if ( buttons.has( id ) ) buttons.get( id ).firstChild.textContent = text },
 		setValue: ( id, value ) => sliders.get( id )?.( value ),
 		select: id => buttons.forEach( ( _, buttonId ) => setPressed( buttonId, buttonId === id ) ),
+		setAccent: () => {},
 	}
 	if ( noUI ) return controls
 
@@ -46,6 +48,7 @@ export function createDemoControls( items, { accent = '#7dd3fc', label = 'Demo c
 	bar.setAttribute( 'role', 'group' )
 	bar.setAttribute( 'aria-label', label )
 	bar.style.setProperty( '--demo-accent', accent )
+	controls.setAccent = value => bar.style.setProperty( '--demo-accent', value )
 	bar.addEventListener( 'pointerdown', event => event.stopPropagation() )
 	bar.addEventListener( 'touchstart', event => event.stopPropagation(), { passive: true } )
 	bar.addEventListener( 'wheel', event => event.stopPropagation(), { passive: true } )
@@ -118,5 +121,6 @@ export function createDemoControls( items, { accent = '#7dd3fc', label = 'Demo c
 	}
 
 	document.body.appendChild( bar )
+	keepHintsClearOf( bar )
 	return controls
 }

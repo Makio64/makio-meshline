@@ -4,12 +4,12 @@
  * own shade and its own lamplight (see ricefieldVillageLooks.js), so the picture has no
  * screen-space grain.
  */
-import { bloom } from 'three/addons/tsl/display/BloomNode.js'
 import { color, float, Fn, If, length, luminance, mix, pass, rtt, screenCoordinate, screenUV, smoothstep, texture, uniform, vec2, vec3, vec4 } from 'three/tsl'
 import { MathUtils, RenderPipeline, Vector2, Vector3 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
 import { isMobile } from '@/makio/utils/detect'
+import { createBloomNode } from '@/utils/bloomPipeline'
 import { SUN_DIRECTION, SUN_GLOW } from '@/utils/ricefieldScenery'
 import { createPaper } from '@/utils/ricefieldVillageTextures'
 
@@ -78,7 +78,7 @@ export function createRicefieldPipeline( { strength, radius, threshold } ) {
 	const renderPipeline = new RenderPipeline( renderer )
 	const scenePass = pass( scene, camera )
 	const sceneColor = scenePass.getTextureNode( 'output' )
-	const bloomPass = bloom( sceneColor, strength, radius, threshold )
+	const bloomPass = createBloomNode( sceneColor, { renderer, strength, radius, threshold } )
 	// A bloom this wide has no detail to lose: a third of the resolution draws the same glow.
 	bloomPass.setResolutionScale( isMobile ? 0.3 : 0.35 )
 	const shafts = lightShafts( sceneColor )

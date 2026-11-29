@@ -20,7 +20,7 @@
 		"tsl-textures": "^3.0.4",
 		"three-mesh-bvh": "^0.9.14",
 		"vue": "^3.5.41",
-		"vue-tiny-router": "^1.9.0",
+		"vue-tiny-router": "^1.10.0",
 		"vue-tiny-translation": "^1.1.0"
 	},
 	"devDependencies": {

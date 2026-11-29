@@ -843,6 +843,15 @@ export default {
 		overflow hidden
 		clip rect( 0, 0, 0, 0 )
 
+// The Demos button takes the top right corner: where the toolbar no longer fits beside it, the
+// toolbar and the saves drop below it.
+@media (min-width: 641px) and (max-width: 999px)
+	.SurfaceRoadHud
+		top calc( 68px + var( --sait, 0px ) )
+
+	.SurfaceRoadSaves
+		top calc( 114px + var( --sait, 0px ) )
+
 @media (max-width: 640px)
 	.SurfaceRoadHud
 		top calc( 12px + var( --sait, 0px ) )

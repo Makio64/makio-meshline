@@ -5,6 +5,7 @@ import { Fn, float, time, uniform, vec4 } from 'three/tsl'
 import { DataTexture, MeshBasicNodeMaterial, NodeUpdateType, Vector2 } from 'three/webgpu'
 
 import MeshLine from '../src/MeshLine.js'
+import MeshLineNodeMaterial from '../src/MeshLineNodeMaterial.js'
 import MeshLinePicker from '../src/MeshLinePicker.js'
 import { buildShaderGraph, createRenderer } from './helpers/shaderBuilder.js'
 
@@ -302,6 +303,23 @@ test( 'building a graph leaves the program cache key unchanged', () => {
 } )
 
 test( 'material subclasses keep a per-material program cache key', () => {
+	class CustomLineMaterial extends MeshLineNodeMaterial {
+		constructor() {
+			super()
+			this.opacityNode = uniform( 0.5 )
+		}
+	}
+	const first = new CustomLineMaterial()
+	const second = new CustomLineMaterial()
+	assert.notEqual( first.constructor, MeshLineNodeMaterial )
+	assert.equal( first.customProgramCacheKey().startsWith( `${first.type}:` ), false )
+	assert.notEqual( first.customProgramCacheKey(), second.customProgramCacheKey() )
+	first.dispose()
+	second.dispose()
+} )
+
+test( 'MeshLinePicker shares one shader graph per material layout and reads _slot per line', () => {
+	const renderer = createRenderer()
 	const picker = new MeshLinePicker()
 	const first = createLine()
 	const second = createLine()
@@ -309,8 +327,16 @@ test( 'material subclasses keep a per-material program cache key', () => {
 	picker.add( second )
 	const proxies = picker._pickScene.children
 	assert.equal( proxies.length, 2 )
-	assert.notEqual( proxies[0].material.constructor, first.material.constructor )
-	assert.notEqual( proxies[0].material.customProgramCacheKey(), proxies[1].material.customProgramCacheKey() )
+	assert.equal( proxies[0].material.customProgramCacheKey(), proxies[1].material.customProgramCacheKey() )
+
+	const builder = buildShaderGraph( renderer, proxies[0] )
+	const references = objectUpdateNodes( builder )
+	const valuesFor = proxy => {
+		for ( const node of references ) node.update( { material: proxy.material, object: proxy } )
+		return references.map( node => node.value )
+	}
+	assert.ok( valuesFor( proxies[0] ).includes( 1 / 255 ) )
+	assert.ok( valuesFor( proxies[1] ).includes( 2 / 255 ) )
 	picker.dispose()
 	first.dispose()
 	second.dispose()

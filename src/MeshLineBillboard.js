@@ -16,7 +16,7 @@ import {
 } from 'three/webgpu'
 
 import MeshLineGeometry from "./MeshLineGeometry.js"
-import MeshLineNodeMaterial from "./MeshLineNodeMaterial.js"
+import MeshLineNodeMaterial, { checkHook } from "./MeshLineNodeMaterial.js"
 import { storagePositions } from './positions/storagePositions.js'
 import { straightLine } from "./positions/straightLine.js"
 
@@ -82,10 +82,32 @@ function storedShape( lines ) {
 }
 
 function writeStoredPoints( target, targetPoint, points, pointCount ) {
-	for ( let source = 0, offset = targetPoint * 4, end = pointCount * 3; source < end; source += 3, offset += 4 ) {
+	let source = 0
+	let offset = targetPoint * 4
+	const end = pointCount * 3
+	const endUnrolled = end - 11
+	while ( source < endUnrolled ) {
 		target[offset] = points[source]
 		target[offset + 1] = points[source + 1]
 		target[offset + 2] = points[source + 2]
+		target[offset + 4] = points[source + 3]
+		target[offset + 5] = points[source + 4]
+		target[offset + 6] = points[source + 5]
+		target[offset + 8] = points[source + 6]
+		target[offset + 9] = points[source + 7]
+		target[offset + 10] = points[source + 8]
+		target[offset + 12] = points[source + 9]
+		target[offset + 13] = points[source + 10]
+		target[offset + 14] = points[source + 11]
+		source += 12
+		offset += 16
+	}
+	while ( source < end ) {
+		target[offset] = points[source]
+		target[offset + 1] = points[source + 1]
+		target[offset + 2] = points[source + 2]
+		source += 3
+		offset += 4
 	}
 }
 
@@ -274,52 +296,6 @@ function suggestOption( key ) {
 	return best
 }
 
-// The parameter list of a function as written, or null when unreadable.
-function parameterList( fn ) {
-	const source = Function.prototype.toString.call( fn )
-	const open = source.indexOf( '(' )
-	const arrow = source.indexOf( '=>' )
-	if ( arrow !== -1 && ( open === -1 || arrow < open ) ) return [source.slice( 0, arrow ).replace( /^async\s+/, '' ).trim()]
-	if ( open === -1 ) return null
-	const params = []
-	let depth = 0
-	let start = open + 1
-	for ( let i = open; i < source.length; i++ ) {
-		const char = source[i]
-		if ( char === '(' || char === '[' || char === '{' ) {
-			depth++
-		} else if ( char === ')' || char === ']' || char === '}' ) {
-			if ( --depth > 0 ) continue
-			const last = source.slice( start, i ).trim()
-			if ( last ) params.push( last )
-			return params
-		} else if ( char === ',' && depth === 1 ) {
-			params.push( source.slice( start, i ).trim() )
-			start = i + 1
-		}
-	}
-	return null
-}
-
-// A TSL Fn passes its function one array holding every argument, so
-// `Fn( ( color, progress ) => … )` gets that array as `color`. Plain functions
-// receive the hook arguments one by one and need no Fn.
-const _checkedHooks = new WeakSet()
-const ARGUMENT_ARRAY_NAMES = /^(_ref\d*|inputs?|args|params|parameters|values)$/
-function checkHook( name, hook ) {
-	const jsFunc = hook?.shaderNode?.jsFunc
-	if ( typeof jsFunc !== 'function' || _checkedHooks.has( jsFunc ) ) return
-	_checkedHooks.add( jsFunc )
-	const params = parameterList( jsFunc )
-	const first = params?.[0]
-	if ( !first || first[0] === '[' || first[0] === '{' || ARGUMENT_ARRAY_NAMES.test( first ) ) return
-	const list = params.join( ', ' )
-	console.warn(
-		`MeshLine: ${name} is Fn( ( ${list} ) => … ), but a TSL Fn receives the hook arguments as one array, ` +
-		`so ${first} is that array. Write Fn( ( [${list}] ) => … ), or pass a plain function ( ${list} ) => … without Fn.`
-	)
-}
-
 /**
  * High-level facade for creating GPU-rendered lines in Three.js.
  * Extends `THREE.Mesh` and provides a fluent/chainable API for configuring
@@ -346,7 +322,7 @@ export class MeshLineBillboard extends Mesh {
 	 */
 	static surfaceProfile = null
 
-	constructor( options = {} ) {
+	constructor( options ) {
 
 		const surfaceProfile = options != null &&
 			options.surface !== undefined &&
@@ -421,10 +397,12 @@ export class MeshLineBillboard extends Mesh {
 		this._positionStorage = null
 		this._storageSupported = false
 		this._customAttributes = false
-		this._renderedInstanceAttributes = new WeakSet()
-		this._pendingInstanceAttributes = new Set()
+		this._customVertexAttributes = false
+		this._hasExplicitLines = false
+		this._renderedInstanceAttributes = null
+		this._pendingInstanceAttributes = null
 		this.onBeforeRender = this._onBeforeRender
-		this.configure( options ?? {} )
+		if ( options != null ) this.configure( options )
 	}
 
 	/**
@@ -434,8 +412,8 @@ export class MeshLineBillboard extends Mesh {
 	 * @returns {this}
 	 */
 	configure( options = {} ) {
-		options = options ?? {}
-		this._warnUnknownOptions( options )
+		if ( options == null ) return this
+		if ( !this._warnUnknownOptions( options ) ) return this
 		if ( options.surface !== undefined ) this.surface( options.surface )
 		if ( options.segments !== undefined ) this.segments( options.segments )
 		if ( options.lines !== undefined || options.points !== undefined || options.closed !== undefined ) {
@@ -511,7 +489,10 @@ export class MeshLineBillboard extends Mesh {
 	}
 
 	_warnUnknownOptions( options ) {
-		for ( const key of Object.keys( options ) ) {
+		let hasKeys = false
+		for ( const key in options ) {
+			if ( !Object.hasOwn( options, key ) ) continue
+			hasKeys = true
 			if ( CONFIGURE_KEYS.has( key ) || options[key] === undefined ) continue
 			const suggestion = suggestOption( key )
 			const fix = suggestion
@@ -521,6 +502,7 @@ export class MeshLineBillboard extends Mesh {
 					: 'Option keys match the method names; see MeshLineConfigureOptions.'
 			warnOnce( `option:${key}`, `unknown option "${key}" was ignored. ${fix}` )
 		}
+		return hasKeys
 	}
 
 	/**
@@ -563,6 +545,7 @@ export class MeshLineBillboard extends Mesh {
 		// later rebuilds replay these options.
 		this._options.lines = lines
 		this._options.closed = nextClosed
+		this._hasExplicitLines = lines != null
 		return this
 	}
 
@@ -727,7 +710,7 @@ export class MeshLineBillboard extends Mesh {
 			// Antialiasing changes transparency and varyings, so the material is
 			// rebuilt; carry the live resolution over instead of resetting it.
 			const resolution = this.material.resolution?.value.clone()
-			const buildOptions = this._applyStoredPositions( this._getBuildOptions() )
+			const buildOptions = this._applyProceduralTemplate( this._applyStoredPositions( this._getBuildOptions() ) )
 			this.material.buildLine( { ...buildOptions, ...( resolution ? { resolution } : {} ) } )
 		} else {
 			this._syncMaterialTransparency()
@@ -1481,13 +1464,16 @@ export class MeshLineBillboard extends Mesh {
 		try {
 			this._ensureGeometryProfile( surfaceProfile )
 
-			const lines = options.lines ?? ( options.segments ? straightLine( 1, options.segments ) : getDefaultPositions() )
-
-			options.lines = lines
-
 			const buildOptions = this._getBuildOptions()
 			const stored = surfaceProfile ? this._releasePositionStorage() : this._preparePositionStorage( buildOptions )
+			const procedural = !surfaceProfile && !stored && this._usesProceduralTemplate( buildOptions )
+			if ( !procedural ) {
+				const lines = options.lines ?? ( options.segments ? straightLine( 1, options.segments ) : getDefaultPositions() )
+				options.lines = lines
+				buildOptions.lines = lines
+			}
 			this._applyStoredPositions( buildOptions )
+			this._applyProceduralTemplate( buildOptions )
 
 			this.geometry.buildLine( buildOptions )
 			this.validateVertexBufferBudget()
@@ -1524,15 +1510,22 @@ export class MeshLineBillboard extends Mesh {
 
 	_getBuildOptions() {
 		const options = this._options
+		const isSurface = options.surface !== false
+		const needsUV = isSurface
+			? ( options.needsUV !== undefined ? !!( options.needsUV || options.map || options.alphaMap ) : !!( options.map || options.alphaMap ) )
+			: options.needsUV === true
+		const needsProceduralUVProgress = !isSurface && !needsUV && !!( options.map || options.alphaMap || options.uvFn )
 		const needsProgress = options.needsProgress !== undefined
 			? !!(
 				options.needsProgress ||
+				needsProceduralUVProgress ||
 				options.gpuPositionNode ||
 				options.widthCallback ||
 				options.gradientColor != null ||
 				options.dashCount
 			)
 			: !!(
+				needsProceduralUVProgress ||
 				options.gpuPositionNode ||
 				options.widthCallback ||
 				options.gradientColor != null ||
@@ -1552,9 +1545,6 @@ export class MeshLineBillboard extends Mesh {
 				options.fragmentAlphaFn ||
 				options.discardFn
 			)
-		const needsUV = options.needsUV !== undefined
-			? !!( options.needsUV || options.map || options.alphaMap || options.uvFn )
-			: !!( options.map || options.alphaMap || options.uvFn || options.fragmentColorFn || options.fragmentAlphaFn || options.discardFn )
 		return {
 			...options,
 			needsWidth: !!( options.needsWidth || options.widthCallback ),
@@ -1641,7 +1631,6 @@ export class MeshLineBillboard extends Mesh {
 				...shape,
 				buffer,
 				node: storagePositions( buffer, { pointsPerLine: shape.pointsPerLine, snap: true } ),
-				template: straightLine( 1, shape.pointsPerLine - 1 ),
 			}
 		}
 		this._writePositionStorage( this._options.lines )
@@ -1656,15 +1645,18 @@ export class MeshLineBillboard extends Mesh {
 		const stored = this._positionStorage
 		if ( !stored ) return buildOptions
 		return Object.assign( buildOptions, {
-			lines: stored.template,
+			lines: null,
+			_templatePointCount: stored.pointsPerLine,
+			_proceduralOpenSegments: stored.pointsPerLine - 1,
 			closed: false,
 			segments: stored.pointsPerLine - 1,
 			gpuPositionNode: stored.node,
 			instanceCount: stored.lineCount,
 			needsPrevious: false,
 			needsNext: false,
-			needsEndpointMetadata: true,
-			needsProgress: true,
+			needsJoinRole: false,
+			needsEndpointMetadata: false,
+			needsProgress: false,
 			usage: StaticDrawUsage,
 			frustumCulled: false,
 		} )
@@ -1687,18 +1679,69 @@ export class MeshLineBillboard extends Mesh {
 		buffer.needsUpdate = true
 	}
 
-	// Options as built: a storage-backed line draws through a generated position
-	// node and one instance per line, which proxies of this line have to match.
+	// Whether an open gpuPositionNode line can use the zero-attribute procedural template.
+	_usesProceduralTemplate( buildOptions ) {
+		const options = this._options
+		if ( options.surface !== false ) return false
+		if ( !options.gpuPositionNode ) return false
+		if ( this._hasExplicitLines ) return false
+		const closed = Array.isArray( options.closed ) ? options.closed.some( Boolean ) : !!options.closed
+		if ( closed ) return false
+		const segments = options.segments ?? 0
+		if ( !Number.isSafeInteger( segments ) || segments < 1 ) return false
+		return !(
+			this._customVertexAttributes ||
+			buildOptions.needsUV ||
+			buildOptions.needsSide ||
+			buildOptions.needsWidth ||
+			buildOptions.needsVertexColor ||
+			options.needsPrevious === true ||
+			options.needsNext === true ||
+			options.needsProgress === true
+		)
+	}
+
+	_applyProceduralTemplate( buildOptions ) {
+		if ( this._positionStorage || !this._usesProceduralTemplate( buildOptions ) ) return buildOptions
+		const segments = this._options.segments
+		return Object.assign( buildOptions, {
+			lines: null,
+			_templatePointCount: segments + 1,
+			_proceduralOpenSegments: segments,
+			needsPrevious: false,
+			needsNext: false,
+			needsJoinRole: false,
+			needsEndpointMetadata: false,
+			needsProgress: false,
+		} )
+	}
+
+	// Options as built: a storage-backed or procedural gpuPositionNode line draws
+	// from a zero-attribute template, which proxies of this line have to match.
 	_effectiveOptions() {
 		const stored = this._positionStorage
-		if ( !stored ) return this._options
-		return {
-			...this._options,
-			closed: false,
-			segments: stored.pointsPerLine - 1,
-			gpuPositionNode: stored.node,
-			instanceCount: stored.lineCount,
+		if ( stored ) {
+			return {
+				...this._options,
+				closed: false,
+				segments: stored.pointsPerLine - 1,
+				_proceduralOpenSegments: stored.pointsPerLine - 1,
+				gpuPositionNode: stored.node,
+				instanceCount: stored.lineCount,
+				needsEndpointMetadata: false,
+				needsProgress: false,
+			}
 		}
+		const buildOptions = this._getBuildOptions()
+		if ( this._usesProceduralTemplate( buildOptions ) ) {
+			return {
+				...this._options,
+				_proceduralOpenSegments: this._options.segments,
+				needsEndpointMetadata: false,
+				needsProgress: false,
+			}
+		}
+		return this._options
 	}
 
 	// Whether the current options and points would draw from a storage buffer.
@@ -1718,12 +1761,22 @@ export class MeshLineBillboard extends Mesh {
 	}
 
 	// Custom attributes address the attribute layout, so the line stays on it.
-	_keepAttributeLayout() {
+	_keepAttributeLayout( perVertex = false ) {
 		this._customAttributes = true
-		if ( this._positionStorage ) this.rebuild()
+		if ( perVertex ) this._customVertexAttributes = true
+		if ( this._positionStorage || ( perVertex && this.geometry?._isStoredTemplate ) ) this.rebuild()
 	}
 
 	_onBeforeRender( renderer ) {
+		if (
+			this._built &&
+			renderer &&
+			this.geometry._renderer === renderer &&
+			this._pendingInstanceAttributes === null &&
+			( !this._options.positionStorage || this._storageSupported )
+		) {
+			return
+		}
 		if ( renderer?.isWebGLRenderer ) {
 			warnOnce( 'webgl-renderer', 'THREE.WebGLRenderer cannot draw node materials. Use WebGPURenderer from \'three/webgpu\', which falls back to WebGL2 on its own, and await renderer.init() before rendering.' )
 		}
@@ -1731,9 +1784,12 @@ export class MeshLineBillboard extends Mesh {
 		this.ensureBuilt()
 		// Later rebuilds free the GPU buffers they replace through this renderer.
 		this.geometry._trackRenderer?.( renderer )
-		if ( this._pendingInstanceAttributes.size === 0 ) return
-		for ( const attribute of this._pendingInstanceAttributes ) this._renderedInstanceAttributes.add( attribute )
-		this._pendingInstanceAttributes.clear()
+		const pending = this._pendingInstanceAttributes
+		if ( !pending || pending.size === 0 ) return
+		let rendered = this._renderedInstanceAttributes
+		if ( !rendered ) rendered = this._renderedInstanceAttributes = new WeakSet()
+		for ( const attribute of pending ) rendered.add( attribute )
+		this._pendingInstanceAttributes = null
 	}
 
 	/**
@@ -1746,6 +1802,13 @@ export class MeshLineBillboard extends Mesh {
 		this.ensureBuilt()
 		const stored = this._positionStorage
 		if ( stored ) {
+			if ( stored.lineCount === 1 && positions instanceof Float32Array && positions.length === stored.pointsPerLine * 3 ) {
+				writeStoredPoints( stored.buffer.array, 0, positions, stored.pointsPerLine )
+				stored.buffer.clearUpdateRanges()
+				stored.buffer.needsUpdate = true
+				this._options.lines = positions
+				return
+			}
 			const shape = storedShape( positions )
 			if ( shape?.lineCount === stored.lineCount && shape.pointsPerLine === stored.pointsPerLine ) {
 				this._writePositionStorage( positions )
@@ -1811,8 +1874,13 @@ export class MeshLineBillboard extends Mesh {
 		let lines = this._options.lines
 		const single = lines instanceof Float32Array
 		const source = single ? lines : lines[lineIndex]
-		let held = true
-		for ( let i = 0; i < points.length && held; i++ ) held = source[startPoint * 3 + i] === points[i]
+		let held = points instanceof Float32Array &&
+			points.buffer === source.buffer &&
+			points.byteOffset === source.byteOffset + startPoint * 12
+		if ( !held ) {
+			held = true
+			for ( let i = 0; i < points.length && held; i++ ) held = source[startPoint * 3 + i] === points[i]
+		}
 		if ( !held ) {
 			if ( lines !== this._ownedLines ) {
 				lines = this._ownedLines = this._options.lines = single ? lines.slice() : lines.map( line => line.slice() )
@@ -1835,7 +1903,7 @@ export class MeshLineBillboard extends Mesh {
 	 */
 	addVertexAttribute( name, components = 1 ) {
 		this.ensureBuilt()
-		this._keepAttributeLayout()
+		this._keepAttributeLayout( true )
 		validateAttributeComponents( components )
 		if ( this.geometry.isMeshLine && MANAGED_BILLBOARD_ATTRIBUTES.has( name ) ) {
 			throw new Error( `MeshLine: ${name} is a reserved billboard vertex attribute` )
@@ -1862,7 +1930,7 @@ export class MeshLineBillboard extends Mesh {
 	 */
 	addVertexAttributes( layout ) {
 		this.ensureBuilt()
-		this._keepAttributeLayout()
+		this._keepAttributeLayout( true )
 		const { entries, stride } = validateCustomAttributeLayout( layout )
 		for ( const [name] of entries ) {
 			if ( this.geometry.isMeshLine && MANAGED_BILLBOARD_ATTRIBUTES.has( name ) ) {
@@ -1927,7 +1995,8 @@ export class MeshLineBillboard extends Mesh {
 		attribute.name = name
 		attribute.setUsage( this._options.usage ?? StaticDrawUsage )
 		this.geometry.setAttribute( name, attribute )
-		this._pendingInstanceAttributes.add( attribute )
+		const pending = this._pendingInstanceAttributes ?? ( this._pendingInstanceAttributes = new Set() )
+		pending.add( attribute )
 		return attribute
 	}
 
@@ -1950,7 +2019,8 @@ export class MeshLineBillboard extends Mesh {
 		const data = new InstancedInterleavedBuffer( new Float32Array( this.count * stride ), stride )
 		data.setUsage( this._options.usage ?? StaticDrawUsage )
 		const attributes = this._installPackedAttributes( data, entries )
-		for ( const attribute of Object.values( attributes ) ) this._pendingInstanceAttributes.add( attribute )
+		const pending = this._pendingInstanceAttributes ?? ( this._pendingInstanceAttributes = new Set() )
+		for ( const attribute of Object.values( attributes ) ) pending.add( attribute )
 		return attributes
 	}
 
@@ -2040,7 +2110,7 @@ export class MeshLineBillboard extends Mesh {
 	_markInstanceAttributeUpdate( attribute, start, count ) {
 		// Before the line's first draw, new attributes upload their current CPU
 		// arrays directly. Avoid a redundant version change during that setup.
-		if ( !this._renderedInstanceAttributes.has( attribute ) || count === 0 ) return
+		if ( !this._renderedInstanceAttributes?.has( attribute ) || count === 0 ) return
 
 		const buffer = getAttributeBuffer( attribute )
 		const ranges = buffer.updateRanges
@@ -2281,9 +2351,9 @@ export class MeshLineBillboard extends Mesh {
 	// restore does not recreate comes back, as an accepted rebuild keeps them.
 	_buildOrRestore( previous, full, buildOptions = null, geometryOptions = this.geometry.options ) {
 		const attributes = { ...this.geometry.attributes }
-		// A storage-backed geometry is a template, and the new options may move
-		// the line back to attributes: only a whole build can tell.
-		if ( this._positionStorage ) full = true
+		// A storage-backed or procedural template geometry has no point attributes,
+		// and the new options may move the line back to attributes: only a whole build can tell.
+		if ( this._positionStorage || this.geometry?._isStoredTemplate ) full = true
 		try {
 			if ( full ) {
 				this.rebuild()

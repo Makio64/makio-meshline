@@ -20,8 +20,13 @@ export function createLinesPanel( look ) {
 	if ( noUI ) return
 
 	const gui = stage3d.own( new GUI( { title: 'Lines', width: 260 } ) )
-	// Under the Demos button, and folded until asked for.
-	gui.domElement.style.top = '68px'
+	// Under the Demos button, and folded until asked for. On a phone the hint sits there: go under it.
+	const phone = matchMedia( '(max-width: 720px)' )
+	const place = () => {
+		gui.domElement.style.top = phone.matches ? '104px' : '68px'
+	}
+	place()
+	stage3d.listen( phone, 'change', place )
 	gui.domElement.style.right = '16px'
 	gui.close()
 
@@ -46,6 +51,8 @@ export function createLinesPanel( look ) {
 		swatches.forEach( ( swatch, index ) => swatch.setValue( PALETTES[name][index] ) )
 	} )
 	colors.add( look.glow, 'value', 0, 3, 0.01 ).name( 'glow' )
+	colors.add( look.haze, 'value', 0, 3, 0.01 ).name( 'haze' )
+	colors.add( look.floor, 'value', 0, 3, 0.01 ).name( 'floor glow' )
 
 	const flow = gui.addFolder( 'Flow' )
 	flow.add( look.cling, 'value', 0, 2, 0.01 ).name( 'cling to the car' )

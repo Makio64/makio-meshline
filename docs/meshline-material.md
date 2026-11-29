@@ -229,7 +229,7 @@ The value is the centerline after `positionFn` / `gpuPositionNode` and before `v
 
 For practical examples, see:
 - [Common Patterns](./common-patterns.md) - Basic material usage like gradients, dashes, and textures
-- [Advanced Patterns](./advanced-patterns.md#8-material-hooks-for-custom-effects) - Custom shader effects using hooks
+- [Advanced Patterns](./advanced-patterns.md#_9-material-hooks-for-custom-effects) - Custom shader effects using hooks
 
 ## NodeMaterial Integration
 
@@ -282,7 +282,7 @@ The `MeshLineNodeMaterial` provides an extensive hook system that allows you to 
 
 ### Hook Usage Examples
 
-For detailed hook examples with complete code, see [Material Hooks for Custom Effects](./advanced-patterns.md#8-material-hooks-for-custom-effects) in Advanced Patterns.
+For detailed hook examples with complete code, see [Material Hooks for Custom Effects](./advanced-patterns.md#_9-material-hooks-for-custom-effects) in Advanced Patterns.
 
 ### Hook Function Signatures
 

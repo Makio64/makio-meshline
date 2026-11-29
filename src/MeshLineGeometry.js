@@ -203,6 +203,7 @@ export class MeshLineGeometry extends BufferGeometry {
 			needsNext: true,
 			needsUV: false,
 			needsSide: true,
+			needsJoinRole: true,
 			needsProgress: true,
 			needsWidth: false,
 			needsVertexColor: false,
@@ -223,6 +224,8 @@ export class MeshLineGeometry extends BufferGeometry {
 			usage: undefined,
 			...previousOptions,
 			...options,
+			needsJoinRole: options.needsJoinRole ?? true,
+			_templatePointCount: options._templatePointCount ?? 0,
 			lines,
 		}
 		validateGeometryOptions( nextOptions )
@@ -258,6 +261,10 @@ export class MeshLineGeometry extends BufferGeometry {
 		this._updatePrepared ||= { lines: [], loops: [], sourceIndices: [] }
 		this._partialRestoreScratch ||= null
 		this.boundingBoxes ||= [] // Bounding box for each line
+		if ( this.options._templatePointCount > 0 ) {
+			this._buildStoredTemplate( this.options._templatePointCount )
+			return
+		}
 		if ( lines === undefined ) {
 			this.clearGeometry()
 			return
@@ -270,6 +277,116 @@ export class MeshLineGeometry extends BufferGeometry {
 			this.widthCallback = previousOptions.widthCallback || null
 			throw error
 		}
+	}
+
+	// Build a minimal zero-attribute-overhead template geometry for `dynamic( 'storage' )`.
+	// Only a zeroed `position` buffer (kept for BufferGeometry vertex count semantics)
+	// and the connectivity `index` buffer are allocated; `joinRole`, `progress` and
+	// `endpoint` are derived procedurally from `vertexIndex` in the shader.
+	_buildStoredTemplate( numPoints ) {
+		if ( !Number.isSafeInteger( numPoints ) || numPoints < 2 ) {
+			this.clearGeometry()
+			return
+		}
+		this._lines.length = 0
+		this._lineLoops.length = 0
+		this._lineSourceIndices.length = 0
+		this._lineProgress.length = 0
+		this._lineMaxWidths.length = 0
+		this._lineCount = 0
+		this._rawLineBoundsValid = false
+		this._preparedBounds = null
+		this._preparedProgressReady = null
+		this._preparedProgressTotals = null
+		this._isSingleLoopValue = false
+
+		const usage = this.options.usage ?? StaticDrawUsage
+		const totalVertices = numPoints * 4
+		const joinType = typeof this.options.join === 'string' ? this.options.join : this.options.join?.type
+		const bevelJoins = joinType === 'bevel'
+		const bevelJoinsChanged = this._bevelJoins !== bevelJoins
+		this._bevelJoins = bevelJoins
+		const totalIndices = ( numPoints - 1 ) * 6 + ( bevelJoins ? countJoinBridges( numPoints, false ) * 6 : 0 )
+
+		const previousTopology = this._linePointCounts
+		const topologyMatches = !bevelJoinsChanged && previousTopology?.length === 1 && previousTopology[0] === numPoints
+		if ( previousTopology && !topologyMatches ) this._removeCustomVertexAttributes()
+
+		this.deleteUnusedAttribute( 'previous', null )
+		this.deleteUnusedAttribute( 'next', null )
+		this.deleteUnusedAttribute( 'side', null )
+		this.deleteUnusedAttribute( 'joinRole', null )
+		this.deleteUnusedAttribute( 'width', null )
+		this.deleteUnusedAttribute( 'uv', null )
+		this.deleteUnusedAttribute( 'progress', null )
+		this.deleteUnusedAttribute( 'endpoint', null )
+		this.deleteUnusedAttribute( 'vertexColor', null )
+
+		const existingPos = this._attrs.position
+		if (
+			!existingPos ||
+			existingPos.itemSize !== 3 ||
+			existingPos.array.length !== totalVertices * 3 ||
+			existingPos.array.constructor !== Float32Array ||
+			existingPos.usage !== usage
+		) {
+			const positions = new Float32Array( totalVertices * 3 )
+			this.setOrUpdateAttribute( 'position', positions, 3, usage )
+		} else {
+			existingPos._meshLineUsedLength = undefined
+			if ( !this._isStoredTemplate ) {
+				existingPos.array.fill( 0 )
+				markAttributeFullUpdate( existingPos )
+			}
+		}
+		this._isStoredTemplate = true
+
+		const IndicesArray = ( totalVertices > 65535 ) ? Uint32Array : Uint16Array
+		const oldIndex = this.getIndex()
+		const oldIndexShared = isSharedBillboardQuadTemplate( oldIndex?.array )
+		const reuseIndex = !!(
+			oldIndex &&
+			oldIndex.itemSize === 1 &&
+			oldIndex.array.length === totalIndices &&
+			oldIndex.array.constructor === IndicesArray &&
+			( !oldIndexShared || ( topologyMatches && oldIndex === this._meshLineIndex ) )
+		)
+		const reuseConnectivity = reuseIndex && topologyMatches && oldIndex === this._meshLineIndex
+		const sharedIndexView = ( !reuseIndex && !bevelJoins )
+			? ( IndicesArray === Uint32Array
+				? getBillboardQuadTemplate32( numPoints - 1 )
+				: getBillboardQuadTemplate16( numPoints - 1 ) )
+			: null
+		const indices = reuseIndex ? oldIndex.array : ( sharedIndexView || new IndicesArray( totalIndices ) )
+		if ( !reuseConnectivity && !sharedIndexView ) {
+			writeLineIndices( indices, 0, 0, numPoints, bevelJoins, false )
+		}
+		if ( reuseIndex ) {
+			oldIndex._meshLineUsedLength = undefined
+			if ( !reuseConnectivity ) markAttributeFullUpdate( oldIndex )
+		} else {
+			this.setIndex( new BufferAttribute( indices, 1 ) )
+		}
+		const index = this.getIndex()
+		this._vertexCount = totalVertices
+		this._indexCount = totalIndices
+		if ( this._meshLineIndex !== index ) releaseAttribute( this._renderer, this._meshLineIndex )
+		this._meshLineIndex = index
+		const nextTopology = this._linePointCountsScratch || []
+		nextTopology.length = 1
+		nextTopology[0] = numPoints
+		this._linePointCounts = nextTopology
+		this._linePointCountsScratch = previousTopology || []
+		this._lineIndexCounts ||= []
+		this._lineIndexCounts.length = 1
+		this._lineIndexCounts[0] = totalIndices
+		this._lineVertexOffsets ||= []
+		this._lineVertexOffsets.length = 1
+		this._lineVertexOffsets[0] = 0
+		this.boundingBoxes = []
+		this.boundingBox = null
+		this.boundingSphere = null
+		this.setDrawRange( 0, Infinity )
 	}
 
 	/**
@@ -381,7 +498,14 @@ export class MeshLineGeometry extends BufferGeometry {
 		const existing = this._attrs[name]
 
 		// Check if we can reuse existing attribute (same total size)
-		if ( existing && existing.itemSize === itemSize && existing.array.length === array.length && existing.array.constructor === array.constructor && existing.usage === usage ) {
+		if (
+			existing &&
+			existing.itemSize === itemSize &&
+			existing.array.length === array.length &&
+			existing.array.constructor === array.constructor &&
+			existing.usage === usage &&
+			( existing.array === array || isStandaloneWritableArray( existing.array ) )
+		) {
 			if ( existing.array !== array ) existing.copyArray( array )
 			existing._meshLineUsedLength = usedLength
 			markAttributeFullUpdate( existing )
@@ -395,6 +519,7 @@ export class MeshLineGeometry extends BufferGeometry {
 			attr.setUsage( usage )
 			attr._meshLineUsedLength = usedLength
 			attr._meshLineFullUpdateRange = { start: 0, count: usedLength ?? array.length }
+			if ( name === 'position' ) attr._meshLineQuadReplicaVersion = attr.version
 			this._attrs[name] = attr
 			this.setAttribute( name, attr )
 		}
@@ -407,7 +532,8 @@ export class MeshLineGeometry extends BufferGeometry {
 			existing.itemSize === itemSize &&
 			existing.array.length === length &&
 			existing.array.constructor === ArrayType &&
-			existing.usage === usage
+			existing.usage === usage &&
+			isStandaloneWritableArray( existing.array )
 		) {
 			return existing.array
 		}
@@ -439,6 +565,7 @@ export class MeshLineGeometry extends BufferGeometry {
 			this.clearGeometry()
 			return
 		}
+		this._isStoredTemplate = false
 		this._maxWidthMultiplier = 1
 		this._lineMaxWidths ||= []
 
@@ -495,7 +622,7 @@ export class MeshLineGeometry extends BufferGeometry {
 		// Later point counts that fit the capacity reuse these buffers, and the
 		// draw range hides the unused tail (see resolveCapacity()).
 		const growable = usage !== StaticDrawUsage
-		const vertexCapacity = growable ? resolveCapacity( this._attrs.joinRole?.count ?? 0, totalVertices, 4 ) : totalVertices
+		const vertexCapacity = growable ? resolveCapacity( ( this._attrs.joinRole ?? this._attrs.position )?.count ?? 0, totalVertices, 4 ) : totalVertices
 		const sparseVertices = vertexCapacity !== totalVertices
 		const used = itemSize => sparseVertices ? totalVertices * itemSize : undefined
 
@@ -516,25 +643,79 @@ export class MeshLineGeometry extends BufferGeometry {
 			needsEndpointMetadata
 		)
 		const proceduralProgress = !!this.options.gpuPositionNode
-		if ( this.options.needsPositions ) {
-			positions = this.getReusableArray( 'position', Float32Array, vertexCapacity * 3, 3, usage )
-		}
-		if ( this.options.needsPrevious ) {
-			previous = this.getReusableArray( 'previous', Float32Array, vertexCapacity * 3, 3, usage )
-		}
-		if ( this.options.needsNext ) {
-			next = this.getReusableArray( 'next', Float32Array, vertexCapacity * 3, 3, usage )
+		const wantNeighborTriplet = !!(
+			this.options.needsPositions &&
+			this.options.needsPrevious &&
+			this.options.needsNext
+		)
+		const posLen = vertexCapacity * 3
+		const existingPos = this._attrs.position
+		const existingPrev = this._attrs.previous
+		const existingNext = this._attrs.next
+		const canReuseExistingTriplet = !!(
+			wantNeighborTriplet &&
+			existingPos?.itemSize === 3 && existingPos.array.length === posLen && existingPos.array.constructor === Float32Array && existingPos.usage === usage &&
+			existingPrev?.itemSize === 3 && existingPrev.array.length === posLen && existingPrev.array.constructor === Float32Array && existingPrev.usage === usage &&
+			existingNext?.itemSize === 3 && existingNext.array.length === posLen && existingNext.array.constructor === Float32Array && existingNext.usage === usage &&
+			(
+				( lines.length === 1 && isSharedNeighborSlab( existingPos.array, existingPrev.array, existingNext.array ) ) ||
+				( isStandaloneWritableArray( existingPos.array ) && isStandaloneWritableArray( existingPrev.array ) && isStandaloneWritableArray( existingNext.array ) )
+			)
+		)
+		if ( canReuseExistingTriplet ) {
+			positions = existingPos.array
+			previous = existingPrev.array
+			next = existingNext.array
+		} else if ( wantNeighborTriplet && lines.length === 1 ) {
+			const slab = new Float32Array( ( vertexCapacity + 8 ) * 3 )
+			previous = slab.subarray( 0, posLen )
+			positions = slab.subarray( 12, posLen + 12 )
+			next = slab.subarray( 24, posLen + 24 )
+		} else {
+			if ( this.options.needsPositions ) {
+				positions = this.getReusableArray( 'position', Float32Array, posLen, 3, usage )
+			}
+			if ( this.options.needsPrevious ) {
+				previous = this.getReusableArray( 'previous', Float32Array, posLen, 3, usage )
+			}
+			if ( this.options.needsNext ) {
+				next = this.getReusableArray( 'next', Float32Array, posLen, 3, usage )
+			}
 		}
 		if ( this.options.needsSide ) {
-			sides = this.getReusableArray( 'side', Float32Array, vertexCapacity, 1, usage )
+			const existingSide = this._attrs.side
+			if (
+				existingSide &&
+				existingSide.itemSize === 1 &&
+				existingSide.array.length === vertexCapacity &&
+				existingSide.array.constructor === Float32Array &&
+				existingSide.usage === usage
+			) {
+				sides = existingSide.array
+			} else {
+				sides = getSharedSideView( vertexCapacity ) || new Float32Array( vertexCapacity )
+			}
 		}
 		// Both hold one repeating pattern whatever the topology, so a reused
 		// buffer is already filled and uploaded.
 		const reuseSides = !!( sides && sides === this._attrs.side?.array )
 		// Pack incident-body ownership in the sign and side in the magnitude.
 		// Unlike vertexIndex-derived bits, this survives toNonIndexed().
-		joinRoles = this.getReusableArray( 'joinRole', Float32Array, vertexCapacity, 1, usage )
-		const reuseJoinRoles = joinRoles === this._attrs.joinRole?.array
+		if ( this.options.needsJoinRole !== false ) {
+			const existingJoinRole = this._attrs.joinRole
+			if (
+				existingJoinRole &&
+				existingJoinRole.itemSize === 1 &&
+				existingJoinRole.array.length === vertexCapacity &&
+				existingJoinRole.array.constructor === Float32Array &&
+				existingJoinRole.usage === usage
+			) {
+				joinRoles = existingJoinRole.array
+			} else {
+				joinRoles = getSharedJoinRoleView( vertexCapacity ) || new Float32Array( vertexCapacity )
+			}
+		}
+		const reuseJoinRoles = !!( joinRoles && joinRoles === this._attrs.joinRole?.array )
 		if ( this.options.needsWidth ) {
 			widths = this.getReusableArray( 'width', Float32Array, vertexCapacity, 1, usage )
 		}
@@ -563,10 +744,10 @@ export class MeshLineGeometry extends BufferGeometry {
 		this.deleteUnusedAttribute( 'endpoint', endpoints )
 		this.deleteUnusedAttribute( 'vertexColor', colors )
 
-		if ( sides && !reuseSides ) {
+		if ( sides && !reuseSides && !isSharedSideView( sides ) ) {
 			fillPattern4( sides, 1, -1, 1, -1 )
 		}
-		if ( !reuseJoinRoles ) {
+		if ( joinRoles && !reuseJoinRoles && !isSharedJoinRoleView( joinRoles ) ) {
 			fillPattern4( joinRoles, -1, -2, 1, 2 )
 		}
 
@@ -579,14 +760,24 @@ export class MeshLineGeometry extends BufferGeometry {
 			? resolveCapacity( oldIndex.array.length, totalIndices, 6 )
 			: totalIndices
 		const usedIndices = indexCapacity !== totalIndices ? totalIndices : undefined
+		const oldIndexShared = isSharedBillboardQuadTemplate( oldIndex?.array )
 		const reuseIndex = !!(
 			oldIndex &&
 			oldIndex.itemSize === 1 &&
 			oldIndex.array.length === indexCapacity &&
-			oldIndex.array.constructor === IndicesArray
+			oldIndex.array.constructor === IndicesArray &&
+			(
+				!oldIndexShared ||
+				( topologyMatches && oldIndex === this._meshLineIndex && indexCapacity === totalIndices && this._indexCount <= totalIndices )
+			)
 		)
 		const reuseConnectivity = reuseIndex && topologyMatches && oldIndex === this._meshLineIndex
-		const indices = reuseIndex ? oldIndex.array : new IndicesArray( indexCapacity )
+		const sharedIndexView = ( !reuseIndex && lines.length === 1 && !bevelJoins && indexCapacity === totalIndices && lines[0].length >= 6 )
+			? ( IndicesArray === Uint32Array
+				? getBillboardQuadTemplate32( lines[0].length / 3 - 1 )
+				: getBillboardQuadTemplate16( lines[0].length / 3 - 1 ) )
+			: null
+		const indices = reuseIndex ? oldIndex.array : ( sharedIndexView || new IndicesArray( indexCapacity ) )
 
 		// One open line rebuilt into the buffers it already fills: the points
 		// before the first change keep their position and neighbours, so a line
@@ -688,7 +879,17 @@ export class MeshLineGeometry extends BufferGeometry {
 
 			if ( tailStart > 0 ) {
 				writePositionRange( positions, line, lineVertexOffset, tailStart, numPoints )
-				writeNeighborRange( line, isLooped, previous, next, lineVertexOffset, tailStart, numPoints )
+				if ( lineVertexOffset === 0 && isSharedNeighborSlab( positions, previous, next ) ) {
+					const lastSrc = ( numPoints - 1 ) * 3
+					const lastDst = ( numPoints - 1 ) * 12
+					const lx = line[lastSrc], ly = line[lastSrc + 1], lz = line[lastSrc + 2]
+					next[lastDst] = lx; next[lastDst + 1] = ly; next[lastDst + 2] = lz
+					next[lastDst + 3] = lx; next[lastDst + 4] = ly; next[lastDst + 5] = lz
+					next[lastDst + 6] = lx; next[lastDst + 7] = ly; next[lastDst + 8] = lz
+					next[lastDst + 9] = lx; next[lastDst + 10] = ly; next[lastDst + 11] = lz
+				} else {
+					writeNeighborRange( line, isLooped, previous, next, lineVertexOffset, tailStart, numPoints )
+				}
 				vertexOffset = lineVertexOffset + numPoints * 4
 			} else if ( positions && previous && next ) {
 				vertexOffset = writePositionAndNeighbors( line, isLooped, positions, previous, next, lineVertexOffset )
@@ -777,7 +978,7 @@ export class MeshLineGeometry extends BufferGeometry {
 			// Connectivity is a pure function of each line's point count, loop flag
 			// and join type. Preserve the index buffer when that topology is
 			// unchanged, even if attributes or source positions are rebuilt.
-			if ( !reuseConnectivity ) {
+			if ( !reuseConnectivity && !sharedIndexView ) {
 				indexOffset = writeLineIndices( indices, indexOffset, vertexIndex, numPoints, bevelJoins, isLooped )
 			}
 
@@ -806,7 +1007,7 @@ export class MeshLineGeometry extends BufferGeometry {
 		if ( sides && !reuseSides ) {
 			this.setOrUpdateAttribute( 'side', sides, 1, usage, used( 1 ) )
 		}
-		if ( !reuseJoinRoles ) {
+		if ( joinRoles && !reuseJoinRoles ) {
 			this.setOrUpdateAttribute( 'joinRole', joinRoles, 1, usage, used( 1 ) )
 		}
 		if ( widths ) {
@@ -827,7 +1028,7 @@ export class MeshLineGeometry extends BufferGeometry {
 
 		// A reused pattern buffer skips its update above: keep its used length current.
 		if ( this._attrs.side ) this._attrs.side._meshLineUsedLength = used( 1 )
-		this._attrs.joinRole._meshLineUsedLength = used( 1 )
+		if ( this._attrs.joinRole ) this._attrs.joinRole._meshLineUsedLength = used( 1 )
 
 		// Set indices
 		if ( reuseIndex ) {
@@ -902,6 +1103,7 @@ export class MeshLineGeometry extends BufferGeometry {
 		for ( const attribute of Object.values( this._attrs || {} ) ) releaseAttribute( this._renderer, attribute )
 		releaseAttribute( this._renderer, this._meshLineIndex )
 		this._attrs = {}
+		this._isStoredTemplate = false
 		this._lineProgress = []
 		this._lineArcCaches = null
 		this._lineWidthScratch = []
@@ -2038,10 +2240,74 @@ const evaluateLineWidths = ( widths, lineProgress, widthCallback, numPoints, isL
 	return lineMaxWidth
 }
 
+const MAX_POOLED_PATTERN_VERTICES = 1 << 20
 const MAX_POOLED_BILLBOARD_SEGMENTS_16 = 16383
 const MAX_POOLED_BILLBOARD_SEGMENTS_32 = 262144
+let sharedJoinRoleTemplate = null
+let sharedSideTemplate = null
 let billboardQuadTemplate16 = null
 let billboardQuadTemplate32 = null
+const sharedJoinRoleBuffers = new WeakSet()
+const sharedSideBuffers = new WeakSet()
+const sharedBillboardQuadBuffers = new WeakSet()
+const sharedPatternBuffers = new WeakSet()
+
+const getSharedJoinRoleView = vertexCount => {
+	if ( vertexCount <= 0 || vertexCount > MAX_POOLED_PATTERN_VERTICES ) return null
+	const pool = sharedJoinRoleTemplate
+	const currentLen = pool ? pool.length : 0
+	if ( currentLen >= vertexCount ) return pool.subarray( 0, vertexCount )
+	let nextLen = currentLen === 0 ? Math.max( vertexCount, 256 ) : Math.max( currentLen << 1, 4096 )
+	while ( nextLen < vertexCount ) nextLen <<= 1
+	if ( nextLen > MAX_POOLED_PATTERN_VERTICES ) nextLen = MAX_POOLED_PATTERN_VERTICES
+	const next = new Float32Array( nextLen )
+	fillPattern4( next, -1, -2, 1, 2 )
+	sharedJoinRoleBuffers.add( next.buffer )
+	sharedPatternBuffers.add( next.buffer )
+	sharedJoinRoleTemplate = next
+	return next.subarray( 0, vertexCount )
+}
+
+const getSharedSideView = vertexCount => {
+	if ( vertexCount <= 0 || vertexCount > MAX_POOLED_PATTERN_VERTICES ) return null
+	const pool = sharedSideTemplate
+	const currentLen = pool ? pool.length : 0
+	if ( currentLen >= vertexCount ) return pool.subarray( 0, vertexCount )
+	let nextLen = currentLen === 0 ? Math.max( vertexCount, 256 ) : Math.max( currentLen << 1, 4096 )
+	while ( nextLen < vertexCount ) nextLen <<= 1
+	if ( nextLen > MAX_POOLED_PATTERN_VERTICES ) nextLen = MAX_POOLED_PATTERN_VERTICES
+	const next = new Float32Array( nextLen )
+	fillPattern4( next, 1, -1, 1, -1 )
+	sharedSideBuffers.add( next.buffer )
+	sharedPatternBuffers.add( next.buffer )
+	sharedSideTemplate = next
+	return next.subarray( 0, vertexCount )
+}
+
+const isSharedJoinRoleView = array => !!( array && sharedJoinRoleBuffers.has( array.buffer ) )
+
+const isSharedSideView = array => !!( array && sharedSideBuffers.has( array.buffer ) )
+
+const isSharedBillboardQuadTemplate = array => !!( array && sharedBillboardQuadBuffers.has( array.buffer ) )
+
+const isSharedPatternBuffer = buffer => !!( buffer && sharedPatternBuffers.has( buffer ) )
+
+const isStandaloneWritableArray = array => (
+	!!array &&
+	array.byteOffset === 0 &&
+	array.byteLength === array.buffer.byteLength &&
+	!isSharedPatternBuffer( array.buffer )
+)
+
+const isSharedNeighborSlab = ( positions, previous, next ) => (
+	!!positions &&
+	!!previous &&
+	!!next &&
+	positions.buffer === previous.buffer &&
+	positions.buffer === next.buffer &&
+	positions.byteOffset === previous.byteOffset + 48 &&
+	next.byteOffset === positions.byteOffset + 48
+)
 
 const getBillboardQuadTemplate16 = segmentCount => {
 	if ( segmentCount <= 0 || segmentCount > MAX_POOLED_BILLBOARD_SEGMENTS_16 ) return null
@@ -2054,6 +2320,8 @@ const getBillboardQuadTemplate16 = segmentCount => {
 	const next = new Uint16Array( nextSegments * 6 )
 	const view = next.subarray( 0, segmentCount * 6 )
 	if ( pool ) next.set( pool )
+	sharedBillboardQuadBuffers.add( next.buffer )
+	sharedPatternBuffers.add( next.buffer )
 	billboardQuadTemplate16 = next
 	for ( let s = currentSegments, o = currentSegments * 4, idx = currentSegments * 6; s < nextSegments; s++, o += 4, idx += 6 ) {
 		next[idx] = o + 2
@@ -2077,6 +2345,8 @@ const getBillboardQuadTemplate32 = segmentCount => {
 	const next = new Uint32Array( nextSegments * 6 )
 	const view = next.subarray( 0, segmentCount * 6 )
 	if ( pool ) next.set( pool )
+	sharedBillboardQuadBuffers.add( next.buffer )
+	sharedPatternBuffers.add( next.buffer )
 	billboardQuadTemplate32 = next
 	for ( let s = currentSegments, o = currentSegments * 4, idx = currentSegments * 6; s < nextSegments; s++, o += 4, idx += 6 ) {
 		next[idx] = o + 2
@@ -2828,7 +3098,24 @@ const normalizeCachedProgressAndEvaluateWidths = (
 
 const writeNormalizedCachedProgressInterior = ( segLengths, progressArray, last, invTotalLength, vertexOffset ) => {
 	let acc = 0
-	for ( let i = 1, pOffset = vertexOffset + 4; i < last; i++, pOffset += 4 ) {
+	let i = 1
+	let pOffset = vertexOffset + 4
+	const end4 = last - 3
+	for ( ; i < end4; i += 4, pOffset += 16 ) {
+		const a0 = acc + segLengths[i]
+		const a1 = a0 + segLengths[i + 1]
+		const a2 = a1 + segLengths[i + 2]
+		acc = a2 + segLengths[i + 3]
+		const p0 = Math.fround( a0 * invTotalLength )
+		const p1 = Math.fround( a1 * invTotalLength )
+		const p2 = Math.fround( a2 * invTotalLength )
+		const p3 = Math.fround( acc * invTotalLength )
+		progressArray[pOffset] = p0; progressArray[pOffset + 1] = p0; progressArray[pOffset + 2] = p0; progressArray[pOffset + 3] = p0
+		progressArray[pOffset + 4] = p1; progressArray[pOffset + 5] = p1; progressArray[pOffset + 6] = p1; progressArray[pOffset + 7] = p1
+		progressArray[pOffset + 8] = p2; progressArray[pOffset + 9] = p2; progressArray[pOffset + 10] = p2; progressArray[pOffset + 11] = p2
+		progressArray[pOffset + 12] = p3; progressArray[pOffset + 13] = p3; progressArray[pOffset + 14] = p3; progressArray[pOffset + 15] = p3
+	}
+	for ( ; i < last; i++, pOffset += 4 ) {
 		acc += segLengths[i]
 		const p = Math.fround( acc * invTotalLength )
 		progressArray[pOffset] = p
@@ -2855,7 +3142,29 @@ const writeNormalizedCachedProgressLineUpdate = ( segLengths, progressArray, las
 
 const writeNormalizedCachedProgressAndUVInterior = ( segLengths, progressArray, uvArray, last, invTotalLength, vertexOffset ) => {
 	let acc = 0
-	for ( let i = 1, pOffset = vertexOffset + 4, uvOffset = vertexOffset * 2 + 8; i < last; i++, pOffset += 4, uvOffset += 8 ) {
+	let i = 1
+	let pOffset = vertexOffset + 4
+	let uvOffset = vertexOffset * 2 + 8
+	const end4 = last - 3
+	for ( ; i < end4; i += 4, pOffset += 16, uvOffset += 32 ) {
+		const a0 = acc + segLengths[i]
+		const a1 = a0 + segLengths[i + 1]
+		const a2 = a1 + segLengths[i + 2]
+		acc = a2 + segLengths[i + 3]
+		const p0 = Math.fround( a0 * invTotalLength )
+		const p1 = Math.fround( a1 * invTotalLength )
+		const p2 = Math.fround( a2 * invTotalLength )
+		const p3 = Math.fround( acc * invTotalLength )
+		progressArray[pOffset] = p0; progressArray[pOffset + 1] = p0; progressArray[pOffset + 2] = p0; progressArray[pOffset + 3] = p0
+		progressArray[pOffset + 4] = p1; progressArray[pOffset + 5] = p1; progressArray[pOffset + 6] = p1; progressArray[pOffset + 7] = p1
+		progressArray[pOffset + 8] = p2; progressArray[pOffset + 9] = p2; progressArray[pOffset + 10] = p2; progressArray[pOffset + 11] = p2
+		progressArray[pOffset + 12] = p3; progressArray[pOffset + 13] = p3; progressArray[pOffset + 14] = p3; progressArray[pOffset + 15] = p3
+		uvArray[uvOffset] = p0; uvArray[uvOffset + 2] = p0; uvArray[uvOffset + 4] = p0; uvArray[uvOffset + 6] = p0
+		uvArray[uvOffset + 8] = p1; uvArray[uvOffset + 10] = p1; uvArray[uvOffset + 12] = p1; uvArray[uvOffset + 14] = p1
+		uvArray[uvOffset + 16] = p2; uvArray[uvOffset + 18] = p2; uvArray[uvOffset + 20] = p2; uvArray[uvOffset + 22] = p2
+		uvArray[uvOffset + 24] = p3; uvArray[uvOffset + 26] = p3; uvArray[uvOffset + 28] = p3; uvArray[uvOffset + 30] = p3
+	}
+	for ( ; i < last; i++, pOffset += 4, uvOffset += 8 ) {
 		acc += segLengths[i]
 		const p = Math.fround( acc * invTotalLength )
 		progressArray[pOffset] = p
@@ -3074,6 +3383,9 @@ const markAttributeFullUpdate = attribute => {
 	attribute.updateRanges[0] = fullRange
 	attribute.updateRanges.length = 1
 	attribute.needsUpdate = true
+	if ( attribute._meshLineQuadReplicaVersion !== undefined ) {
+		attribute._meshLineQuadReplicaVersion = attribute.version
+	}
 }
 
 const markAttributeUpdateRange = ( attribute, start, count ) => {
@@ -3118,6 +3430,9 @@ const markAttributeUpdateRange = ( attribute, start, count ) => {
 	// leaves `updateRanges` untouched, so "ranges still pending" does not mean an
 	// upload is already scheduled; skipping the bump froze every later edit.
 	attribute.needsUpdate = true
+	if ( attribute._meshLineQuadReplicaVersion !== undefined ) {
+		attribute._meshLineQuadReplicaVersion = attribute.version
+	}
 }
 
 const writePositionRange = ( array, line, vertexOffset, startPoint, endPoint ) => {
@@ -3190,27 +3505,57 @@ const writePositionAndNeighborRanges = (
 	previousAttr,
 	nextAttr
 ) => {
-	writePositionRange( positionAttr.array, line, lineVertexOffset, startPoint, endPoint )
+	const posArray = positionAttr.array
+	const prevArray = previousAttr?.array
+	const nextArray = nextAttr?.array
+	writePositionRange( posArray, line, lineVertexOffset, startPoint, endPoint )
 	markAttributeUpdateRange( positionAttr, ( lineVertexOffset + startPoint * 4 ) * 3, rangePointCount * 12 )
 	if ( hasSyntheticSeam && startPoint === 0 ) {
-		writePositionRange( positionAttr.array, line, lineVertexOffset, sourcePointCount, sourcePointCount + 1 )
+		writePositionRange( posArray, line, lineVertexOffset, sourcePointCount, sourcePointCount + 1 )
 		markAttributeUpdateRange( positionAttr, ( lineVertexOffset + sourcePointCount * 4 ) * 3, 12 )
 	}
 
 	const neighborStart = Math.max( 0, startPoint - 1 )
 	const neighborEnd = Math.min( storedPointCount, endPoint + 1 )
-	writeNeighborRange( line, isLooped, previousAttr?.array, nextAttr?.array, lineVertexOffset, neighborStart, neighborEnd )
-	markNeighborUpdateRanges( previousAttr, nextAttr, lineVertexOffset, neighborStart, neighborEnd )
 	const wrappedPreviousIndex = storedPointCount - 2
 	const touchesWrappedNeighbor = isLooped && (
 		startPoint === 0 ||
 		( startPoint <= 1 && endPoint > 1 ) ||
 		( startPoint <= wrappedPreviousIndex && endPoint > wrappedPreviousIndex )
 	)
+	if ( lineVertexOffset === 0 && isSharedNeighborSlab( posArray, prevArray, nextArray ) ) {
+		if ( !isLooped ? startPoint === 0 : ( startPoint <= wrappedPreviousIndex && endPoint > wrappedPreviousIndex ) ) {
+			const prevSrc = isLooped ? wrappedPreviousIndex * 3 : 0
+			const px = line[prevSrc], py = line[prevSrc + 1], pz = line[prevSrc + 2]
+			prevArray[0] = px; prevArray[1] = py; prevArray[2] = pz
+			prevArray[3] = px; prevArray[4] = py; prevArray[5] = pz
+			prevArray[6] = px; prevArray[7] = py; prevArray[8] = pz
+			prevArray[9] = px; prevArray[10] = py; prevArray[11] = pz
+		}
+		if ( !isLooped ? endPoint === storedPointCount : ( startPoint <= 1 && endPoint > 1 ) ) {
+			const nextSrc = isLooped ? 3 : ( storedPointCount - 1 ) * 3
+			const lastDst = ( storedPointCount - 1 ) * 12
+			const nx = line[nextSrc], ny = line[nextSrc + 1], nz = line[nextSrc + 2]
+			nextArray[lastDst] = nx; nextArray[lastDst + 1] = ny; nextArray[lastDst + 2] = nz
+			nextArray[lastDst + 3] = nx; nextArray[lastDst + 4] = ny; nextArray[lastDst + 5] = nz
+			nextArray[lastDst + 6] = nx; nextArray[lastDst + 7] = ny; nextArray[lastDst + 8] = nz
+			nextArray[lastDst + 9] = nx; nextArray[lastDst + 10] = ny; nextArray[lastDst + 11] = nz
+		}
+		markNeighborUpdateRanges( previousAttr, nextAttr, 0, neighborStart, neighborEnd )
+		if ( touchesWrappedNeighbor ) {
+			const tailStart = Math.max( 0, storedPointCount - 2 )
+			markNeighborUpdateRanges( previousAttr, nextAttr, 0, 0, Math.min( 2, storedPointCount ) )
+			markNeighborUpdateRanges( previousAttr, nextAttr, 0, tailStart, storedPointCount )
+		}
+		return
+	}
+
+	writeNeighborRange( line, isLooped, prevArray, nextArray, lineVertexOffset, neighborStart, neighborEnd )
+	markNeighborUpdateRanges( previousAttr, nextAttr, lineVertexOffset, neighborStart, neighborEnd )
 	if ( touchesWrappedNeighbor ) {
 		const tailStart = Math.max( 0, storedPointCount - 2 )
-		writeNeighborRange( line, isLooped, previousAttr?.array, nextAttr?.array, lineVertexOffset, 0, Math.min( 2, storedPointCount ) )
-		writeNeighborRange( line, isLooped, previousAttr?.array, nextAttr?.array, lineVertexOffset, tailStart, storedPointCount )
+		writeNeighborRange( line, isLooped, prevArray, nextArray, lineVertexOffset, 0, Math.min( 2, storedPointCount ) )
+		writeNeighborRange( line, isLooped, prevArray, nextArray, lineVertexOffset, tailStart, storedPointCount )
 		markNeighborUpdateRanges( previousAttr, nextAttr, lineVertexOffset, 0, Math.min( 2, storedPointCount ) )
 		markNeighborUpdateRanges( previousAttr, nextAttr, lineVertexOffset, tailStart, storedPointCount )
 	}
@@ -3856,6 +4201,11 @@ const writePositionAndNeighbors = ( line, isLooped, positions, previous, next, v
 	next[lastOffset + 6] = nx; next[lastOffset + 7] = ny; next[lastOffset + 8] = nz
 	next[lastOffset + 9] = nx; next[lastOffset + 10] = ny; next[lastOffset + 11] = nz
 
+	if ( vertexOffset === 0 && isSharedNeighborSlab( positions, previous, next ) ) {
+		writePositionsQuadRange( line, 0, pointCount * 3, positions, 0 )
+		return nextVertexOffset
+	}
+
 	if ( pointCount > POSITION_CHUNK_POINTS ) {
 		for ( let pStart = 0; pStart < pointCount; pStart += POSITION_CHUNK_POINTS ) {
 			const pEnd = Math.min( pStart + POSITION_CHUNK_POINTS, pointCount )
@@ -3908,6 +4258,10 @@ const writeOpenValidPositionAndNeighbors = ( line, positions, previous, next, ve
 	next[lastOffset + 3] = lastX; next[lastOffset + 4] = lastY; next[lastOffset + 5] = lastZ
 	next[lastOffset + 6] = lastX; next[lastOffset + 7] = lastY; next[lastOffset + 8] = lastZ
 	next[lastOffset + 9] = lastX; next[lastOffset + 10] = lastY; next[lastOffset + 11] = lastZ
+
+	if ( vertexOffset === 0 && isSharedNeighborSlab( positions, previous, next ) ) {
+		return writeValidPositionsQuadRange( line, 3, pointCount * 3, positions, 12 )
+	}
 
 	if ( pointCount > POSITION_CHUNK_POINTS ) {
 		for ( let pStart = 0; pStart < pointCount; pStart += POSITION_CHUNK_POINTS ) {
@@ -3972,6 +4326,10 @@ const writeOpenValidPositionNeighborsAndBounds = ( line, positions, previous, ne
 	next[lastOffset + 6] = lastX; next[lastOffset + 7] = lastY; next[lastOffset + 8] = lastZ
 	next[lastOffset + 9] = lastX; next[lastOffset + 10] = lastY; next[lastOffset + 11] = lastZ
 
+	if ( vertexOffset === 0 && isSharedNeighborSlab( positions, previous, next ) ) {
+		return writeValidPositionsQuadRangeWithBounds( line, 3, pointCount * 3, positions, 12 )
+	}
+
 	if ( pointCount > POSITION_CHUNK_POINTS ) {
 		for ( let pStart = 0; pStart < pointCount; pStart += POSITION_CHUNK_POINTS ) {
 			const pEnd = Math.min( pStart + POSITION_CHUNK_POINTS, pointCount )
@@ -4033,6 +4391,11 @@ const writeOpenValidPositionNeighborsAndProgress = ( line, positions, previous, 
 	next[lastOffset + 9] = lastX; next[lastOffset + 10] = lastY; next[lastOffset + 11] = lastZ
 
 	let acc = 0
+	if ( isSharedNeighborSlab( positions, previous, next ) ) {
+		acc = writeValidPositionsAndProgressQuadRange( line, 3, pointCount * 3, positions, 12, lineProgress, 0 )
+		return acc < 0 ? 0 : acc
+	}
+
 	if ( pointCount > POSITION_CHUNK_POINTS ) {
 		for ( let pStart = 0; pStart < pointCount; pStart += POSITION_CHUNK_POINTS ) {
 			const pEnd = Math.min( pStart + POSITION_CHUNK_POINTS, pointCount )
@@ -4103,6 +4466,11 @@ const writeOpenValidPositionNeighborsBoundsAndProgress = ( line, positions, prev
 	next[lastOffset + 9] = lastX; next[lastOffset + 10] = lastY; next[lastOffset + 11] = lastZ
 
 	let acc = 0
+	if ( isSharedNeighborSlab( positions, previous, next ) ) {
+		acc = writeValidPositionsBoundsAndProgressQuadRange( line, 3, pointCount * 3, positions, 12, lineProgress, 0 )
+		return acc < 0 ? 0 : acc
+	}
+
 	if ( pointCount > POSITION_CHUNK_POINTS ) {
 		for ( let pStart = 0; pStart < pointCount; pStart += POSITION_CHUNK_POINTS ) {
 			const pEnd = Math.min( pStart + POSITION_CHUNK_POINTS, pointCount )

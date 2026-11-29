@@ -5,7 +5,7 @@
 
 *A modern MeshLine library for Three.js wide screen strokes and world-space road/ribbon surfaces, with gradients, dashes, textures, shadows, GPU positions, and instancing.*
 
-[Documentation](https://meshline.makio.io/) · [Live demos](https://meshline-demo.makio.io/) · [React Three Fiber](https://meshline.makio.io/react-three-fiber.html) · [Vue](https://meshline.makio.io/vue.html)
+[Documentation](https://meshline.makio.io/) · [Live demos](https://meshline-demo.makio.io/) · [React Three Fiber](https://meshline.makio.io/react-three-fiber) · [Vue](https://meshline.makio.io/vue)
 
 [
 ![demo](https://github.com/user-attachments/assets/4f1c7cee-0f8f-4c21-a720-531eb26bf485)
@@ -71,7 +71,7 @@ See it in action with examples on [https://meshline-demo.makio.io](https://meshl
 pnpm add makio-meshline # or npm/yarn
 ```
 
-Upgrading an existing v1 application? Review the [V2 migration guide](https://meshline.makio.io/v2-migration.html) before changing the dependency. Progress is now distance-based, sharp-bend smoothing is opt-in, invalid configuration fails earlier, and the optional native-WebGPU imports have a narrower Three.js version requirement.
+Upgrading an existing v1 application? Review the [V2 migration guide](https://meshline.makio.io/v2-migration) before changing the dependency. Progress is now distance-based, sharp-bend smoothing is opt-in, invalid configuration fails earlier, and the optional native-WebGPU imports have a narrower Three.js version requirement.
 
 ## Using an AI Coding Agent
 
@@ -130,7 +130,7 @@ const road = new MeshLine()
   .build()
 ```
 
-The ordinary miter/butt case stays on the compact two-row path. Bevels, round fans, caps, over-limit miters, and reversal splits add topology only where required. See [World-space surfaces](https://meshline.makio.io/surface.html) for banking, PBR maps, join policies, and precision guidance.
+The ordinary miter/butt case stays on the compact two-row path. Bevels, round fans, caps, over-limit miters, and reversal splits add topology only where required. See [World-space surfaces](https://meshline.makio.io/surface) for banking, PBR maps, join policies, and precision guidance.
 
 ### Optional GPU Culling
 
@@ -151,7 +151,7 @@ const snapshot = await handle.readCullingSnapshot()
 console.log(snapshot?.culledChunks)
 ```
 
-Unsupported backends, cameras, materials, or bounds draw the complete geometry. See [GPU culling](https://meshline.makio.io/gpu-culling.html) for the bounds contract, chunk-range snapshot format, readback cost, and profiling guidance.
+Unsupported backends, cameras, materials, or bounds draw the complete geometry. See [GPU culling](https://meshline.makio.io/gpu-culling) for the bounds contract, chunk-range snapshot format, readback cost, and profiling guidance.
 
 ### Experimental GPU Path
 
@@ -169,7 +169,7 @@ scene.add( path )
 await path.prepare( renderer, camera )
 ```
 
-It emits stable segment records and one non-indexed indirect draw while retaining a complete CPU `MeshLine` fallback. See [GPU path](https://meshline.makio.io/gpu-path.html) for its deliberately narrow local-space guarantee and current unsupported profiles.
+It emits stable segment records and one non-indexed indirect draw while retaining a complete CPU `MeshLine` fallback. See [GPU path](https://meshline.makio.io/gpu-path) for its deliberately narrow local-space guarantee and current unsupported profiles.
 
 ## Vanilla Three.js Example
 
@@ -219,7 +219,7 @@ export default function App() {
 }
 ```
 
-Full example & wrapper source: [examples/react-three-fiber/](./examples/react-three-fiber/) — [docs](https://meshline.makio.io/react-three-fiber.html)
+Full example & wrapper source: [examples/react-three-fiber/](./examples/react-three-fiber/) — [docs](https://meshline.makio.io/react-three-fiber)
 
 ### Vue
 
@@ -251,38 +251,39 @@ const points = circlePositions( 64, 3 )
 
 Pass any Three.js `Object3D` already attached to your scene as `parent`.
 
-Full example & wrapper source: [examples/vue/](./examples/vue/) — [docs](https://meshline.makio.io/vue.html)
+Full example & wrapper source: [examples/vue/](./examples/vue/) — [docs](https://meshline.makio.io/vue)
 
 ## [Documentation](https://meshline.makio.io)
 
 Check out the [documentation site](https://meshline.makio.io/) for detailed instructions, API reference, and examples.
-- [Why Makio MeshLine](https://meshline.makio.io/why-makio-meshline.html)
-- [Getting started](https://meshline.makio.io/guide.html)
-- [API overview](https://meshline.makio.io/api.html)
-- [Common Patterns](https://meshline.makio.io/common-patterns.html)
-- [Advanced Patterns](https://meshline.makio.io/advanced-patterns.html)
-- [Performance tips](https://meshline.makio.io/performance.html)
-- [V2 Benchmarks](https://meshline.makio.io/benchmarks.html)
-- [World-space roads and ribbons](https://meshline.makio.io/surface.html)
-- [GPU culling](https://meshline.makio.io/gpu-culling.html)
-- [Experimental GPU path](https://meshline.makio.io/gpu-path.html)
-- [Migrating from v1 to V2](https://meshline.makio.io/v2-migration.html)
-- [V2 design contract](https://meshline.makio.io/v2-design.html)
-- [Release notes and checklist](https://meshline.makio.io/changelog-roadmap.html)
-- [Helpers functions](https://meshline.makio.io/helpers.html)
-- [GPU picking & debug helper](https://meshline.makio.io/picking.html)
-- [React Three Fiber integration](https://meshline.makio.io/react-three-fiber.html)
-- [Vue integration](https://meshline.makio.io/vue.html)
+- [Why Makio MeshLine](https://meshline.makio.io/why-makio-meshline)
+- [Getting started](https://meshline.makio.io/guide)
+- [API overview](https://meshline.makio.io/api)
+- [Common Patterns](https://meshline.makio.io/common-patterns)
+- [Advanced Patterns](https://meshline.makio.io/advanced-patterns)
+- [Performance tips](https://meshline.makio.io/performance)
+- [V2 Benchmarks](https://meshline.makio.io/benchmarks)
+- [World-space roads and ribbons](https://meshline.makio.io/surface)
+- [GPU culling](https://meshline.makio.io/gpu-culling)
+- [Experimental GPU path](https://meshline.makio.io/gpu-path)
+- [MeshLineCompute: curves simulated in WebGPU compute](https://meshline.makio.io/meshline-compute)
+- [Migrating from v1 to V2](https://meshline.makio.io/v2-migration)
+- [V2 design contract](https://meshline.makio.io/v2-design)
+- [Release notes and checklist](https://meshline.makio.io/changelog-roadmap)
+- [Helpers functions](https://meshline.makio.io/helpers)
+- [GPU picking & debug helper](https://meshline.makio.io/picking)
+- [React Three Fiber integration](https://meshline.makio.io/react-three-fiber)
+- [Vue integration](https://meshline.makio.io/vue)
 
 <img width="1709" height="970" alt="Screenshot 2025-07-14 at 19 45 01" src="https://github.com/user-attachments/assets/0cbe4a1f-b84e-462a-aeeb-3cb190097bf8" />
 
 ## About
 
-The concept was to build a performant but easily customizable MeshLine with TSL for WebGPURenderer, allowing the devs to focus on creativity instead of implementation.  ([read more about it](https://meshline.makio.io/why-makio-meshline.html))
+The concept was to build a performant but easily customizable MeshLine with TSL for WebGPURenderer, allowing the devs to focus on creativity instead of implementation.  ([read more about it](https://meshline.makio.io/why-makio-meshline))
 
 ## Coming from THREE.MeshLine?
 
-If you've been using [spite/THREE.MeshLine](https://github.com/spite/THREE.MeshLine), makio-meshline is a modern replacement built for the Three.js WebGPU era. The API is different (fluent/chainable), but the concepts are familiar. Start with [Getting Started](https://meshline.makio.io/guide.html) for the Makio MeshLine API. The [V2 migration guide](https://meshline.makio.io/v2-migration.html) is specifically for existing `makio-meshline` v1 applications.
+If you've been using [spite/THREE.MeshLine](https://github.com/spite/THREE.MeshLine), makio-meshline is a modern replacement built for the Three.js WebGPU era. The API is different (fluent/chainable), but the concepts are familiar. Start with [Getting Started](https://meshline.makio.io/guide) for the Makio MeshLine API. The [V2 migration guide](https://meshline.makio.io/v2-migration) is specifically for existing `makio-meshline` v1 applications.
 
 ## Thanks
 

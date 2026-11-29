@@ -24,7 +24,7 @@ export const PAGE_DESCRIPTIONS = {
   'gpu-path.md': 'Use the experimental native-WebGPU point-centric MeshLine path with true screen joins, caps, homogeneous clipping, and local-space simplification.',
   'helpers.md': 'Reference helper functions like circlePositions, squarePositions, sineWavePositions, and straightLine for building Three.js MeshLine paths.',
   'meshline.md': 'Reference the MeshLine facade for camera-facing strokes and world-space road surfaces, including styling, hooks, instancing, and GPU positions.',
-  'meshline-compute.md': 'Reference MeshLineCompute, the experimental WebGPU storage-buffer curve engine for autonomous MeshLine ribbons.',
+  'meshline-compute.md': 'Reference MeshLineCompute, the experimental WebGPU storage-buffer curve engine: autonomous ribbons, and fur or grass that springs back to its rest curves.',
   'meshline-geometry.md': 'Reference MeshLineGeometry for efficient line mesh generation, attribute control, batching, and fast position updates in Makio MeshLine.',
   'meshline-material.md': 'Reference MeshLineNodeMaterial for Makio MeshLine, including gradients, dashes, textures, opacity, hooks, and miter join settings.',
   'changelog-roadmap.md': 'Track Makio MeshLine releases, rendering improvements, roadmap items, and upcoming work across WebGPU, joins, and geometry workflows.',
@@ -35,7 +35,8 @@ export const PAGE_DESCRIPTIONS = {
   'examples/sandbox.md': 'Use the Makio MeshLine interactive sandbox to tune line shapes, joins, dashes, gradients, and exported Three.js code snippets.',
   'examples/instancing.md': 'Render many repeated lines with one draw call using Makio MeshLine instancing, per-instance attributes, and custom TSL hooks.',
   'examples/gpucircle.md': 'Use GPU-driven positions with Makio MeshLine and Three.js TSL to animate parametric circles and curves without CPU vertex uploads.',
-  'examples/compute-curves.md': 'Render autonomous WebGPU storage-buffer curves with MeshLineCompute, glowing dashes, textures, and mouse-driven flow forces.',
+  'examples/compute-curves.md': 'Simulate 36,000 strands of fur on the GPU with MeshLineCompute: rest curves from homes(), pinned roots, a custom force hook, and per-strand shading.',
+  'examples/fur-dance.md': 'Fur on a dancing skeleton with MeshLineCompute: 32,000 strands whose rest pose a compute pass moves with the bones each frame, so the roots ride the dance.',
   'examples/vertex-colors.md': 'Color each point in a Makio MeshLine with per-vertex RGB values for gradients, data-driven color ramps, and stylized trails.',
   'examples/shadow.md': 'See how Makio MeshLine lines cast shadows in Three.js, including dashed shadow behavior, spotlights, and custom shadow appearance.',
   'examples/road.md': 'Explore an adaptive 3D road planner with authored XYZ controls, elevation, per-point banking, strict tessellation budgets, transport frames, and distance UVs.',
@@ -75,23 +76,23 @@ function getPageDescription( pageData ) {
   )
 }
 
-function getCanonicalPath( relativePath = '' ) {
+export function getCanonicalPath( relativePath = '' ) {
   if ( !relativePath || relativePath === 'index.md' ) {
     return '/'
   }
 
   return `/${relativePath
-    .replace( /(^|\/)index\.md$/, '$1index.html' )
-    .replace( /\.md$/, '.html' )}`
+    .replace( /(^|\/)index\.md$/, '$1' )
+    .replace( /\.md$/, '' )}`
     .replace( /\/+/g, '/' )
 }
 
-function getCanonicalUrl( relativePath ) {
+export function getCanonicalUrl( relativePath ) {
   return `${SITE_URL}${getCanonicalPath( relativePath )}`
 }
 
-function getRobotsValue( pageData ) {
-  return pageData.isNotFound || pageData.frontmatter.noindex
+export function getRobotsValue( pageData ) {
+  return pageData.isNotFound || pageData.frontmatter?.noindex
     ? 'noindex, nofollow'
     : 'index, follow, max-image-preview:large'
 }
@@ -160,6 +161,7 @@ export default defineConfig( {
   lang: 'en',
   description: DEFAULT_DESCRIPTION,
   appearance: 'dark',
+  cleanUrls: true,
   srcExclude: ['drafts/**'],
   sitemap: {
     hostname: SITE_URL,
@@ -190,14 +192,13 @@ export default defineConfig( {
     const description = getPageDescription( pageData )
     const canonicalUrl = getCanonicalUrl( pageData.relativePath )
     const isHomePage = pageData.relativePath === 'index.md'
+    const isExcluded = Boolean( pageData.isNotFound || pageData.frontmatter?.noindex )
     const robots = getRobotsValue( pageData )
     const head = [
-      ['link', { rel: 'canonical', href: canonicalUrl }],
       ['meta', { name: 'robots', content: robots }],
       ['meta', { property: 'og:type', content: isHomePage ? 'website' : 'article' }],
       ['meta', { property: 'og:title', content: title }],
       ['meta', { property: 'og:description', content: description }],
-      ['meta', { property: 'og:url', content: canonicalUrl }],
       ['meta', { property: 'og:image', content: SITE_IMAGE }],
       ['meta', { property: 'og:image:alt', content: `${SITE_TITLE} — a hover car surrounded by glowing airflow lines in the Wind Tunnel WebGPU demo` }],
       ['meta', { property: 'og:image:type', content: 'image/png' }],
@@ -211,10 +212,16 @@ export default defineConfig( {
       ['meta', { name: 'twitter:image:alt', content: `${SITE_TITLE} — a hover car surrounded by glowing airflow lines in the Wind Tunnel WebGPU demo` }]
     ]
 
-    if ( isHomePage ) {
-      head.push( ['script', { type: 'application/ld+json' }, createHomeSchema( description )] )
-    } else if ( !pageData.isNotFound ) {
-      head.push( ['script', { type: 'application/ld+json' }, createArticleSchema( title, description, canonicalUrl )] )
+    if ( !isExcluded ) {
+      head.unshift(
+        ['link', { rel: 'canonical', href: canonicalUrl }],
+        ['meta', { property: 'og:url', content: canonicalUrl }]
+      )
+      if ( isHomePage ) {
+        head.push( ['script', { type: 'application/ld+json' }, createHomeSchema( description )] )
+      } else {
+        head.push( ['script', { type: 'application/ld+json' }, createArticleSchema( title, description, canonicalUrl )] )
+      }
     }
 
     return head
@@ -249,7 +256,8 @@ export default defineConfig( {
           { text: 'Draw & Trail', link: '/examples/drawlines' },
           { text: 'GPU Position & Ring Tunnel', link: '/examples/gpucircle' },
           { text: 'Instancing', link: '/examples/instancing' },
-          { text: 'Compute Curves', link: '/examples/compute-curves' },
+          { text: 'Groom (Compute Fur)', link: '/examples/compute-curves' },
+          { text: 'Fur Dance (Skinned Fur)', link: '/examples/fur-dance' },
           { text: 'Shadows (Cast & Receive)', link: '/examples/shadow' },
           { text: 'Road Surface Editor', link: '/examples/road' },
           { text: 'Bamboo Grove', link: '/examples/bamboo' },

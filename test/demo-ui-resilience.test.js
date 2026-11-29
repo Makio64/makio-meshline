@@ -287,51 +287,39 @@ test( 'the Playground updates its line in place and builds a new one only for a 
 	for ( const name of ['updateMaterial', 'updateShape', 'updateSmoothing'] ) assert.match( method( name ), /config\.generatedCode = generateSandboxCode\( config \)/ )
 } )
 
-test( 'a silent URL write never reaches a navigate listener added after its guard', async () => {
-	const [main, query, saves] = await Promise.all( [
-		read( 'demo/src/main.js' ),
-		read( 'demo/src/utils/gpuPathQuery.js' ),
-		read( 'demo/src/utils/surfaceRoadSaves.js' ),
-	] )
+test( 'a demo writes the address without the router rebuilding it', async () => {
+	// Until 1.10.0 vue-tiny-router re-mounted the demo for every URL it heard of, history.replaceState() included.
+	const { dependencies } = JSON.parse( await read( 'demo/package.json' ) )
+	const [major, minor] = dependencies['vue-tiny-router'].match( /\d+/g ).map( Number )
+	assert.ok( major > 1 || minor >= 10, 'older routers rebuild the demo and cancel location.reload()' )
 
-	// The router re-mounts the demo for every URL it hears of, and navigate listeners run in
-	// the order they were added: the guard has to be imported first, and every write of a
-	// query or hash has to go through it.
-	const guardImport = main.indexOf( "'@/utils/silentUrl'" )
-	assert.ok( guardImport !== -1 && guardImport < main.indexOf( "'vue-tiny-router'" ) )
-	for ( const source of [query, saves] ) assert.match( source, /replaceUrlSilently\( / )
-	const writers = []
+	// It still takes over what navigates, and a push would fill the history with slider values.
+	const navigating = []
 	for ( const file of await readdir( new URL( '../demo/src/', import.meta.url ), { recursive: true } ) ) {
-		if ( !/\.(js|vue)$/.test( file ) || file.endsWith( 'silentUrl.js' ) ) continue
+		if ( !/\.(js|vue)$/.test( file ) ) continue
 		const code = ( await read( `demo/src/${file}` ) ).replace( /\/\*[\s\S]*?\*\/|\/\/.*$/gm, '' )
-		if ( /history\.(replace|push)State\(|location\.(hash|search)\s*=(?!=)/.test( code ) ) writers.push( file )
+		if ( /history\.pushState\(|location\.(hash|search)\s*=(?!=)/.test( code ) ) navigating.push( file )
 	}
-	assert.deepEqual( writers, [], 'only silentUrl.js writes the query or hash of the address' )
+	assert.deepEqual( navigating, [], 'only history.replaceState() may write the query or hash of the address' )
 
-	const navigation = new EventTarget()
 	const written = []
-	globalThis.navigation = navigation
 	globalThis.window = {
-		history: {
-			replaceState( state, title, url ) {
-				// As in the browser: a cancelled navigation leaves the address as it was.
-				if ( navigation.dispatchEvent( new Event( 'navigate', { cancelable: true } ) ) ) written.push( String( url ) )
-			},
-		},
+		location: { href: 'https://meshline-demo.makio.io/examples/gpu-path?metrics=1&simplify=20' },
+		history: { replaceState: ( state, title, url ) => written.push( String( url ).split( '?' )[1] ) },
 	}
 	try {
-		const { replaceUrlSilently } = await import( '../demo/src/utils/silentUrl.js?guard' )
-		let heard = 0
-		navigation.addEventListener( 'navigate', () => heard++ )
+		const { writeSimplify, writeWireframe } = await import( '../demo/src/utils/gpuPathQuery.js' )
+		writeSimplify( 40 )
+		writeWireframe( true )
+		assert.deepEqual( written, ['metrics=1&simplify=40', 'metrics=1&simplify=20&wireframe=1'] )
 
-		replaceUrlSilently( '/examples/gpu-path?wireframe=1' )
-		assert.deepEqual( written, ['/examples/gpu-path?wireframe=1'] )
-		assert.equal( heard, 0, 'the router must not hear of a silent write' )
-
-		navigation.dispatchEvent( new Event( 'navigate' ) )
-		assert.equal( heard, 1, 'every other navigation still reaches it' )
+		// Browsers refuse a write too many, and a slider must not fall over it.
+		window.history.replaceState = () => {
+			throw new Error( 'SecurityError: too many calls' )
+		}
+		writeSimplify( 41 )
+		writeWireframe( false )
 	} finally {
-		delete globalThis.navigation
 		delete globalThis.window
 	}
 } )

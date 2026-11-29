@@ -115,5 +115,14 @@ const trails = new MeshLine()
 	.build()
 
 const curves = new MeshLineCompute( { curveCount: 32, stiffness: 0.8 } ).stiffness( 1 ).mode( 'field' )
+const fur = new MeshLineCompute( { pointsPerCurve: 2, homes: new Float32Array( 12 ), pinRoots: true } )
+	.homes( [0, 0, 0, 0, 1, 0] )
+	.pinRoots( false )
+	.forceFn( ( force, position, velocity, home ) => home.sub( position ).sub( velocity ).add( force ) )
+	.forceFn( null )
+	.collideFn( ( position, home, progress ) => position.max( home.mul( progress ) ) )
+	.collideFn( null )
+// @ts-expect-error homes() takes numbers or null
+fur.homes( 'crown' )
 
-void [road, coloredLine, packedLine, geometry, surfaceGeometry, material, surfaceMaterial, culling, gpuPath, trails, curves]
+void [road, coloredLine, packedLine, geometry, surfaceGeometry, material, surfaceMaterial, culling, gpuPath, trails, curves, fur]

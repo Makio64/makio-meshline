@@ -92,7 +92,7 @@ const subdivided = new MeshLine()
 	.build()
 ```
 
-See [common-patterns › Sharp Corners](./common-patterns.md#11-sharp-corners-miter-smoothing) and [Projected Folds](./common-patterns.md#12-projected-folds) for a side-by-side comparison of the knobs.
+See [common-patterns › Sharp Corners](./common-patterns.md#_11-sharp-corners-miter-smoothing) and [Projected Folds](./common-patterns.md#_12-projected-folds) for a side-by-side comparison of the knobs.
 
 ## 5. Animated Dashes
 
@@ -163,7 +163,7 @@ scene.add( instancedLine )
 Combine GPU position nodes with instancing for animated effects:
 
 ```js
-import { Fn, vec3, cos, sin, time, attribute, instanceIndex } from 'three/tsl'
+import { attribute, cos, float, Fn, instanceIndex, sin, time, vec3 } from 'three/tsl'
 
 const gpuPositionNode = Fn( ( [progress] ) => {
 	const offset = attribute( 'instanceOffset', 'vec3' )
@@ -226,6 +226,8 @@ function animate( delta ) {
 ```
 
 Use this when point state can stay on the GPU across frames. For small CPU-owned trails, `setPositions()` remains simpler.
+
+For fur, grass or tentacles, pass the rest pose of every strand to `homes()`, plant the roots with `pinRoots()`, and write the motion in `forceFn()`.
 
 For animated compute curves, use `curves.arcLengthNode( progress )` inside material hooks when an effect needs real distance along the current curve. That avoids tying dash spacing or shimmer bands to the normalized point index.
 

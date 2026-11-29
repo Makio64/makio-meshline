@@ -524,3 +524,130 @@ test( 'cullCamera allows an observer camera to view the prepared frustum culling
 	line.dispose()
 } )
 
+test( 'raw WebGPU compute pipelines compile once per GPUDevice and batch multiple handles without building TSL nodes', async () => {
+	const shaderModules = []
+	const asyncPipelines = []
+	const syncPipelines = []
+	const submittedPasses = []
+	const destroyedBuffers = []
+	const attributeBuffers = new WeakMap()
+
+	const device = {
+		createBindGroupLayout( desc ) {
+			return { desc }
+		},
+		createPipelineLayout( desc ) {
+			return { desc }
+		},
+		createShaderModule( desc ) {
+			shaderModules.push( desc )
+			return { desc }
+		},
+		createBuffer( desc ) {
+			const buf = {
+				desc,
+				destroy() { destroyedBuffers.push( buf ) },
+			}
+			return buf
+		},
+		createBindGroup( desc ) {
+			return { desc }
+		},
+		createComputePipeline( desc ) {
+			syncPipelines.push( desc.compute.entryPoint )
+			return { entryPoint: desc.compute.entryPoint }
+		},
+		async createComputePipelineAsync( desc ) {
+			asyncPipelines.push( desc.compute.entryPoint )
+			return { entryPoint: desc.compute.entryPoint }
+		},
+		createCommandEncoder() {
+			const ops = []
+			return {
+				beginComputePass() {
+					return {
+						setBindGroup( slot, group ) { ops.push( { type: 'bindGroup', slot, group } ) },
+						setPipeline( pipeline ) { ops.push( { type: 'pipeline', entryPoint: pipeline.entryPoint } ) },
+						dispatchWorkgroups( x ) { ops.push( { type: 'dispatch', x } ) },
+						end() { ops.push( { type: 'end' } ) },
+					}
+				},
+				finish() { return ops },
+			}
+		},
+		queue: {
+			writeBuffer() {},
+			submit( commands ) { submittedPasses.push( ...commands ) },
+		},
+	}
+
+	const renderer = {
+		isWebGPURenderer: true,
+		_initialized: true,
+		info: { calls: 0, compute: { calls: 0, frameCalls: 0 } },
+		backend: {
+			isWebGPUBackend: true,
+			device,
+			get( attr ) {
+				let entry = attributeBuffers.get( attr )
+				if ( !entry ) {
+					entry = { buffer: { attr } }
+					attributeBuffers.set( attr, entry )
+				}
+				return entry
+			},
+		},
+		_attributes: {
+			update( attr ) {
+				renderer.backend.get( attr )
+			},
+			delete( attr ) {
+				attributeBuffers.delete( attr )
+			},
+		},
+		computeCalls: [],
+		compute( nodes ) {
+			this.computeCalls.push( nodes )
+		},
+	}
+
+	const scene = new Scene()
+	const camera = new PerspectiveCamera( 50, 1, 0.1, 100 )
+	camera.position.z = 8
+
+	const lineSmall = createLine()
+	const bigPoints = new Float32Array( 400 * 3 )
+	for ( let i = 0; i < 400; i++ ) bigPoints[i * 3] = i * 0.05 - 10
+	const lineLarge = new MeshLine().lines( bigPoints ).build()
+
+	const system = MeshLineCullingSystem.attach( renderer, scene, { autoUpdate: false, chunkSize: 128, mode: 'webgpu' } )
+	const handleSmall = system.add( lineSmall, { chunkSize: 2 } )
+	const handleLarge = system.add( lineLarge, { chunkSize: 128 } )
+
+	await MeshLineCullingSystem.preparePipelines( renderer )
+	assert.equal( shaderModules.length, 1, 'one shared WGSL module per GPUDevice' )
+	assert.deepEqual( asyncPipelines, ['reset', 'cull_inline', 'cull_reserve', 'copy_coop'] )
+	assert.equal( syncPipelines.length, 0, 'pre-warmed async pipelines skip synchronous compilation' )
+
+	for ( const line of [lineSmall, lineLarge] ) {
+		line.onBeforeRender( renderer, scene, camera, line.geometry, line.material, null )
+		line.onAfterRender( renderer, scene, camera, line.geometry, line.material, null )
+	}
+
+	assert.equal( await system.update( camera ), true )
+	assert.equal( renderer.computeCalls.length, 0, 'raw WebGPU path bypasses TSL renderer.compute' )
+	assert.equal( handleSmall._resources._tslNodes, null, 'TSL compute AST is not allocated on raw WebGPU path' )
+	assert.equal( handleLarge._resources._tslNodes, null, 'TSL compute AST is not allocated on cooperative raw path' )
+	assert.equal( submittedPasses.length, 1, 'both handles batch into one command submission' )
+
+	const pipelineSequence = submittedPasses[0].filter( op => op.type === 'pipeline' ).map( op => op.entryPoint )
+	assert.deepEqual( pipelineSequence, ['reset', 'cull_inline', 'reset', 'cull_reserve', 'copy_coop'] )
+	assert.equal( renderer.info.compute.calls, 1 )
+
+	system.dispose()
+	assert.equal( destroyedBuffers.length, 2, 'uniform buffers are destroyed on handle disposal' )
+	lineSmall.dispose()
+	lineLarge.dispose()
+} )
+
+

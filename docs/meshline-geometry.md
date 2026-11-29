@@ -218,9 +218,9 @@ Changes the Three.js usage hint on managed buffer attributes. Omit `name` to upd
 ## Usage Examples
 
 For practical examples, see:
-- [Basic Line Creation](./common-patterns.md#1-basic-white-line) in Common Patterns
-- [Multi-Line Segments](./common-patterns.md#8-multi-line-segments) for multiple disconnected lines
-- [Dynamic Updates](./common-patterns.md#9-dynamic-updates) for efficient position updates
+- [Basic Line Creation](./common-patterns.md#_1-basic-white-line) in Common Patterns
+- [Multi-Line Segments](./common-patterns.md#_8-multi-line-segments) for multiple disconnected lines
+- [Dynamic Updates](./common-patterns.md#_9-dynamic-updates) for efficient position updates
 - [`BufferGeometry` input](#setlines) for converting an existing geometry through its `position` attribute
 
 ## Bevel joins
@@ -306,9 +306,9 @@ For logical point `i`, physical rows `4i + 0…3` are ordered `[incoming+, incom
 - `position` — expanded vertex positions; enabled by default for CPU billboard geometry.
 - `previous` / `next` — neighbours used for direction calculation; the facade omits them for a fully GPU-positioned path unless explicitly requested.
 - `side` — optional explicit `+1` or `-1` body-side data. Direct geometry enables it by default; the facade allocates it only when `needsSide` is enabled because the built-in material can decode side from `joinRole`.
-- `joinRole` — managed internal packed metadata in `[-1, -2, +1, +2]` order for `[incoming+, incoming-, outgoing+, outgoing-]`. Its sign owns the incoming/outgoing body and its magnitude encodes the `+/-` side (`1` is `+`, `2` is `-`). It is always present, so both properties survive `toNonIndexed()` without a separate `side` attribute; do not reuse this name for a custom attribute.
+- `joinRole` — managed internal packed metadata in `[-1, -2, +1, +2]` order for `[incoming+, incoming-, outgoing+, outgoing-]`. Its sign owns the incoming/outgoing body and its magnitude encodes the `+/-` side (`1` is `+`, `2` is `-`). Lines built from points always carry it, so both properties survive `toNonIndexed()` without a separate `side` attribute; storage and procedural templates derive it from the vertex index instead. Do not reuse this name for a custom attribute.
 - `width` — per-vertex width multiplier, allocated for `widthCallback` or `needsWidth`.
-- `uv` — texture coordinates, allocated for textures and UV/fragment hooks or `needsUV`.
+- `uv` — texture coordinates, allocated for `needsUV` (and for `map` / `alphaMap` on surfaces). The billboard facade otherwise derives `uv` from progress and side in the shader.
 - `progress` — normalized arc-length progress, allocated when gradients, dashes, callbacks, GPU positions, or hooks consume it, or when `needsProgress` is enabled.
 - `endpoint` — internal endpoint/progress metadata allocated for GPU-position and position/neighbour hook paths.
 - `vertexColor` — per-vertex RGB data allocated when vertex colors are active.

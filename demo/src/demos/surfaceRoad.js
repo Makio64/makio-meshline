@@ -7,11 +7,12 @@
  * one ribbon: Structure steps through what is built around it, down to nothing.
  */
 import { MeshLine, straightLine } from 'makio-meshline'
-import { DoubleSide, MathUtils } from 'three/webgpu'
+import { DoubleSide, MathUtils, RepeatWrapping, TextureLoader } from 'three/webgpu'
 import { markRaw, reactive } from 'vue'
 
 import SurfaceRoadUI from '@/components/SurfaceRoad.vue'
 import stage3d from '@/makio/three/stage3d'
+import { yieldStartup } from '@/standalone/webkitStartup'
 import { fitRoadControlsToSurface, measureRoadSurfaceClearance } from '@/utils/roadClearance'
 import { createRoadPaintNodes, createRoadPaintTexture, createRoadPaintUniforms, pinRoadPaintToControls } from '@/utils/roadPaint'
 import { createRoadPipeline } from '@/utils/roadPipeline'
@@ -63,6 +64,10 @@ export default class SurfaceRoadExample {
 	disposed = false
 
 	async init() {
+		const noisePromise = new TextureLoader( stage3d.loadingManager() ).loadAsync( '/textures/noises/perlin/rgb-256x256.png' )
+		stage3d.warm( { background: SKY_COLOR, near: 0.3, far: 320 } )
+		this.controls = defaultControls()
+
 		await stage3d.initRender( { background: SKY_COLOR, near: 0.3, far: 320 } )
 		if ( this.disposed ) return
 		this.sfx = stage3d.own( createRoadSounds() )
@@ -83,8 +88,14 @@ export default class SurfaceRoadExample {
 		} )
 		this.onResize()
 
-		this.controls = defaultControls()
-		this.scenery = createRoadScenery()
+		const noiseTexture = stage3d.own( await noisePromise )
+		if ( this.disposed ) return
+		noiseTexture.wrapS = RepeatWrapping
+		noiseTexture.wrapT = RepeatWrapping
+		await yieldStartup()
+		if ( this.disposed ) return
+
+		this.scenery = createRoadScenery( { noiseTexture } )
 		this.createRoad()
 		this.bridge = new RoadBridge( this.scenery.grass )
 		// SurfaceRoad.vue is live before this: the level may already have been changed.

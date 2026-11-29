@@ -4,6 +4,7 @@
 			<div class="DemoFailure__card">
 				<span class="DemoFailure__eyebrow">{{ failure.eyebrow }}</span>
 				<h1>{{ failure.title }}</h1>
+				<p v-if="demo" class="DemoFailure__about"><strong>{{ demo.title }}</strong> ({{ demo.subtitle }}) — {{ demo.blurb }}</p>
 				<p class="DemoFailure__summary">{{ failure.summary }}</p>
 				<ul>
 					<li v-for="guidance in failure.guidance" :key="guidance">{{ guidance }}</li>
@@ -15,10 +16,15 @@
 				<div class="DemoFailure__actions">
 					<button type="button" @click="reloadDemo">Reload demo</button>
 					<button type="button" class="secondary" @click="openExamples">Browse examples</button>
+					<a v-if="docsUrl && !hideChrome" class="secondary" :href="docsUrl">Read documentation</a>
 				</div>
 			</div>
 		</section>
 		<template v-else>
+			<header v-if="demo" class="ExampleMeta">
+				<h1>{{ isHomeRoute ? 'Makio MeshLine Interactive Demos' : demo.title }}</h1>
+				<p>{{ demo.blurb }}</p>
+			</header>
 			<div v-if="text" class="instruction" v-html="text" />
 			<component :is="example && example.uiComponent" v-if="example && example.uiComponent" :api="example" />
 		</template>
@@ -34,15 +40,28 @@ import stage3d from '@/makio/three/stage3d'
 import { contentLoaded, menuOpen } from '@/store'
 import { describeDemoFailure } from '@/utils/demoFailure'
 
+import { DEMO_DOCS } from './demoCatalog'
+
 // Every demo draws into the one stage3d. A demo left while its init() still awaits finishes that
 // init later, so the next demo waits for it to settle and for its late additions to be cleared.
 // Kept in hot.data, so a view re-mounted by a hot update also waits for the one it replaced.
 let previousInit = import.meta.hot?.data.previousInit ?? Promise.resolve()
 
+const SITE_URL = 'https://meshline-demo.makio.io'
+const DOCS_URL = 'https://meshline.makio.io'
+const HOME_META = {
+	title: 'Makio MeshLine Demos | Three.js WebGPU & TSL',
+	description: 'Interactive Three.js WebGPU & WebGL2 examples for Makio MeshLine: wide lines, 3D road surfaces, contour isobars, GPU instancing, compute trails, and TSL shaders.',
+	url: `${SITE_URL}/`,
+	schemaName: 'Makio MeshLine Interactive Demos',
+	schemaDescription: 'Interactive Three.js WebGPU and WebGL2 examples for Makio MeshLine covering wide lines, 3D road surfaces, synoptic isobar transitions, GPU instancing, compute trails, and TSL hooks.',
+}
+
 export default {
 	name: 'ExampleView',
 	data: function() {
 		return {
+			demo: null,
 			text: '',
 			example: null,
 			codeUrl: '',
@@ -59,15 +78,32 @@ export default {
 		hideChrome() {
 			return new URL( window.location.href ).searchParams.has( 'noUI' )
 		},
+		isHomeRoute() {
+			const pathname = this.$router?.path ?? ( typeof window !== 'undefined' ? window.location?.pathname : '' )
+			return pathname === '/'
+		},
+		docsUrl() {
+			return this.demo && DEMO_DOCS[this.demo.id] ? `${DOCS_URL}${DEMO_DOCS[this.demo.id]}` : ''
+		},
 	},
 	async mounted() {
 		const id = this.$router.params.id
-		const demo = resolveDemoMeta( id ) || resolveDemoMeta( 'basic' )
+		const demo = resolveDemoMeta( id )
 		if ( !demo?.load ) {
-			this.presentFailure( 'load', new Error( `No demo module registered for "${id}"` ) )
+			this.markNotFoundMeta()
+			const detail = id ? `No demo module registered for "${id}"` : 'No demo module registered for this route.'
+			this.presentFailure( 'load', new Error( detail ) )
 			return
 		}
 
+		if ( !this.isHomeRoute && demo.id !== id && this.$router?.replace ) {
+			const search = typeof window !== 'undefined' ? window.location?.search || '' : ''
+			const hash = typeof window !== 'undefined' ? window.location?.hash || '' : ''
+			this.$router.replace( `/examples/${demo.id}${search}${hash}` )
+			return
+		}
+
+		this.demo = demo
 		const sourcePath = demo.sourcePath || `demo/src/demos/${demo.sourceFile}`
 		this.codeUrl = `https://github.com/Makio64/makio-meshline/blob/main/${sourcePath}`
 		this.updateDocumentMeta( demo )
@@ -127,28 +163,58 @@ export default {
 		this.disposeExample()
 	},
 	methods: {
+		markNotFoundMeta() {
+			if ( typeof document === 'undefined' ) return
+			document.title = 'Page Not Found — Makio MeshLine Demos'
+			let robots = document.querySelector( 'meta[name="robots"]' )
+			if ( !robots && document.head ) {
+				robots = document.createElement( 'meta' )
+				robots.setAttribute( 'name', 'robots' )
+				document.head.appendChild( robots )
+			}
+			robots?.setAttribute( 'content', 'noindex, nofollow' )
+			document.querySelector( 'link[rel="canonical"]' )?.remove()
+			document.querySelector( 'meta[property="og:url"]' )?.remove()
+		},
 		updateDocumentMeta( demo ) {
 			if ( typeof document === 'undefined' || !demo ) return
-			const pageTitle = `${demo.title} — Makio MeshLine (${demo.subtitle})`
-			const description = `${demo.blurb} Interactive Three.js WebGPU & TSL example built with Makio MeshLine.`
-			const canonicalUrl = `https://meshline-demo.makio.io/examples/${demo.id}`
+			const isHome = this.isHomeRoute
+			const pageTitle = isHome ? HOME_META.title : `${demo.title} — Makio MeshLine (${demo.subtitle})`
+			const description = isHome ? HOME_META.description : `${demo.blurb} Interactive Three.js WebGPU & TSL example built with Makio MeshLine.`
+			const canonicalUrl = isHome ? HOME_META.url : `${SITE_URL}/examples/${demo.id}`
 			document.title = pageTitle
-			const setMeta = ( selector, attr, value ) => {
-				const el = document.querySelector( selector )
-				if ( el ) el.setAttribute( attr, value )
+			const ensureMeta = ( selector, keyAttr, keyValue, attr, value ) => {
+				let el = document.querySelector( selector )
+				if ( !el && document.head ) {
+					el = document.createElement( 'meta' )
+					el.setAttribute( keyAttr, keyValue )
+					document.head.appendChild( el )
+				}
+				el?.setAttribute( attr, value )
 			}
-			setMeta( 'meta[name="description"]', 'content', description )
-			setMeta( 'meta[property="og:title"]', 'content', pageTitle )
-			setMeta( 'meta[property="og:description"]', 'content', description )
-			setMeta( 'meta[property="og:url"]', 'content', canonicalUrl )
-			setMeta( 'meta[name="twitter:title"]', 'content', pageTitle )
-			setMeta( 'meta[name="twitter:description"]', 'content', description )
-			setMeta( 'link[rel="canonical"]', 'href', canonicalUrl )
+			ensureMeta( 'meta[name="robots"]', 'name', 'robots', 'content', 'index, follow, max-image-preview:large' )
+			ensureMeta( 'meta[name="description"]', 'name', 'description', 'content', description )
+			ensureMeta( 'meta[property="og:title"]', 'property', 'og:title', 'content', pageTitle )
+			ensureMeta( 'meta[property="og:description"]', 'property', 'og:description', 'content', description )
+			ensureMeta( 'meta[property="og:url"]', 'property', 'og:url', 'content', canonicalUrl )
+			ensureMeta( 'meta[name="twitter:title"]', 'name', 'twitter:title', 'content', pageTitle )
+			ensureMeta( 'meta[name="twitter:description"]', 'name', 'twitter:description', 'content', description )
+			let canonical = document.querySelector( 'link[rel="canonical"]' )
+			if ( !canonical && document.head ) {
+				canonical = document.createElement( 'link' )
+				canonical.setAttribute( 'rel', 'canonical' )
+				document.head.appendChild( canonical )
+			}
+			canonical?.setAttribute( 'href', canonicalUrl )
 			const schemaElement = document.querySelector( '#demo-structured-data' )
 			if ( schemaElement ) {
 				const schema = JSON.parse( schemaElement.textContent )
 				const application = schema['@graph'].find( node => node['@type'] === 'WebApplication' )
-				Object.assign( application, { name: pageTitle, description, url: canonicalUrl } )
+				Object.assign( application, {
+					name: isHome ? HOME_META.schemaName : pageTitle,
+					description: isHome ? HOME_META.schemaDescription : description,
+					url: canonicalUrl,
+				} )
 				schemaElement.textContent = JSON.stringify( schema ).replace( /</g, '\\u003c' )
 			}
 		},
@@ -260,6 +326,18 @@ export default {
 		user-select none
 		pointer-events none
 
+.ExampleMeta
+	position fixed
+	width 1px
+	height 1px
+	padding 0
+	margin -1px
+	overflow hidden
+	clip-path inset(50%)
+	white-space nowrap
+	border 0
+	pointer-events none
+
 .DemoFailure
 	position fixed
 	inset 0
@@ -275,7 +353,7 @@ export default {
 
 .DemoFailure__card
 	box-sizing border-box
-	width min(100%, 620px)
+	width unquote('min(100%, 620px)')
 	padding clamp(22px, 5vw, 38px)
 	border 1px solid rgba(148, 163, 184, 0.22)
 	border-radius 20px
@@ -333,13 +411,22 @@ export default {
 	font-size clamp(15px, 2vw, 17px)
 	line-height 1.5
 
+.DemoFailure__about
+	margin 0 0 10px
+	color rgba(226, 232, 240, 0.72)
+	font-size 13px
+	line-height 1.5
+
 .DemoFailure__actions
 	display flex
 	flex-wrap wrap
 	gap 10px
 	margin-top 22px
 
-	button
+	button,
+	a
+		display inline-flex
+		align-items center
 		min-height 42px
 		padding 0 17px
 		border 1px solid rgba(125, 211, 252, 0.45)
@@ -347,6 +434,7 @@ export default {
 		background #e0f2fe
 		color #082f49
 		font 700 13px/1 system-ui, sans-serif
+		text-decoration none
 		cursor pointer
 
 		&.secondary

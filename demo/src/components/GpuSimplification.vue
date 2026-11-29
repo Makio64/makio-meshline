@@ -1,6 +1,6 @@
 <template>
 	<template v-if="ui.visible">
-		<div class="DemoHint GpuSimplificationInfo" :style="{ '--demo-accent': ui.busy ? '#38bdf8' : '#34d399' }" aria-live="polite">
+		<div ref="info" class="DemoHint GpuSimplificationInfo" :style="{ '--demo-accent': ui.busy ? '#38bdf8' : '#34d399' }" aria-live="polite">
 			<strong class="GpuSimplificationInfo__value">{{ polyCountLabel }}</strong>
 			<span class="GpuSimplificationInfo__unit">polys</span>
 			<span v-if="reductionTag" class="GpuSimplificationInfo__tag">{{ reductionTag }}</span>
@@ -9,6 +9,7 @@
 		</div>
 
 		<aside
+			ref="controls"
 			class="DemoControls"
 			style="--demo-accent: #38bdf8"
 			aria-label="Simplification controls"
@@ -60,6 +61,7 @@
 
 <script>
 import { onShortcut } from '@/utils/demoControls'
+import { keepHintsClearOf } from '@/utils/demoHint'
 
 export default {
 	name: 'GpuSimplificationUI',
@@ -96,6 +98,9 @@ export default {
 	},
 	mounted() {
 		onShortcut( 'w', this.toggleWireframe )
+		// Drawn here rather than by createDemoHint(): the stats drop under the pill where it is too wide.
+		keepHintsClearOf( this.$refs.info )
+		keepHintsClearOf( this.$refs.controls )
 	},
 	methods: {
 		toggleWireframe() {

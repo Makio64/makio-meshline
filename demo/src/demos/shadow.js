@@ -11,6 +11,7 @@ import { circlePositions, MeshLine } from 'makio-meshline'
 import { AmbientLight, BackSide, MathUtils, Mesh, MeshStandardNodeMaterial, SphereGeometry, SpotLight } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { softShadowFilter } from '@/utils/softShadowFilter'
 
 // Pure red, green and blue lights on white surfaces: where one ring blocks a
 // light, the other two mix, so every shadow comes out cyan, magenta or yellow.
@@ -59,7 +60,7 @@ export default class ShadowExample {
 			light.castShadow = true
 			light.shadow.camera.far = 40
 			light.shadow.bias = -0.0003
-			light.shadow.radius = 4
+			light.shadow.filterNode = softShadowFilter()
 			return light
 		} )
 

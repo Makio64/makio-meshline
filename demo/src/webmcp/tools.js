@@ -1,40 +1,29 @@
 // WebMCP tools for the demo site. Pure: the entry module passes in the catalog,
 // the router, the screen reader and the source loader; the Node tests pass fakes.
+import { DEMO_DOCS } from '../demoCatalog.js'
+
+export { DEMO_DOCS }
 
 const DOCS_URL = 'https://meshline.makio.io'
 const SOURCE_URL = 'https://github.com/Makio64/makio-meshline/blob/main/'
-
-// The docs page that explains each demo (checked against docs/ by the tests).
-export const DEMO_DOCS = {
-	'basic': '/examples/basic.html',
-	'variable-topology': '/advanced-patterns.html#_4-sharp-corners-join-modes',
-	'sandbox': '/examples/sandbox.html',
-	'waves': '/examples/vertex-colors.html',
-	'drawlines': '/examples/drawlines.html',
-	'gpu-instance': '/examples/gpucircle.html',
-	'metallic-tube': '/meshline-material.html#building-a-tube-normal-from-it',
-	'shadow': '/examples/shadow.html',
-	'laser-heist': '/picking.html',
-	'surface': '/surface.html',
-	'surface-road': '/examples/road.html',
-	'gpu-path': '/gpu-path.html',
-	'gpu-culling': '/gpu-culling.html',
-	'gpu-simplification': '/gpu-path.html#culling-and-future-stages',
-	'compute-curves': '/examples/compute-curves.html',
-	'wind-tunnel': '/helpers.html#storagepositions',
-	'ricefield': '/examples/ricefield.html',
-	'bamboooo': '/examples/bamboo.html',
-	'venus-and-david': '/examples/venus-and-david.html',
-	'baguettes': '/common-patterns.html#_8-multi-line-segments',
-	'follow': '/examples/follow.html',
-	'isobars': '/helpers.html#contour-isobar-morphing-example'
-}
 
 const readOnly = { readOnlyHint: true }
 
 const demoInput = {
 	type: 'string',
 	description: 'Demo id from list_demos (e.g. "surface-road", "gpu-path"); an old alias or the demo title also works.'
+}
+
+// "willowPhysics", "willowPhysics.js" or "demo/src/utils/willowPhysics.js" as "utils/willowPhysics.js".
+const helperPath = file => {
+	const name = String( file ).trim().replace( /^(?:\.?\/)?(?:demo\/src\/)?(?:@\/)?(?:utils\/)?/, '' ).replace( /\.js$/, '' )
+	return /^[\w-]+$/.test( name ) ? `utils/${name}.js` : null
+}
+
+// The demo's own modules a source imports: `@/utils/…` from a demo, `./…` too from a helper.
+const helperFiles = ( source, isHelper ) => {
+	const pattern = isHelper ? /from\s+['"](?:@\/utils\/|\.\/)([\w-]+?)(?:\.js)?['"]/g : /from\s+['"]@\/utils\/([\w-]+?)(?:\.js)?['"]/g
+	return [...new Set( [...source.matchAll( pattern )].map( match => `demo/src/utils/${match[1]}.js` ) )]
 }
 
 export function createDemoTools( {
@@ -158,16 +147,20 @@ export function createDemoTools( {
 		return { ...result, controls: screen.read().controls.map( strip ) }
 	}
 
-	async function getDemoSource( { id } = {} ) {
+	async function getDemoSource( { id, file } = {} ) {
 		const demo = id ? resolveDemo( id ) : resolveDemo( getCurrentId() )
 		if ( !demo ) return id ? notFound( id ) : { error: 'No demo is open: pass id.' }
-		const source = await loadSource( demo.sourceFile )
-		if ( source == null ) return { error: `No bundled source for ${demo.id}.`, source: describe( demo ).source }
+		const path = file ? helperPath( file ) : `demos/${demo.sourceFile}`
+		if ( !path ) return { error: `"${file}" is not a module of demo/src/utils: pass one of the helpers listed with the demo source.` }
+		const source = await loadSource( path )
+		if ( source == null ) return file ? { error: `No helper ${path} in demo/src.` } : { error: `No bundled source for ${demo.id}.`, source: describe( demo ).source }
+		const helpers = helperFiles( source, !!file )
 		return {
 			id: demo.id,
-			file: `demo/src/demos/${demo.sourceFile}`,
-			url: describe( demo ).source,
-			note: 'Demo conventions: `@/` is demo/src; stage3d, createDemoControls and createDemoHint are demo helpers, everything from makio-meshline is the library.',
+			file: `demo/src/${path}`,
+			url: file ? SOURCE_URL + `demo/src/${path}` : describe( demo ).source,
+			...( helpers.length ? { helpers } : {} ),
+			note: `Demo conventions: \`@/\` is demo/src; stage3d, createDemoControls and createDemoHint are demo helpers, everything from makio-meshline is the library.${helpers.length ? ' Pass one of helpers as file to read that module.' : ''}`,
 			source
 		}
 	}
@@ -211,12 +204,12 @@ export function createDemoTools( {
 		{
 			name: 'use_demo_control',
 			title: 'Use a demo control',
-			description: 'Press a button or toggle, set a slider, select or checkbox, among the on-screen controls of the open demo (its control pill and HUD panel, see get_current_demo). Returns the controls afterwards.',
+			description: 'Press a button or toggle, set a slider, select, checkbox or color, among the on-screen controls of the open demo (its control pill and HUD panel, see get_current_demo). Returns the controls afterwards.',
 			inputSchema: {
 				type: 'object',
 				properties: {
 					control: { type: 'string', description: 'Control id or label from get_current_demo, e.g. "clear" or "Points".' },
-					value: { type: ['number', 'string', 'boolean'], description: 'A slider takes a number (clamped to its range, snapped to its step), a select an option value or label, a checkbox true or false. Buttons and toggles take none.' }
+					value: { type: ['number', 'string', 'boolean'], description: 'A slider takes a number (clamped to its range, snapped to its step), a select an option value or label, a checkbox true or false, a color a hex string such as "#ff8800". Buttons and toggles take none.' }
 				},
 				required: ['control'],
 				additionalProperties: false
@@ -226,10 +219,13 @@ export function createDemoTools( {
 		{
 			name: 'get_demo_source',
 			title: 'Read a demo source',
-			description: 'Get the JavaScript source of a demo as deployed, to see how it uses makio-meshline. Omit id for the demo on screen.',
+			description: 'Get the JavaScript source of a demo as deployed, to see how it uses makio-meshline. Omit id for the demo on screen. The result lists the demo modules it imports (helpers): pass one as file to read it, e.g. a simulation or a scene builder.',
 			inputSchema: {
 				type: 'object',
-				properties: { id: demoInput },
+				properties: {
+					id: demoInput,
+					file: { type: 'string', description: 'Optional module of demo/src/utils from the helpers list, e.g. "demo/src/utils/willowPhysics.js" or "willowPhysics".' }
+				},
 				additionalProperties: false
 			},
 			annotations: readOnly,

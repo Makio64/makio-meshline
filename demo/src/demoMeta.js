@@ -2,10 +2,17 @@ import { demoCatalog, demoSections } from './demoCatalog.js'
 
 const demoModules = import.meta.glob( './demos/*.js' )
 
-export const demoMeta = demoCatalog.map( demo => ( {
-	...demo,
-	load: demoModules[`./demos/${demo.sourceFile}`],
-} ) )
+export const demoMeta = demoCatalog.map( demo => {
+	const loader = demoModules[`./demos/${demo.sourceFile}`]
+	let pending = null
+	return {
+		...demo,
+		load: loader ? () => ( pending ??= loader().catch( error => {
+			pending = null
+			throw error
+		} ) ) : undefined,
+	}
+} )
 
 // Menu order, which is also the previous / next order inside a demo.
 export const menuDemoMeta = demoSections.flatMap( section => demoMeta.filter( demo => demo.section === section.id && !demo.hidden ) )

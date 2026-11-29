@@ -60,13 +60,14 @@ Install with `npm install makio-meshline three`. A complete starter with OrbitCo
 | Many separate lines in one draw call | `.lines( [lineA, lineB, …] )`, colored per point with `vertexColors()` |
 | Thousands of similar lines | `.instances( count )`, varied with per-instance attributes or `instanceIndex` in a hook |
 | Large lines moved by the CPU every frame | `.dynamic( 'storage' )` (WebGPU storage buffer) |
-| Points written by a compute shader, trails | `.gpuPositionNode( storagePositions( buffer, { pointsPerLine, head } ) )` |
+| Points written by a compute shader, trails | `.gpuPositionNode( storagePositions( buffer, { pointsPerLine, head } ) )` (pass `snap: true` with `.segments( pointsPerLine - 1 )` for direct `u32` indexing) |
 | Morphing between two shapes | `storagePositions( from, { pointsPerLine, toBuffer, morph } )` |
 | Procedural curves (rings, spirals, waves) | `.gpuPositionNode( ( progress ) => vec3( … ) )` with `.segments( n )` |
 | Road, track or ribbon with lighting, shadows, round caps | `.surface( { frame: 'fixed-up' } )` with `.join()` and `.cap()` |
 | One huge static path on WebGPU | `MeshLineGPUPath` from `'makio-meshline/gpu-path'` |
 | Culling chunks of a huge opaque path | `MeshLineCullingSystem` from `'makio-meshline/gpu-culling'` |
 | Self-animating flow curves | `MeshLineCompute` |
+| Fur, grass, tentacles simulated on the GPU | `MeshLineCompute` with `homes()`, `pinRoots()`, `forceFn()` and `collideFn()` |
 | Clicking or hovering a line | `MeshLinePicker` (GPU, any line) or a `THREE.Raycaster` (CPU points; hits carry `lineIndex` and `instanceId`) |
 | Billboard lines only, smaller bundle | `import { MeshLineBillboard } from 'makio-meshline'` (same API without `surface()`) |
 | React Three Fiber, Vue, TresJS | copy a wrapper from the repository's `examples/` (section 9) |
@@ -124,13 +125,13 @@ They are also importable without the classes from `'makio-meshline/positions'`.
 | `surface` / `.surface( options )` | object, `true` or `false` | `false` | the world-space lit profile (section 5.1) |
 | `dynamic` / `.dynamic( value )` | `true` or `'storage'` | `false` | per-frame `setPositions()`; `'storage'` also keeps the points in a WebGPU storage buffer, for open lines of `Float32Array`s of one length without gradient, dashes, textures, vertex colors, `widthCallback`, hooks or instances (others, and WebGL2, behave as `true`) |
 | `instances` / `.instances( count )` | integer | none | alias `instanceCount`; set it before the first build |
-| `gpuPositionNode` / `.gpuPositionNode( fn )` | hook (section 6) | `null` | points placed on the GPU, no CPU points |
+| `gpuPositionNode` / `.gpuPositionNode( fn )` | hook (section 6) | `null` | points placed on the GPU, no CPU points; open lines use a zero-attribute template |
 | `segments` / `.segments( n )` | integer | `1` | samples along a `gpuPositionNode` line |
 | `autoResize` / `.autoResize( target? )` | `true`, a target, or `false` | off | tracks window resizes |
 | `smoothSharpBends` / `.smoothSharpBends( on )` | boolean | `false` | CPU-subdivides corners too sharp for a miter |
 | `frustumCulled` / `.setFrustumCulled( on )` | boolean | automatic | off by itself for lines moved on the GPU |
 | `renderWidth`, `renderHeight` / `.renderSize( w, h )` | CSS pixels | the window size | prefer `resize()` |
-| `needsUV`, `needsProgress`, `needsWidth`, `needsSide`, `needsPrevious`, `needsNext`, `needsVertexColor` | boolean | inferred | force an optional attribute on for a custom hook, or off to save a vertex buffer |
+| `needsUV`, `needsProgress`, `needsWidth`, `needsSide`, `needsPrevious`, `needsNext`, `needsVertexColor` | boolean | inferred | force an optional attribute on for a custom hook, or off to save a vertex buffer; billboard UVs derive from progress and side unless `needsUV( true )` |
 | `colorFn` and the other hooks | section 6 | `null` | billboard profile only |
 
 Rarely needed: `usage`, `dpr`, `verbose`, `smoothSharpBendsAlpha`, `smoothSharpBendsThreshold` (see `index.d.ts`).
@@ -187,7 +188,7 @@ A hook receives TSL nodes and returns a node; arguments it does not use can be l
 
 - `progress`: 0 to 1 along the line, by arc length for CPU points, by sample for `gpuPositionNode` lines.
 - `side`: -1 or +1 on the two edges in vertex hooks, interpolated from -1 to 1 across the stroke in fragment hooks. The exported `lineCoord.y` is the same coordinate, readable in any fragment hook.
-- `uv`: `vec2`, x is progress, y runs 0 to 1 across the stroke.
+- `uv`: `vec2`, x is progress, y runs 0 to 1 across the stroke (derived from `progress` and `side` with no vertex buffer on billboard lines unless `needsUV( true )` is set).
 - Inside a hook any TSL works: `time`, `uniform()` (change its `.value` from JavaScript), `instanceIndex`, `attribute( 'name', 'vec3' )`, `lineCoord`, `mix`, `smoothstep`.
 - Fragment order: color, gradient (`gradientFn`), `map`, `fragmentColorFn`; then alpha, `alphaMap`, opacity, `opacityFn`, dashes (`dashFn`), `discardFn`, `fragmentAlphaFn`.
 - Hooks defined once and driven by uniforms let many lines share one shader; a new function per line compiles a new one.
@@ -251,7 +252,6 @@ const path = new MeshLine()
 	.lines( sineWavePositions( 3, 200, 1, 8 ) )
 	.lineWidth( 0.1 )
 	.discardFn( ( progress ) => progress.greaterThan( reveal ) )
-	.needsUV( false ) // the hook reads progress, not uv
 scene.add( path )
 
 function update( time ) {
@@ -462,6 +462,34 @@ renderer.setAnimationLoop( () => {
 } )
 ```
 
+### Simulated strands rooted on a surface (WebGPU)
+
+```js
+import { MeshLineCompute } from 'makio-meshline'
+import { vec3 } from 'three/tsl'
+
+const STRANDS = 2000
+const POINTS = 8 // per strand
+const homes = new Float32Array( STRANDS * POINTS * 3 ) // the rest pose: x, y, z per point, strand after strand
+for ( let s = 0; s < STRANDS; s++ ) {
+	const angle = s * 2.4
+	const radius = Math.sqrt( s / STRANDS ) * 3
+	for ( let i = 0; i < POINTS; i++ ) homes.set( [Math.cos( angle ) * radius, i * 0.1, Math.sin( angle ) * radius], ( s * POINTS + i ) * 3 )
+}
+
+const grass = new MeshLineCompute( { pointsPerCurve: POINTS, bounds: 4, lineWidth: 0.03, color: 0x66cc44 } ) // bounds: the box the points stay in
+	.homes( homes ) // sets the strand count; call it again to restyle, the strands spring to the new pose
+	.pinRoots() // the first point of each strand stays on its home
+	.forceFn( ( force, position, velocity, home, progress ) => // replaces the built-in force
+		home.sub( position ).mul( 40 ).add( vec3( progress.mul( 6 ), 0, 0 ) ) ) // a spring to the rest pose, and wind on the tips
+	.collideFn( position => vec3( position.x, position.y.max( 0 ), position.z ) ) // where a point may be: never under y = 0
+scene.add( grass )
+
+function update() {
+	grass.step( renderer, 1 / 60 ) // seconds
+}
+```
+
 ## 8. Troubleshooting
 
 | Symptom | Cause and fix |
@@ -485,29 +513,30 @@ renderer.setAnimationLoop( () => {
 ## 9. Frameworks
 
 There is no `makio-meshline/react` or `makio-meshline/vue` entry point. Copy a declarative wrapper from the repository and keep it in your project:
-- React Three Fiber: `examples/react-three-fiber/src/MeshLine.jsx`. The `Canvas` needs a `WebGPURenderer`: pass `gl={ async ( props ) => { const renderer = new WebGPURenderer( props ); await renderer.init(); return renderer } }`. Docs: https://meshline.makio.io/react-three-fiber.html
-- Vue and TresJS: `examples/vue/src/MeshLine.vue`. Docs: https://meshline.makio.io/vue.html
+- React Three Fiber: `examples/react-three-fiber/src/MeshLine.jsx`. The `Canvas` needs a `WebGPURenderer`: pass `gl={ async ( props ) => { const renderer = new WebGPURenderer( props ); await renderer.init(); return renderer } }`. Docs: https://meshline.makio.io/react-three-fiber
+- Vue and TresJS: `examples/vue/src/MeshLine.vue`. Docs: https://meshline.makio.io/vue
 
 In any other framework, create the line imperatively when the component mounts, add it to the scene, and call `line.dispose()` when it unmounts.
 
 ## 10. Other entry points
 
 - `MeshLineGPUPath` (`'makio-meshline/gpu-path'`, native WebGPU, experimental): one large static open path as stable GPU segment records with an indirect draw, optional simplification, and a CPU `MeshLine` fallback. `const path = new MeshLineGPUPath( { lines, lineWidth, join, cap }, { simplify: false } )`, `scene.add( path )`, `await path.prepare( renderer, camera )`.
-- `MeshLineCullingSystem` (`'makio-meshline/gpu-culling'`, native WebGPU): frustum-culls chunks of large opaque lines into one indirect draw. `const culling = MeshLineCullingSystem.attach( renderer, scene, { mode: 'auto' } )`, then `culling.add( line )`; it updates before each render (with `autoUpdate: false`, call `await culling.update( camera )` yourself).
-- `MeshLineCompute`: curves simulated in WebGPU compute (recipe above); `mouse( target )` steers `'follow'` mode.
+- `MeshLineCullingSystem` (`'makio-meshline/gpu-culling'`, native WebGPU): frustum-culls chunks of large opaque lines into one indirect draw. `const culling = MeshLineCullingSystem.attach( renderer, scene, { mode: 'auto' } )`, then `culling.add( line )`; it updates before each render (with `autoUpdate: false`, call `await culling.update( camera )` yourself; `MeshLineCullingSystem.preparePipelines( renderer )` pre-warms its shared compute pipelines).
+- `MeshLineCompute`: curves simulated in WebGPU compute (recipes above); `mouse( target )` steers `'follow'` mode. `homes( positions )` gives the rest curves, `pinRoots()` plants their first points, and `forceFn( ( force, position, velocity, home, progress, seed ) => vec3 )` changes the built-in force or returns your own, in the compute pass (when your hook ignores `force`, the built-in flow and mouse work is omitted), where `instanceIndex` is the point's index (the curve's is `instanceIndex / pointsPerCurve`). `collideFn( ( position, home, progress ) => vec3 )` returns where a point may be (its position moved out of a floor or a body), after it moves and again as its curve is pulled back to length; the move becomes velocity. On a moving body (fur on a skeleton), move the rest pose on the GPU: a compute pass of yours that writes `baseBuffer` (home in xyz, progress in w) before `step()` carries every home with the body, and `pinRoots()` and the force's `home` follow (pattern: https://meshline.makio.io/examples/fur-dance#minimal-pattern).
 - `MeshLinePicker`, `MeshLinePickerHelper`: GPU picking and an overlay that shows the hit zones (`scene.add( new MeshLinePickerHelper( picker ) )`, `helper.update()` each frame).
 - `MeshLineGeometry`, `MeshLineNodeMaterial`, `MeshLineSurfaceGeometry`, `MeshLineSurfaceNodeMaterial`: the low-level geometry and materials behind the facade, for custom meshes.
 
 ## 11. Documentation
 
-- Guide: https://meshline.makio.io/guide.html
-- MeshLine API: https://meshline.makio.io/meshline.html
-- Hooks: https://meshline.makio.io/hooks.html
-- Surfaces: https://meshline.makio.io/surface.html
-- Helpers and storage buffers: https://meshline.makio.io/helpers.html
-- Performance: https://meshline.makio.io/performance.html
-- Picking: https://meshline.makio.io/picking.html
-- GPU culling: https://meshline.makio.io/gpu-culling.html
-- GPU path: https://meshline.makio.io/gpu-path.html
-- Migrating from v1: https://meshline.makio.io/v2-migration.html
+- Guide: https://meshline.makio.io/guide
+- MeshLine API: https://meshline.makio.io/meshline
+- Hooks: https://meshline.makio.io/hooks
+- Surfaces: https://meshline.makio.io/surface
+- Helpers and storage buffers: https://meshline.makio.io/helpers
+- Performance: https://meshline.makio.io/performance
+- Picking: https://meshline.makio.io/picking
+- GPU culling: https://meshline.makio.io/gpu-culling
+- GPU path: https://meshline.makio.io/gpu-path
+- MeshLineCompute: https://meshline.makio.io/meshline-compute
+- Migrating from v1: https://meshline.makio.io/v2-migration
 - Live demos: https://meshline-demo.makio.io

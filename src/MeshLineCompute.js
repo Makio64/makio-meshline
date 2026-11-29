@@ -1,9 +1,9 @@
-import { clamp, cos, dot, float, floor, Fn, instanceIndex, inverseSqrt, length, Loop, max, min, mix, sin, smoothstep, storage, uint, uniform, vec3 } from 'three/tsl'
+import { clamp, cos, dot, float, floor, Fn, If, instanceIndex, inverseSqrt, length, Loop, max, min, mix, Return, sin, smoothstep, storage, uint, uniform, vec3 } from 'three/tsl'
 import { StorageBufferAttribute, Vector3 } from 'three/webgpu'
 
 import MeshLine from './MeshLine.js'
+import { checkHook, hookReadsParam } from './MeshLineNodeMaterial.js'
 import { storagePositions } from './positions/storagePositions.js'
-import { straightLine } from './positions/straightLine.js'
 
 const TAU = Math.PI * 2
 // Share of each constrained point pulled toward its neighbours' midpoint before
@@ -29,6 +29,10 @@ const COMPUTE_MANAGED_KEYS = new Set( [
 	'textureStrength',
 	'mode',
 	'stiffness',
+	'homes',
+	'pinRoots',
+	'forceFn',
+	'collideFn',
 	'mouse',
 	'mouseTarget',
 	'lines',
@@ -42,6 +46,13 @@ const COMPUTE_MANAGED_KEYS = new Set( [
 	'needsPrevious',
 	'needsNext',
 ] )
+
+const COMPUTE_OPTION_ALIASES = {
+	count: 'curveCount',
+	length: 'curveLength',
+}
+
+const _warnedComputeOptions = new Set()
 
 const MODE_VALUES = {
 	autonomous: 0,
@@ -129,6 +140,11 @@ export default class MeshLineCompute extends MeshLine {
 		this._seedBuffer = null
 		this._distanceBuffer = null
 		this._storageRenderer = null
+		this._homes = null
+		this._forceFn = null
+		this._collideFn = null
+		this._warnedHomes = false
+		this._warnedReach = false
 
 		this._uTime = uniform( 0 )
 		this._uDelta = uniform( 1 / 60 )
@@ -145,6 +161,7 @@ export default class MeshLineCompute extends MeshLine {
 		this._uTextureStrength = uniform( this._computeOptions.textureStrength )
 		this._uMode = uniform( this._computeOptions.mode )
 		this._uStiffness = uniform( this._computeOptions.stiffness )
+		this._uPinRoots = uniform( 0 )
 
 		this._options.frustumCulled = false
 		this.configure( options )
@@ -157,6 +174,15 @@ export default class MeshLineCompute extends MeshLine {
 
 		const meshOptions = { ...options }
 		for ( const key of COMPUTE_MANAGED_KEYS ) delete meshOptions[key]
+		for ( const [alias, replacement] of Object.entries( COMPUTE_OPTION_ALIASES ) ) {
+			if ( meshOptions[alias] !== undefined ) {
+				if ( !_warnedComputeOptions.has( alias ) ) {
+					_warnedComputeOptions.add( alias )
+					console.warn( `MeshLineCompute: unknown option "${alias}" was ignored. Use "${replacement}".` )
+				}
+				delete meshOptions[alias]
+			}
+		}
 
 		if ( options.curveCount !== undefined ) this.curveCount( options.curveCount )
 		if ( options.pointsPerCurve !== undefined ) this.pointsPerCurve( options.pointsPerCurve )
@@ -174,6 +200,10 @@ export default class MeshLineCompute extends MeshLine {
 		if ( options.textureStrength !== undefined ) this.textureStrength( options.textureStrength )
 		if ( options.mode !== undefined ) this.mode( options.mode )
 		if ( options.stiffness !== undefined ) this.stiffness( options.stiffness )
+		if ( options.pinRoots !== undefined ) this.pinRoots( options.pinRoots )
+		if ( options.forceFn !== undefined ) this.forceFn( options.forceFn )
+		if ( options.collideFn !== undefined ) this.collideFn( options.collideFn )
+		if ( options.homes !== undefined ) this.homes( options.homes )
 		if ( options.mouse !== undefined || options.mouseTarget !== undefined ) this.mouse( options.mouse ?? options.mouseTarget )
 
 		super.configure( meshOptions )
@@ -289,6 +319,99 @@ export default class MeshLineCompute extends MeshLine {
 		return this
 	}
 
+	/**
+	 * Rest curves to simulate in place of the generated crown: one flat array of
+	 * x, y, z for the `pointsPerCurve` points of every curve, so set
+	 * `pointsPerCurve` first. The curve count follows the array. Every curve
+	 * springs back to its home and keeps the spacing of its home's points.
+	 * Called again with as many values, it moves the homes and lets the curves
+	 * spring to them; `reset()` snaps them there.
+	 * @param {ArrayLike<number>|null} positions - `null` restores the crown
+	 * @returns {this}
+	 */
+	homes( positions ) {
+		if ( positions == null ) {
+			if ( this._homes ) {
+				this._homes = null
+				this._built = false
+				this._computeBuilt = false
+			}
+			return this
+		}
+
+		const pointsPerCurve = this._computeOptions.pointsPerCurve
+		const curveCount = positions.length / ( pointsPerCurve * 3 )
+		if ( !Number.isInteger( curveCount ) || curveCount < 1 ) {
+			console.warn( `MeshLineCompute.homes: expected x, y, z for the ${pointsPerCurve} points of every curve, so a multiple of ${pointsPerCurve * 3} values, and got ${positions.length}. Set pointsPerCurve before homes.` )
+			return this
+		}
+
+		this._homes = positions
+		if ( curveCount !== this._computeOptions.curveCount ) {
+			this._computeOptions.curveCount = curveCount
+			this._built = false
+			this._computeBuilt = false
+		} else if ( this._computeBuilt && curveCount === this._bufferCurveCount && pointsPerCurve === this._bufferPointsPerCurve ) {
+			this._seedStorageArrays( true )
+		}
+		return this
+	}
+
+	/**
+	 * Keeps the first point of every curve on its home, for curves that grow
+	 * from a surface: fur, grass, tentacles.
+	 * @param {boolean} [value=true]
+	 * @returns {this}
+	 */
+	pinRoots( value = true ) {
+		this._uPinRoots.value = value ? 1 : 0
+		return this
+	}
+
+	/**
+	 * TSL hook over the force on a point, run for every point each step:
+	 * `( force, position, velocity, home, progress, seed ) => vec3`, as a plain
+	 * function or a `Fn` that destructures one array. `force` is the built-in
+	 * sum (home spring, flow, mouse): return it changed, or a force of your own.
+	 * `home` is the point's rest position, `progress` runs from 0 at the root
+	 * to 1 at the tip, and `seed` holds four numbers in 0..1: two per curve, one
+	 * per point, and the curve's rank. `instanceIndex` is the point's index, so
+	 * the curve's is `instanceIndex / pointsPerCurve`. Setting it on a built
+	 * line compiles the simulation again and puts the curves back on their homes.
+	 * @param {Function|null} fn
+	 * @returns {this}
+	 */
+	forceFn( fn ) {
+		const next = fn ?? null
+		if ( next !== this._forceFn ) {
+			this._forceFn = next
+			this._built = false
+			this._computeBuilt = false
+		}
+		return this
+	}
+
+	/**
+	 * TSL hook over where a point may be: `( position, home, progress ) => vec3`,
+	 * as a plain function or a `Fn` that destructures one array. It runs after
+	 * each point moves, and again as each curve is pulled back to its length:
+	 * return the position moved out of whatever it went into (a floor, a body),
+	 * or unchanged. The move is folded into the point's velocity, so the point
+	 * stops going that way. A pinned root stays on its home. Setting it on a
+	 * built line compiles the simulation again and puts the curves back on their homes.
+	 * @param {Function|null} fn
+	 * @returns {this}
+	 */
+	collideFn( fn ) {
+		const next = fn ?? null
+		if ( next !== this._collideFn ) {
+			this._collideFn = next
+			this._built = false
+			this._computeBuilt = false
+		}
+		return this
+	}
+
 	mouse( value ) {
 		readVector3Like( value, _mouseTarget )
 		this._uMouse.value.copy( _mouseTarget )
@@ -301,16 +424,19 @@ export default class MeshLineCompute extends MeshLine {
 	}
 
 	build() {
+		if ( this._forceFn ) checkHook( 'forceFn', this._forceFn )
+		if ( this._collideFn ) checkHook( 'collideFn', this._collideFn )
 		this._ensureComputeStorage()
 
 		const pointsPerCurve = this._computeOptions.pointsPerCurve
-		this._options.lines = straightLine( 1, pointsPerCurve - 1 )
 		this._options.closed = false
 		this._options.segments = pointsPerCurve - 1
 		this._options.instanceCount = this._computeOptions.curveCount
 		this._options.gpuPositionNode = this._createPositionNode()
 		this._options.smoothSharpBends = false
 		this._options.frustumCulled = false
+		this._options.lines = null
+		this._hasExplicitLines = false
 
 		super.build()
 		return this
@@ -434,7 +560,91 @@ export default class MeshLineCompute extends MeshLine {
 		}
 	}
 
-	_seedStorageArrays() {
+	// Homes only count while they fill the storage: pointsPerCurve() or
+	// curveCount() called after homes() leaves the crown.
+	_hasHomes() {
+		if ( !this._homes ) return false
+		const { curveCount, pointsPerCurve } = this._computeOptions
+		if ( this._homes.length === curveCount * pointsPerCurve * 3 ) return true
+		if ( !this._warnedHomes ) {
+			console.warn( 'MeshLineCompute: homes no longer hold curveCount × pointsPerCurve points, so the generated crown is used. Call homes() after pointsPerCurve(), and leave the curve count to it.' )
+			this._warnedHomes = true
+		}
+		return false
+	}
+
+	// With `keepState` only the homes move: positions and velocities stay as the GPU left them.
+	_seedFromHomes( keepState ) {
+		const { curveCount, pointsPerCurve, bounds } = this._computeOptions
+		const homes = this._homes
+		const position = this._positionBuffer.array
+		const velocity = this._velocityBuffer.array
+		const base = this._baseBuffer.array
+		const seed = this._seedBuffer.array
+		const distance = this._distanceBuffer.array
+		let reach = 0
+
+		for ( let curveIndex = 0; curveIndex < curveCount; curveIndex++ ) {
+			const curveRatio = curveCount === 1 ? 0 : curveIndex / ( curveCount - 1 )
+			const curveSeed = hash01( curveIndex + 17.3 )
+			const phaseRatio = hash01( curveIndex + 91.7 )
+			let accumulatedDistance = 0
+
+			for ( let i = 0; i < pointsPerCurve; i++ ) {
+				const pointIndex = curveIndex * pointsPerCurve + i
+				const p3 = pointIndex * 3
+				const p4 = pointIndex * 4
+				const x = homes[p3]
+				const y = homes[p3 + 1]
+				const z = homes[p3 + 2]
+
+				base[p4] = x
+				base[p4 + 1] = y
+				base[p4 + 2] = z
+				base[p4 + 3] = i / ( pointsPerCurve - 1 )
+				seed[p4] = curveSeed
+				seed[p4 + 1] = phaseRatio
+				seed[p4 + 2] = hash01( pointIndex + 73.2 )
+				seed[p4 + 3] = curveRatio
+				reach = Math.max( reach, Math.abs( x ), Math.abs( y ), Math.abs( z ) )
+				if ( keepState ) continue
+
+				position[p3] = x
+				position[p3 + 1] = y
+				position[p3 + 2] = z
+				velocity[p3] = 0
+				velocity[p3 + 1] = 0
+				velocity[p3 + 2] = 0
+				if ( i > 0 ) {
+					const dx = x - homes[p3 - 3]
+					const dy = y - homes[p3 - 2]
+					const dz = z - homes[p3 - 1]
+					accumulatedDistance += Math.sqrt( dx * dx + dy * dy + dz * dz )
+				}
+				distance[pointIndex] = accumulatedDistance
+			}
+		}
+
+		this._baseBuffer.needsUpdate = true
+		this._seedBuffer.needsUpdate = true
+		if ( !keepState ) {
+			this._positionBuffer.needsUpdate = true
+			this._velocityBuffer.needsUpdate = true
+			this._distanceBuffer.needsUpdate = true
+		}
+
+		if ( reach > bounds && !this._warnedReach ) {
+			console.warn( `MeshLineCompute: homes reach ${reach.toFixed( 2 )} from the origin and bounds is ${bounds}, so their points are clamped there. Raise bounds.` )
+			this._warnedReach = true
+		}
+	}
+
+	_seedStorageArrays( keepState = false ) {
+		if ( this._hasHomes() ) {
+			this._seedFromHomes( keepState )
+			return
+		}
+
 		const curveCount = this._computeOptions.curveCount
 		const pointsPerCurve = this._computeOptions.pointsPerCurve
 		const bounds = this._computeOptions.bounds
@@ -534,7 +744,7 @@ export default class MeshLineCompute extends MeshLine {
 	}
 
 	_createPositionNode() {
-		return storagePositions( this._positionBuffer, { pointsPerLine: this._computeOptions.pointsPerCurve } )
+		return storagePositions( this._positionBuffer, { pointsPerLine: this._computeOptions.pointsPerCurve, snap: true } )
 	}
 
 	_createDistanceSampleNode() {
@@ -574,11 +784,11 @@ export default class MeshLineCompute extends MeshLine {
 		const lastLocalIndex = uint( pointsPerCurve - 1 )
 
 		return Fn( () => {
-			const firstIndex = instanceIndex.toUint().mul( uint( pointsPerCurve ) ).toVar( 'firstDistanceIndex' )
+			const firstIndex = instanceIndex.toUint().mul( uint( pointsPerCurve ) ).toConst( 'firstDistanceIndex' )
 			const accumulatedDistance = float( 0 ).toVar( 'accumulatedDistance' )
-			const maxSpeed = max( 0.2, this._uBounds.mul( 0.5 ) ).toVar( 'constraintMaxSpeed' )
-			const inverseDelta = float( 1 ).div( this._uDelta ).toVar( 'constraintInverseDelta' )
-			const smoothFactor = this._uStiffness.mul( BEND_SMOOTHING ).toVar( 'constraintSmoothFactor' )
+			const maxSpeed = max( 0.2, this._uBounds.mul( 0.5 ) ).toConst( 'constraintMaxSpeed' )
+			const inverseDelta = float( 1 ).div( this._uDelta ).toConst( 'constraintInverseDelta' )
+			const smoothFactor = this._uStiffness.mul( BEND_SMOOTHING ).toConst( 'constraintSmoothFactor' )
 			distances.element( firstIndex ).assign( accumulatedDistance )
 			const point0 = positions.element( firstIndex ).toVar( 'distancePoint0' )
 			const point1 = positions.element( firstIndex.add( uint( 1 ) ) ).toVar( 'distancePoint1' )
@@ -586,19 +796,28 @@ export default class MeshLineCompute extends MeshLine {
 
 			Loop( pointsPerCurve - 1, ( { i } ) => {
 				const stepIndex = i.toUint()
-				const index1 = firstIndex.add( stepIndex ).add( uint( 1 ) ).toVar( 'distanceIndex1' )
+				const index1 = firstIndex.add( stepIndex ).add( uint( 1 ) ).toConst( 'distanceIndex1' )
 				const index2 = firstIndex.add( min( stepIndex.add( uint( 2 ) ), lastLocalIndex ) )
-				const point2 = positions.element( index2 ).toVar( 'distancePoint2' )
-				const base1 = bases.element( index1 ).xyz.toVar( 'distanceBase1' )
+				const point2 = positions.element( index2 ).toConst( 'distancePoint2' )
+				const base1Entry = bases.element( index1 ).toConst( 'distanceBase1Entry' )
+				const base1 = base1Entry.xyz
 				const restLength = length( base1.sub( base0 ) )
 				const midpoint = point0.add( point2 ).mul( 0.5 )
 				const smoothed = mix( point1, midpoint, smoothFactor )
-				const offset = smoothed.sub( point0 ).toVar( 'constraintOffset' )
-				const rawOffsetLength = length( offset ).toVar( 'constraintOffsetLength' )
-				const correctedLength = mix( rawOffsetLength, restLength, this._uStiffness ).toVar( 'constraintLength' )
+				const offset = smoothed.sub( point0 ).toConst( 'constraintOffset' )
+				const offsetSq = dot( offset, offset )
+				const invOffsetLen = inverseSqrt( max( offsetSq, 1e-12 ) ).toConst( 'constraintInvOffsetLength' )
+				const rawOffsetLength = offsetSq.mul( invOffsetLen ).toConst( 'constraintOffsetLength' )
+				const correctedLength = mix( rawOffsetLength, restLength, this._uStiffness ).toConst( 'constraintLength' )
 				const corrected = point0.add(
-					offset.mul( correctedLength.div( max( rawOffsetLength, 0.000001 ) ) )
+					offset.mul( correctedLength.mul( invOffsetLen ) )
 				).toVar( 'constraintPoint' )
+				// A collision may move the point: the segment is then as long as it ends up.
+				let segmentLength = correctedLength
+				if ( this._collideFn ) {
+					corrected.assign( this._collideFn( corrected, base1, base1Entry.w ) )
+					segmentLength = length( corrected.sub( point0 ) ).toConst( 'constraintSegmentLength' )
+				}
 				const velocity = velocities.element( index1 )
 				velocity.assign( clamp(
 					velocity.add( corrected.sub( point1 ).mul( inverseDelta ) ),
@@ -606,7 +825,7 @@ export default class MeshLineCompute extends MeshLine {
 					vec3( maxSpeed )
 				) )
 				positions.element( index1 ).assign( corrected )
-				accumulatedDistance.addAssign( correctedLength )
+				accumulatedDistance.addAssign( segmentLength )
 				distances.element( index1 ).assign( accumulatedDistance )
 				point0.assign( corrected )
 				point1.assign( point2 )
@@ -628,70 +847,99 @@ export default class MeshLineCompute extends MeshLine {
 		const seed = seeds.element( instanceIndex )
 
 		return Fn( () => {
-			const pointProgress = base.w.toVar( 'pointProgress' )
-			const mode = this._uMode.toVar( 'mode' )
-			const autonomousWeight = float( 1 ).sub( clamp( mode.abs(), 0, 1 ) ).toVar( 'autonomousWeight' )
-			const followWeight = float( 1 ).sub( clamp( mode.sub( 1 ).abs(), 0, 1 ) ).toVar( 'followWeight' )
-			const fieldWeight = float( 1 ).sub( clamp( mode.sub( 2 ).abs(), 0, 1 ) ).toVar( 'fieldWeight' )
+			const pointProgress = base.w.toConst( 'pointProgress' )
+			// A pinned root goes back on its home before computing forces, so a curve grown from a surface stays planted.
+			If( this._uPinRoots.greaterThan( 0.5 ).and( pointProgress.lessThanEqual( 0 ) ), () => {
+				position.assign( base.xyz )
+				velocity.assign( vec3( 0 ) )
+				Return()
+			} )
 
-			// Wave phase propagates outward from root (pointProgress = 0) to tip (pointProgress = 1).
-			const phase = seed.x.mul( TAU ).add( this._uTime.mul( this._uFlowSpeed ).mul( 1.65 ) ).sub( pointProgress.mul( 3.2 ) ).toVar( 'phase' )
-			const curveOffset = vec3( seed.y, seed.x, seed.w ).mul( 4.1 ).toVar( 'curveOffset' )
-			const local = position.mul( 0.11 ).add( curveOffset ).toVar( 'local' )
-			const curl = vec3(
-				sin( local.y.add( phase ) ).add( cos( local.z.mul( 1.5 ).sub( phase.mul( 0.75 ) ) ) ),
-				sin( local.z.add( phase.mul( 1.13 ) ) ).sub( cos( local.x.mul( 1.35 ).add( phase.mul( 0.45 ) ) ) ).mul( 0.75 ),
-				sin( local.x.sub( phase.mul( 0.85 ) ) ).add( cos( local.y.mul( 1.7 ).add( phase ) ) )
-			).toVar( 'curl' )
-			const swirlTangent = vec3( position.z.negate(), sin( phase ).mul( this._uBounds ).mul( 0.08 ), position.x ).toVar( 'swirlTangent' )
-			const swirlDir = swirlTangent.mul( inverseSqrt( max( dot( swirlTangent, swirlTangent ), 1e-6 ) ) ).toVar( 'swirlDir' )
-			const flow = curl.add( swirlDir.mul( fieldWeight.mul( 2.1 ).add( autonomousWeight.mul( 0.22 ) ) ) ).toVar( 'flow' )
+			const defaultForce = Fn( () => {
+				const mode = this._uMode.toConst( 'mode' )
+				const autonomousWeight = float( 1 ).sub( clamp( mode.abs(), 0, 1 ) ).toConst( 'autonomousWeight' )
+				const followWeight = float( 1 ).sub( clamp( mode.sub( 1 ).abs(), 0, 1 ) ).toConst( 'followWeight' )
+				const fieldWeight = float( 1 ).sub( clamp( mode.sub( 2 ).abs(), 0, 1 ) ).toConst( 'fieldWeight' )
 
-			// Root-anchored breathing posture in autonomous/field modes; free-swimming in follow mode.
-			const breathPhase = this._uTime.mul( this._uFlowSpeed ).mul( 1.25 ).sub( seed.w.mul( 2.4 ) ).add( seed.y.mul( TAU ) ).toVar( 'breathPhase' )
-			const breath = sin( breathPhase ).mul( pointProgress ).mul( 0.08 ).toVar( 'breath' )
-			const homeTarget = vec3(
-				base.x.mul( float( 1 ).add( breath ) ),
-				base.y.add( breath.mul( this._uBounds ).mul( 0.12 ) ),
-				base.z.mul( float( 1 ).add( breath ) )
-			).toVar( 'homeTarget' )
-			const rootAnchor = float( 1 ).sub( smoothstep( 0, 0.22, pointProgress ) ).toVar( 'rootAnchor' )
-			const postureProfile = rootAnchor.mul( 3.2 ).add( float( 1 ).sub( pointProgress.mul( 0.65 ) ).mul( 0.42 ) ).toVar( 'postureProfile' )
-			const homeAmount = autonomousWeight.mul( postureProfile )
-				.add( fieldWeight.mul( rootAnchor.mul( 2.4 ).add( 0.16 ) ) )
-				.add( followWeight.mul( 0.08 ) )
-				.toVar( 'homeAmount' )
+				// Wave phase propagates outward from root (pointProgress = 0) to tip (pointProgress = 1).
+				const phase = seed.x.mul( TAU ).add( this._uTime.mul( this._uFlowSpeed ).mul( 1.65 ) ).sub( pointProgress.mul( 3.2 ) ).toConst( 'phase' )
+				const curveOffset = vec3( seed.y, seed.x, seed.w ).mul( 4.1 ).toConst( 'curveOffset' )
+				const local = position.mul( 0.11 ).add( curveOffset ).toConst( 'local' )
+				const curl = vec3(
+					sin( local.y.add( phase ) ).add( cos( local.z.mul( 1.5 ).sub( phase.mul( 0.75 ) ) ) ),
+					sin( local.z.add( phase.mul( 1.13 ) ) ).sub( cos( local.x.mul( 1.35 ).add( phase.mul( 0.45 ) ) ) ).mul( 0.75 ),
+					sin( local.x.sub( phase.mul( 0.85 ) ) ).add( cos( local.y.mul( 1.7 ).add( phase ) ) )
+				).toConst( 'curl' )
+				const swirlTangent = vec3( position.z.negate(), sin( phase ).mul( this._uBounds ).mul( 0.08 ), position.x ).toConst( 'swirlTangent' )
+				const swirlDir = swirlTangent.mul( inverseSqrt( max( dot( swirlTangent, swirlTangent ), 1e-6 ) ) ).toConst( 'swirlDir' )
+				const flow = curl.add( swirlDir.mul( fieldWeight.mul( 2.1 ).add( autonomousWeight.mul( 0.22 ) ) ) ).toConst( 'flow' )
 
-			// Mobility ramps from the anchored root toward the whip-like tip in rooted modes.
-			const tipMobility = smoothstep( 0, 0.18, pointProgress ).mul( pointProgress.mul( 0.65 ).add( 0.8 ) ).add( 0.06 ).toVar( 'tipMobility' )
-			const flowMobility = mix( tipMobility, float( 1 ), followWeight ).toVar( 'flowMobility' )
-			const headBias = float( 1 ).sub( pointProgress ).mul( 0.85 ).add( 0.15 ).toVar( 'headBias' )
-			const audioBoost = this._uAudioLevel.mul( 1.5 ).add( 1 ).toVar( 'audioBoost' )
-			const textureBoost = this._uTextureStrength.mul( seed.z.sub( 0.5 ) ).toVar( 'textureBoost' )
-			const depthLift = vec3( 0, this._uDepthStrength.mul( pointProgress.sub( 0.5 ) ), 0 ).toVar( 'depthLift' )
+				// Root-anchored breathing posture in autonomous/field modes; free-swimming in follow mode.
+				const breathPhase = this._uTime.mul( this._uFlowSpeed ).mul( 1.25 ).sub( seed.w.mul( 2.4 ) ).add( seed.y.mul( TAU ) ).toConst( 'breathPhase' )
+				const breath = sin( breathPhase ).mul( pointProgress ).mul( 0.08 ).toConst( 'breath' )
+				const homeTarget = vec3(
+					base.x.mul( float( 1 ).add( breath ) ),
+					base.y.add( breath.mul( this._uBounds ).mul( 0.12 ) ),
+					base.z.mul( float( 1 ).add( breath ) )
+				).toConst( 'homeTarget' )
+				const rootAnchor = float( 1 ).sub( smoothstep( 0, 0.22, pointProgress ) ).toConst( 'rootAnchor' )
+				const postureProfile = rootAnchor.mul( 3.2 ).add( float( 1 ).sub( pointProgress.mul( 0.65 ) ).mul( 0.42 ) ).toConst( 'postureProfile' )
+				const homeAmount = autonomousWeight.mul( postureProfile )
+					.add( fieldWeight.mul( rootAnchor.mul( 2.4 ).add( 0.16 ) ) )
+					.add( followWeight.mul( 0.08 ) )
+					.toConst( 'homeAmount' )
 
-			const toMouse = this._uMouse.sub( position ).toVar( 'toMouse' )
-			const mouseDistance = length( toMouse ).toVar( 'mouseDistance' )
-			const mouseFalloff = float( 1 ).sub( smoothstep( 0, this._uMouseRadius, mouseDistance ) ).toVar( 'mouseFalloff' )
-			const mouseDir = toMouse.div( max( mouseDistance, 0.000001 ) ).toVar( 'mouseDir' )
-			const mouseSwirlRaw = vec3( toMouse.z.negate(), toMouse.y.mul( 0.25 ), toMouse.x ).toVar( 'mouseSwirlRaw' )
-			const mouseSwirl = mouseSwirlRaw.mul( inverseSqrt( max( dot( mouseSwirlRaw, mouseSwirlRaw ), 1e-6 ) ) ).toVar( 'mouseSwirl' )
-			// Rooted modes part and swirl around the cursor; follow mode attracts and orbits the head.
-			const partVector = mouseDir.negate().mul( 0.85 ).add( mouseSwirl.mul( 0.65 ) ).mul( tipMobility ).toVar( 'partVector' )
-			const orbitPull = smoothstep( this._uMouseRadius.mul( 0.12 ), this._uMouseRadius.mul( 0.42 ), mouseDistance ).mul( 1.25 ).sub( 0.25 )
-			const followVector = mouseDir.mul( orbitPull ).add( mouseSwirl.mul( 0.78 ) ).mul( headBias ).toVar( 'followVector' )
-			const mouseDirection = mix( partVector, followVector, followWeight ).toVar( 'mouseDirection' )
+				// Mobility ramps from the anchored root toward the whip-like tip in rooted modes.
+				const tipMobility = smoothstep( 0, 0.18, pointProgress ).mul( pointProgress.mul( 0.65 ).add( 0.8 ) ).add( 0.06 ).toConst( 'tipMobility' )
+				const flowMobility = mix( tipMobility, float( 1 ), followWeight ).toConst( 'flowMobility' )
+				const headBias = float( 1 ).sub( pointProgress ).mul( 0.85 ).add( 0.15 ).toConst( 'headBias' )
+				const audioBoost = this._uAudioLevel.mul( 1.5 ).add( 1 ).toConst( 'audioBoost' )
+				const textureBoost = this._uTextureStrength.mul( seed.z.sub( 0.5 ) ).toConst( 'textureBoost' )
+				const depthLift = vec3( 0, this._uDepthStrength.mul( pointProgress.sub( 0.5 ) ), 0 ).toConst( 'depthLift' )
 
-			const flowAmount = autonomousWeight.add( fieldWeight.mul( 1.65 ) ).add( followWeight.mul( 0.55 ) ).toVar( 'flowAmount' )
-			const mouseAmount = followWeight.mul( 1.8 ).add( autonomousWeight.mul( 1.15 ) ).add( fieldWeight.mul( 0.9 ) ).toVar( 'mouseAmount' )
+				const mouseForce = vec3( 0 ).toVar( 'mouseForce' )
+				const toMouse = this._uMouse.sub( position ).toConst( 'toMouse' )
+				const mouseDistSq = dot( toMouse, toMouse ).toConst( 'mouseDistSq' )
+				const mouseRadiusSq = this._uMouseRadius.mul( this._uMouseRadius )
+				If( mouseDistSq.lessThan( mouseRadiusSq ).and( this._uMouseStrength.notEqual( 0 ) ), () => {
+					const invMouseDist = inverseSqrt( max( mouseDistSq, 1e-12 ) ).toConst( 'invMouseDist' )
+					const mouseDistance = mouseDistSq.mul( invMouseDist ).toConst( 'mouseDistance' )
+					const mouseFalloff = float( 1 ).sub( smoothstep( 0, this._uMouseRadius, mouseDistance ) ).toConst( 'mouseFalloff' )
+					const mouseDir = toMouse.mul( invMouseDist ).toConst( 'mouseDir' )
+					const mouseSwirlRaw = vec3( toMouse.z.negate(), toMouse.y.mul( 0.25 ), toMouse.x ).toConst( 'mouseSwirlRaw' )
+					const mouseSwirl = mouseSwirlRaw.mul( inverseSqrt( max( dot( mouseSwirlRaw, mouseSwirlRaw ), 1e-6 ) ) ).toConst( 'mouseSwirl' )
+					// Rooted modes part and swirl around the cursor; follow mode attracts and orbits the head.
+					const partVector = mouseDir.negate().mul( 0.85 ).add( mouseSwirl.mul( 0.65 ) ).mul( tipMobility ).toConst( 'partVector' )
+					const orbitPull = smoothstep( this._uMouseRadius.mul( 0.12 ), this._uMouseRadius.mul( 0.42 ), mouseDistance ).mul( 1.25 ).sub( 0.25 )
+					const followVector = mouseDir.mul( orbitPull ).add( mouseSwirl.mul( 0.78 ) ).mul( headBias ).toConst( 'followVector' )
+					const mouseDirection = mix( partVector, followVector, followWeight ).toConst( 'mouseDirection' )
+					const mouseAmount = followWeight.mul( 1.8 ).add( autonomousWeight.mul( 1.15 ) ).add( fieldWeight.mul( 0.9 ) )
+					const mouseScale = mouseFalloff.mul( this._uMouseStrength ).mul( mouseAmount )
+					mouseForce.assign( mouseDirection.mul( mouseScale ) )
+				} )
 
-			const homeForce = homeTarget.sub( position ).mul( this._uHomeStrength.mul( homeAmount ) ).toVar( 'homeForce' )
-			const flowScale = this._uCurlStrength.mul( flowAmount ).mul( flowMobility ).mul( audioBoost ).add( textureBoost )
-				.mul( inverseSqrt( max( dot( flow, flow ), 1e-12 ) ) )
-			const flowForce = flow.mul( flowScale ).toVar( 'flowForce' )
-			const mouseScale = mouseFalloff.mul( this._uMouseStrength ).mul( mouseAmount ).toVar( 'mouseScale' )
-			const mouseForce = mouseDirection.mul( mouseScale ).toVar( 'mouseForce' )
-			const force = homeForce.add( flowForce ).add( mouseForce ).add( depthLift ).toVar( 'force' )
+				const flowAmount = autonomousWeight.add( fieldWeight.mul( 1.65 ) ).add( followWeight.mul( 0.55 ) ).toConst( 'flowAmount' )
+				const homeForce = homeTarget.sub( position ).mul( this._uHomeStrength.mul( homeAmount ) ).toConst( 'homeForce' )
+				const flowScale = this._uCurlStrength.mul( flowAmount ).mul( flowMobility ).mul( audioBoost ).add( textureBoost )
+					.mul( inverseSqrt( max( dot( flow, flow ), 1e-12 ) ) )
+				const flowForce = flow.mul( flowScale ).toConst( 'flowForce' )
+				return homeForce.add( flowForce ).add( mouseForce ).add( depthLift )
+			} )
+
+			let force
+			if ( !this._forceFn ) {
+				force = defaultForce().toVar( 'force' )
+			} else if ( this._forceFn.shaderNode ) {
+				// TSL Fn: pass lazy defaultForce() directly so TSL dead-code eliminates it if unused.
+				force = vec3( 0 ).toVar( 'force' )
+				force.assign( this._forceFn( defaultForce(), position, velocity, base.xyz, pointProgress, seed ) )
+			} else if ( hookReadsParam( this._forceFn, 0 ) ) {
+				force = defaultForce().toVar( 'force' )
+				force.assign( this._forceFn( force, position, velocity, base.xyz, pointProgress, seed ) )
+			} else {
+				force = vec3( 0 ).toVar( 'force' )
+				force.assign( this._forceFn( vec3( 0 ), position, velocity, base.xyz, pointProgress, seed ) )
+			}
 
 			velocity.addAssign( force.mul( this._uDelta ) )
 			velocity.mulAssign( this._uDamping )
@@ -699,6 +947,12 @@ export default class MeshLineCompute extends MeshLine {
 			velocity.assign( clamp( velocity, vec3( maxSpeed.negate() ), vec3( maxSpeed ) ) )
 			position.addAssign( velocity.mul( this._uDelta ) )
 			position.assign( clamp( position, vec3( this._uBounds.negate() ), vec3( this._uBounds ) ) )
+			// A point moved out of what it went into keeps the move as velocity, as in position-based dynamics.
+			if ( this._collideFn ) {
+				const collided = this._collideFn( position, base.xyz, pointProgress ).toConst( 'collidedPosition' )
+				velocity.assign( clamp( velocity.add( collided.sub( position ).div( this._uDelta ) ), vec3( maxSpeed.negate() ), vec3( maxSpeed ) ) )
+				position.assign( collided )
+			}
 		} )().compute( count )
 	}
 

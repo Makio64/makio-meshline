@@ -105,6 +105,7 @@ export interface MeshLineCullingHandle {
  */
 export class MeshLineCullingSystem {
 	static attach( renderer: WebGPURenderer, scene: Scene, options?: MeshLineCullingSystemOptions ): MeshLineCullingSystem
+	static preparePipelines( rendererOrDevice: WebGPURenderer | unknown ): Promise<unknown> | null
 	constructor( renderer: WebGPURenderer, scene: Scene, options?: MeshLineCullingSystemOptions )
 	readonly renderer: WebGPURenderer
 	readonly scene: Scene

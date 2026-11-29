@@ -10,12 +10,12 @@ const readOnly = { readOnlyHint: true }
 
 const pathInput = {
 	type: 'string',
-	description: 'Page path or URL from search_docs or list_doc_pages, e.g. "/meshline.html", "/examples/road", "/hooks.html#hook-reference" or "https://meshline.makio.io/guide.html".'
+	description: 'Page path or URL from search_docs or list_doc_pages, e.g. "/meshline", "/examples/road", "/hooks#quick-reference" or "https://meshline.makio.io/guide".'
 }
 
 const sectionInput = {
 	type: 'string',
-	description: 'Optional heading text or anchor slug to narrow the result to that section and its subsections, e.g. "Dynamic updates" or "dynamic-updates".'
+	description: 'Optional heading text or anchor slug to narrow the result to that section and its subsections, e.g. "Quick reference" or "quick-reference".'
 }
 
 // Query words without stop words, trimmed to a stem: matching is by substring,
@@ -27,11 +27,27 @@ function terms( query ) {
 	return [...new Set( ( kept.length ? kept : words ).map( stem ) )]
 }
 
+// A word of three letters or fewer counts only where a word starts: "lit" is not in "split".
+const wordStart = needle => new RegExp( `(?<![\\p{L}\\p{N}])${needle.replace( /[$]/g, '\\$&' )}`, 'gu' )
+const SHORT = new Map()
+const shortPattern = needle => SHORT.get( needle ) || SHORT.set( needle, wordStart( needle ) ).get( needle )
+
+function has( haystack, needle ) {
+	if ( needle.length > 3 ) return haystack.includes( needle )
+	const pattern = shortPattern( needle )
+	pattern.lastIndex = 0
+	return pattern.test( haystack )
+}
+
 function count( haystack, needle ) {
+	if ( needle.length <= 3 ) return Math.min( haystack.match( shortPattern( needle ) )?.length ?? 0, 8 )
 	let total = 0
 	for ( let index = haystack.indexOf( needle ); index !== -1 && total < 8; index = haystack.indexOf( needle, index + needle.length ) ) total ++
 	return total
 }
+
+// History and design pages mention everything: a usage page answers first.
+const SECONDARY_PAGES = new Set( ['/changelog-roadmap', '/v2-design', '/benchmarks'] )
 
 function snippet( text, needles ) {
 	const lower = text.toLowerCase()
@@ -59,6 +75,9 @@ function sectionMarkdown( page, heading ) {
 	return page.markdown.split( '\n' ).slice( from, to ).join( '\n' ).trim()
 }
 
+// "dynamic-updates" names "9. Dynamic Updates" (#_9-dynamic-updates) too: the number is easy to drop.
+const unnumbered = slug => slug.replace( /^_?\d+(?:-\d+)*-/, '' )
+
 function findHeading( page, wanted ) {
 	const value = String( wanted ).trim().replace( /^#/, '' )
 	const lower = value.toLowerCase()
@@ -66,6 +85,7 @@ function findHeading( page, wanted ) {
 	return page.headings.find( heading => heading.slug === value )
 		|| page.headings.find( heading => heading.text.toLowerCase() === lower )
 		|| page.headings.find( heading => heading.slug === slug )
+		|| page.headings.find( heading => unnumbered( heading.slug ) === unnumbered( slug ) )
 		|| page.headings.find( heading => heading.level > 1 && heading.text.toLowerCase().includes( lower ) )
 		|| page.headings.find( heading => heading.level > 1 && heading.text.length >= 3 && lower.includes( heading.text.toLowerCase() ) )
 		|| null
@@ -77,7 +97,8 @@ function chunksOf( page ) {
 	const marks = page.headings.filter( heading => heading.level >= 2 && heading.level <= 3 )
 	const chunks = []
 	const first = marks.length ? marks[0].line : lines.length
-	chunks.push( { page, heading: null, text: lines.slice( 0, first ).join( '\n' ) } )
+	// The intro also carries the page description, its one-line summary.
+	chunks.push( { page, heading: null, text: [page.description, lines.slice( 0, first ).join( '\n' )].filter( Boolean ).join( '\n' ) } )
 	marks.forEach( ( heading, index ) => {
 		const end = index + 1 < marks.length ? marks[index + 1].line : lines.length
 		chunks.push( { page, heading, text: lines.slice( heading.line, end ).join( '\n' ) } )
@@ -171,19 +192,20 @@ export function createDocsTools( {
 		// BM25-style: rare words weigh more, long sections do not win on volume,
 		// headings count double and a section must cover most of the query.
 		const weights = needles.map( needle => {
-			const found = chunks.filter( chunk => chunk.lower.includes( needle ) ).length
+			const found = chunks.filter( chunk => has( chunk.lower, needle ) ).length
 			return Math.log( 1 + ( chunks.length - found + 0.5 ) / ( found + 0.5 ) )
 		} )
 		const scored = []
 		for ( const chunk of chunks ) {
-			const heading = ( chunk.heading?.text || '' ).toLowerCase()
+			// A page's intro sits under its h1: "Road Surface" heads /examples/road.
+			const heading = ( chunk.heading ? chunk.heading.text : chunk.page.title ).toLowerCase()
 			const title = chunk.page.title.toLowerCase()
 			const lengthNorm = 0.25 + 0.75 * chunk.lower.length / averageLength
 			let matched = 0
 			let score = 0
 			needles.forEach( ( needle, index ) => {
-				const inHeading = heading.includes( needle )
-				const inTitle = title.includes( needle )
+				const inHeading = has( heading, needle )
+				const inTitle = has( title, needle )
 				const hits = count( chunk.lower, needle )
 				if ( !inHeading && !inTitle && !hits ) return
 				matched ++
@@ -195,6 +217,7 @@ export function createDocsTools( {
 				if ( heading.includes( phrase ) ) score *= 1.5
 				else if ( chunk.lower.includes( phrase ) ) score *= 1.25
 			}
+			if ( SECONDARY_PAGES.has( pageKey( chunk.page.url ) ) ) score *= 0.6
 			scored.push( { chunk, score } )
 		}
 		scored.sort( ( a, b ) => b.score - a.score )
@@ -300,7 +323,8 @@ export function createDocsTools( {
 		const heading = headings.find( item => plain( item.text ) === plain( lower ) )
 			|| ( number && headings.find( item => item.text.match( /^\d+(?:\.\d+)*/ )?.[0] === number ) )
 			|| headings.find( item => plain( item.text ).includes( plain( lower ) ) )
-		if ( !heading ) return { url, error: `No section "${section}" in llms-full.txt.`, sections }
+		// Not found: list the recipes too, so the agent can pick one by name.
+		if ( !heading ) return { url, error: `No section "${section}" in llms-full.txt.`, sections: headings.map( item => `${'  '.repeat( item.level - 2 )}${item.text}` ) }
 		const next = headings.find( item => item.line > heading.line && item.level <= heading.level )
 		return { url, section: heading.text, text: lines.slice( heading.line, next ? next.line : lines.length ).join( '\n' ).trim() }
 	}

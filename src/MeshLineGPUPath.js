@@ -3,12 +3,14 @@ import {
 	acos,
 	bool,
 	cameraProjectionMatrix,
+	clamp,
 	cos,
 	dot,
 	float,
 	Fn,
 	If,
 	instanceIndex,
+	inverseSqrt,
 	invocationLocalIndex,
 	length,
 	Loop,
@@ -18,7 +20,6 @@ import {
 	modelViewMatrix,
 	nodeObject,
 	sin,
-	step,
 	storage,
 	uint,
 	uniform,
@@ -1716,29 +1717,48 @@ export class MeshLineGPUPath extends Group {
 		const clipRange = Fn( ( [start, end, padding] ) => {
 			const lower = float( 0 ).toVar()
 			const upper = float( 1 ).toVar()
-			const clipPlane = ( startDistance, endDistance ) => {
-				If( startDistance.lessThan( float( 0 ) ).and( endDistance.lessThan( float( 0 ) ) ), () => {
-					lower.assign( float( 1 ) )
-					upper.assign( float( 0 ) )
-				} ).ElseIf( startDistance.lessThan( float( 0 ) ), () => {
-					lower.assign( max( lower, startDistance.div( startDistance.sub( endDistance ) ) ) )
-				} ).ElseIf( endDistance.lessThan( float( 0 ) ), () => {
-					upper.assign( min( upper, startDistance.div( startDistance.sub( endDistance ) ) ) )
-				} )
-			}
-			clipPlane( start.w, end.w )
-			clipPlane( start.z, end.z )
-			clipPlane( start.w.sub( start.z ), end.w.sub( end.z ) )
 			const padX = padding.x.add( 1 )
 			const padY = padding.y.add( 1 )
 			const startBoundX = start.w.mul( padX ).add( padding.z )
 			const endBoundX = end.w.mul( padX ).add( padding.z )
 			const startBoundY = start.w.mul( padY ).add( padding.w )
 			const endBoundY = end.w.mul( padY ).add( padding.w )
-			clipPlane( startBoundX.add( start.x ), endBoundX.add( end.x ) )
-			clipPlane( startBoundX.sub( start.x ), endBoundX.sub( end.x ) )
-			clipPlane( startBoundY.add( start.y ), endBoundY.add( end.y ) )
-			clipPlane( startBoundY.sub( start.y ), endBoundY.sub( end.y ) )
+			const s2 = start.w.sub( start.z )
+			const e2 = end.w.sub( end.z )
+			const s3 = startBoundX.add( start.x )
+			const e3 = endBoundX.add( end.x )
+			const s4 = startBoundX.sub( start.x )
+			const e4 = endBoundX.sub( end.x )
+			const s5 = startBoundY.add( start.y )
+			const e5 = endBoundY.add( end.y )
+			const s6 = startBoundY.sub( start.y )
+			const e6 = endBoundY.sub( end.y )
+			const minSigned = min(
+				min( min( start.w, end.w ), min( start.z, end.z ) ),
+				min(
+					min( min( s2, e2 ), min( s3, e3 ) ),
+					min( min( s4, e4 ), min( min( s5, e5 ), min( s6, e6 ) ) )
+				)
+			)
+			If( minSigned.lessThan( float( 0 ) ), () => {
+				const clipPlane = ( startDistance, endDistance ) => {
+					If( startDistance.lessThan( float( 0 ) ).and( endDistance.lessThan( float( 0 ) ) ), () => {
+						lower.assign( float( 1 ) )
+						upper.assign( float( 0 ) )
+					} ).ElseIf( startDistance.lessThan( float( 0 ) ), () => {
+						lower.assign( max( lower, startDistance.div( startDistance.sub( endDistance ) ) ) )
+					} ).ElseIf( endDistance.lessThan( float( 0 ) ), () => {
+						upper.assign( min( upper, startDistance.div( startDistance.sub( endDistance ) ) ) )
+					} )
+				}
+				clipPlane( start.w, end.w )
+				clipPlane( start.z, end.z )
+				clipPlane( s2, e2 )
+				clipPlane( s3, e3 )
+				clipPlane( s4, e4 )
+				clipPlane( s5, e5 )
+				clipPlane( s6, e6 )
+			} )
 			return vec2( lower.clamp( 0, 1 ), upper.clamp( 0, 1 ) )
 		} ).setLayout( {
 			name: 'meshLineGPUPathClipRange',
@@ -1862,18 +1882,22 @@ export class MeshLineGPUPath extends Group {
 					clippedEnd.or( nextStartsB.not() ).select( bPosition, clippedNext ),
 					bPosition
 				)
-				const aspect = resolutionNode.x.div( resolutionNode.y )
+				const invResY = float( 1 ).div( resolutionNode.y )
+				const aspect = resolutionNode.x.mul( invResY )
 				const currentP = fixClip( currentPosition, aspect )
 				const previousP = fixClip( previousPosition, aspect )
 				const nextP = fixClip( nextPosition, aspect )
 				const delta1Raw = currentP.sub( previousP )
 				const delta2Raw = nextP.sub( currentP )
-				const delta1RawLength = length( delta1Raw ).toVar()
-				const delta2RawLength = length( delta2Raw ).toVar()
-				const projectedDir1 = delta1Raw.div( max( delta1RawLength, MIN_DIRECTION_LENGTH ) ).toVar()
-				const projectedDir2 = delta2Raw.div( max( delta2RawLength, MIN_DIRECTION_LENGTH ) ).toVar()
-				const projectedReversal = delta1RawLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) )
-					.and( delta2RawLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) ) )
+				const minDirSq = MIN_DIRECTION_LENGTH * MIN_DIRECTION_LENGTH
+				const delta1Clamped = clamp( delta1Raw, -1e18, 1e18 )
+				const delta2Clamped = clamp( delta2Raw, -1e18, 1e18 )
+				const projectedDir1 = delta1Clamped.mul( inverseSqrt( max( dot( delta1Clamped, delta1Clamped ), minDirSq ) ) ).toVar()
+				const projectedDir2 = delta2Clamped.mul( inverseSqrt( max( dot( delta2Clamped, delta2Clamped ), minDirSq ) ) ).toVar()
+				const delta1Valid = dot( delta1Raw, delta1Raw ).greaterThanEqual( float( minDirSq ) ).toVar()
+				const delta2Valid = dot( delta2Raw, delta2Raw ).greaterThanEqual( float( minDirSq ) ).toVar()
+				const projectedReversal = delta1Valid
+					.and( delta2Valid )
 					.and( dot( projectedDir1, projectedDir2 ).lessThanEqual( float( REVERSAL_DOT_THRESHOLD ) ) )
 				const atStart = previousReachesA.not().or( clippedStart )
 					.or( usesB.not().and( projectedReversal ) )
@@ -1881,33 +1905,34 @@ export class MeshLineGPUPath extends Group {
 				const atEnd = nextStartsB.not().or( clippedEnd )
 					.or( usesB.and( projectedReversal ) )
 					.toVar()
-				const delta1Length = atStart.select( delta2RawLength, delta1RawLength )
-				const delta2Length = atEnd.select( delta1RawLength, delta2RawLength )
+				const dir1Valid = float( atStart.select( delta2Valid, delta1Valid ) )
+				const dir2Valid = float( atEnd.select( delta1Valid, delta2Valid ) )
 				const fallbackDirection = vec2( 1, 0 )
 				const direction1Raw = atStart.select( projectedDir2, projectedDir1 )
 				const direction2Raw = atEnd.select( projectedDir1, projectedDir2 )
 				const direction1 = mix(
-					mix( fallbackDirection, direction2Raw, step( MIN_DIRECTION_LENGTH, delta2Length ) ),
+					mix( fallbackDirection, direction2Raw, dir2Valid ),
 					direction1Raw,
-					step( MIN_DIRECTION_LENGTH, delta1Length )
+					dir1Valid
 				).toVar()
-				const direction2 = mix( direction1, direction2Raw, step( MIN_DIRECTION_LENGTH, delta2Length ) ).toVar()
+				const direction2 = mix( direction1, direction2Raw, dir2Valid ).toVar()
 				const directionSum = direction1.add( direction2 )
 				const directionSumLength = length( directionSum )
+				const safeDirSumLen = max( directionSumLength, MIN_DIRECTION_LENGTH )
 				const perpendicularRaw = vec2( directionSum.y.negate(), directionSum.x )
 				// The fixed strip owns separate A/outgoing and B/incoming endpoint
 				// vertices. Keep an over-limit join aligned with that physical body.
 				const bodyDirection = usesB.select( direction1, direction2 )
 				const perpendicularFallback = vec2( bodyDirection.y.negate(), bodyDirection.x )
 				const miterBlend = directionSumLength.smoothstep( miterThreshold.mul( 0.75 ), miterThreshold )
-				const blendedPerpendicular = perpendicularFallback.mul( float( 1 ).sub( miterBlend ) ).add(
-					perpendicularRaw.mul( miterBlend.div( max( directionSumLength, MIN_DIRECTION_LENGTH ) ) )
+				const blendedPerpendicular = perpendicularFallback.mul( safeDirSumLen.mul( float( 1 ).sub( miterBlend ) ) ).add(
+					perpendicularRaw.mul( miterBlend )
 				)
-				const blendedLength = length( blendedPerpendicular )
-				const unitPerpendicular = mix(
-					perpendicularFallback,
-					blendedPerpendicular.div( max( blendedLength, MIN_DIRECTION_LENGTH ) ),
-					step( MIN_DIRECTION_LENGTH, blendedLength )
+				const blendedSq = dot( blendedPerpendicular, blendedPerpendicular )
+				const minScaledSq = safeDirSumLen.mul( safeDirSumLen ).mul( minDirSq )
+				const unitPerpendicular = blendedSq.greaterThanEqual( minScaledSq ).select(
+					blendedPerpendicular.mul( inverseSqrt( max( blendedSq, 1e-28 ) ) ),
+					perpendicularFallback
 				)
 				const halfWidth = mix(
 					widthNode.mul( 0.5 ),
@@ -1919,13 +1944,12 @@ export class MeshLineGPUPath extends Group {
 					offset.assign( projCol0.mul( offset.x ).add( projCol1.mul( offset.y ) ) )
 				} else {
 					offset.x.divAssign( aspect )
-					offset.mulAssign( currentPosition.w.mul( 2 ).div( resolutionNode.y ) )
+					offset.mulAssign( currentPosition.w.mul( 2 ).mul( invResY ) )
 				}
 				const finalPosition = currentPosition.toVar()
 				const side = positiveSide.select( float( 1 ), float( -1 ) )
 				finalPosition.xy.addAssign( offset.mul( side ) )
-				const bodyProjectedLength = usesB.select( delta1RawLength, delta2RawLength )
-				const projectedBodyVisible = bodyProjectedLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) )
+				const projectedBodyVisible = usesB.select( delta1Valid, delta2Valid )
 				return bodyVisible.and( projectedBodyVisible ).select( finalPosition, vec4( 2, 2, 2, 1 ) )
 			} )()
 		} else {
@@ -1992,28 +2016,42 @@ export class MeshLineGPUPath extends Group {
 					.and( nextRange.x.lessThanEqual( float( CLIP_RANGE_EPSILON ) ) )
 					.and( record.w.notEqual( record.z ) )
 					.toVar()
-				const aspect = resolutionNode.x.div( resolutionNode.y )
+				const invResY = float( 1 ).div( resolutionNode.y )
+				const aspect = resolutionNode.x.mul( invResY )
+				const minDirSq = MIN_DIRECTION_LENGTH * MIN_DIRECTION_LENGTH
 				const aP = fixClip( aPosition, aspect )
 				const bP = fixClip( bPosition, aspect )
 				const bodyDelta = bP.sub( aP )
-				const bodyLength = length( bodyDelta ).toVar()
-				const bodyDirection = bodyDelta.div( max( bodyLength, MIN_DIRECTION_LENGTH ) ).toVar()
+				const bodyClamped = clamp( bodyDelta, -1e18, 1e18 )
+				const bodySq = dot( bodyDelta, bodyDelta )
+				const invBodyLen = inverseSqrt( max( dot( bodyClamped, bodyClamped ), minDirSq ) )
+				const bodyLength = min( bodySq, 1e38 ).mul( invBodyLen ).toVar()
+				const bodyValid = bodySq.greaterThanEqual( float( minDirSq ) ).toVar()
+				const bodyDirection = bodyClamped.mul( invBodyLen ).toVar()
 				const bodyNormal = vec2( bodyDirection.y.negate(), bodyDirection.x ).toVar()
 				const previousP = fixClip( previousPosition, aspect )
 				const nextP = fixClip( nextPosition, aspect )
 				const incomingDelta = aP.sub( previousP )
 				const outgoingDelta = nextP.sub( bP )
-				const incomingLength = length( incomingDelta )
-				const outgoingLength = length( outgoingDelta )
-				const incomingDirection = incomingDelta.div( max( incomingLength, MIN_DIRECTION_LENGTH ) )
-				const outgoingDirection = outgoingDelta.div( max( outgoingLength, MIN_DIRECTION_LENGTH ) ).toVar()
+				const incomingClamped = clamp( incomingDelta, -1e18, 1e18 )
+				const outgoingClamped = clamp( outgoingDelta, -1e18, 1e18 )
+				const incomingSq = dot( incomingDelta, incomingDelta )
+				const outgoingSq = dot( outgoingDelta, outgoingDelta )
+				const invIncomingLen = inverseSqrt( max( dot( incomingClamped, incomingClamped ), minDirSq ) )
+				const invOutgoingLen = inverseSqrt( max( dot( outgoingClamped, outgoingClamped ), minDirSq ) )
+				const incomingLength = min( incomingSq, 1e38 ).mul( invIncomingLen )
+				const outgoingLength = min( outgoingSq, 1e38 ).mul( invOutgoingLen )
+				const incomingValid = incomingSq.greaterThanEqual( float( minDirSq ) )
+				const outgoingValid = outgoingSq.greaterThanEqual( float( minDirSq ) )
+				const incomingDirection = incomingClamped.mul( invIncomingLen )
+				const outgoingDirection = outgoingClamped.mul( invOutgoingLen ).toVar()
 				const incomingNormal = vec2( incomingDirection.y.negate(), incomingDirection.x )
 				const outgoingNormal = vec2( outgoingDirection.y.negate(), outgoingDirection.x ).toVar()
 				const startReversal = previousReachesA
-					.and( incomingLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) ) )
+					.and( incomingValid )
 					.and( dot( incomingDirection, bodyDirection ).lessThanEqual( float( REVERSAL_DOT_THRESHOLD ) ) )
 				const endReversal = nextStartsB
-					.and( outgoingLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) ) )
+					.and( outgoingValid )
 					.and( dot( bodyDirection, outgoingDirection ).lessThanEqual( float( REVERSAL_DOT_THRESHOLD ) ) )
 					.toVar()
 				const startBoundary = record.x.equal( record.y ).or( startReversal )
@@ -2030,15 +2068,15 @@ export class MeshLineGPUPath extends Group {
 					startScreenHalfWidth = projectedHalfWidth.div( max( aRaw.w, MIN_CLIP_W ) )
 					endScreenHalfWidth = projectedHalfWidth.div( max( bRaw.w, MIN_CLIP_W ) )
 				} else {
-					startScreenHalfWidth = halfWidth.mul( 2 ).div( resolutionNode.y )
+					startScreenHalfWidth = halfWidth.mul( 2 ).mul( invResY )
 					endScreenHalfWidth = startScreenHalfWidth
 				}
 				// q = h * |cross| / ( 1 + dot ) is the longitudinal inner
 				// setback. Compare without dividing so a near-reversal cannot
 				// manufacture a viewport-sized intermediate or final position.
 				const supportFactor = float( 1 - TOPOLOGY_SUPPORT_EPSILON )
-				const startInnerSupported = incomingLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) )
-					.and( bodyLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) ) )
+				const startInnerSupported = incomingValid
+					.and( bodyValid )
 					.and( startReversal.not() )
 					.and(
 						startScreenHalfWidth.mul( abs( startTurnCross ) ).lessThanEqual(
@@ -2047,8 +2085,8 @@ export class MeshLineGPUPath extends Group {
 								.mul( supportFactor )
 						)
 					)
-				const endInnerSupported = bodyLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) )
-					.and( outgoingLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) ) )
+				const endInnerSupported = bodyValid
+					.and( outgoingValid )
 					.and( endReversal.not() )
 					.and(
 						endScreenHalfWidth.mul( abs( endTurnCross ) ).lessThanEqual(
@@ -2059,12 +2097,12 @@ export class MeshLineGPUPath extends Group {
 					)
 				const startNormalSum = incomingNormal.add( bodyNormal )
 				const endNormalSum = bodyNormal.add( outgoingNormal )
-				const startNormalSumLength = length( startNormalSum )
-				const endNormalSumLength = length( endNormalSum )
-				const startBisector = startNormalSum.div( max( startNormalSumLength, MIN_DIRECTION_LENGTH ) ).toVar()
-				const endBisector = endNormalSum.div( max( endNormalSumLength, MIN_DIRECTION_LENGTH ) ).toVar()
-				const startInnerDefined = startNormalSumLength.greaterThan( float( MIN_DIRECTION_LENGTH ) )
-				const endInnerDefined = endNormalSumLength.greaterThan( float( MIN_DIRECTION_LENGTH ) )
+				const startNormalSumSq = dot( startNormalSum, startNormalSum )
+				const endNormalSumSq = dot( endNormalSum, endNormalSum )
+				const startBisector = startNormalSum.mul( inverseSqrt( max( startNormalSumSq, minDirSq ) ) ).toVar()
+				const endBisector = endNormalSum.mul( inverseSqrt( max( endNormalSumSq, minDirSq ) ) ).toVar()
+				const startInnerDefined = startNormalSumSq.greaterThan( float( minDirSq ) )
+				const endInnerDefined = endNormalSumSq.greaterThan( float( minDirSq ) )
 				const startInnerDenominator = startInnerDefined.and( startInnerSupported ).select(
 					abs( dot( startBisector, bodyNormal ) ),
 					float( 1 )
@@ -2160,7 +2198,7 @@ export class MeshLineGPUPath extends Group {
 						)
 						strokeOffset.addAssign( bodyDirection.mul( longitudinal ) )
 					}
-					emitted.assign( bodyVisible.and( bodyLength.greaterThanEqual( float( MIN_DIRECTION_LENGTH ) ) ) )
+					emitted.assign( bodyVisible.and( bodyValid ) )
 				} )
 
 				const slotCorner = primitiveSlot.add( triangleVertex.equal( uint( 1 ) ).select( uint( 0 ), uint( 1 ) ) ).toFloat()
@@ -2245,7 +2283,7 @@ export class MeshLineGPUPath extends Group {
 					clipOffset.assign( projCol0.mul( strokeOffset.x ).add( projCol1.mul( strokeOffset.y ) ) )
 				} else {
 					clipOffset.x.divAssign( aspect )
-					clipOffset.mulAssign( finalPosition.w.mul( 2 ).div( resolutionNode.y ) )
+					clipOffset.mulAssign( finalPosition.w.mul( 2 ).mul( invResY ) )
 				}
 				finalPosition.xy.addAssign( clipOffset )
 				return emitted.select( finalPosition, vec4( 2, 2, 2, 1 ) )

@@ -9,9 +9,71 @@
  * synchronously on the GPU main thread and Three.js's internal mipmap generator compiles a transfer
  * pipeline synchronously on first texture upload unless pre-warmed.
  */
-import { yieldStartup } from './webkitStartup.js'
+import { isWebKitBrowser, yieldStartup } from './webkitStartup.js'
 
 const SHADER_MODULE_CACHE = new WeakMap()
+
+/**
+ * Standard WebGPU features requested by Three.js `WebGPUBackend.init()`, including
+ * `'core-features-and-limits'` so Three.js keeps core mode when an early `<head>` device is passed.
+ */
+export const THREE_WEBGPU_FEATURES = Object.freeze( [
+	'depth-clip-control',
+	'depth32float-stencil8',
+	'texture-compression-bc',
+	'texture-compression-bc-sliced-3d',
+	'texture-compression-etc2',
+	'texture-compression-astc',
+	'texture-compression-astc-sliced-3d',
+	'timestamp-query',
+	'indirect-first-instance',
+	'shader-f16',
+	'rg11b10ufloat-renderable',
+	'bgra8unorm-storage',
+	'float32-filterable',
+	'float32-blendable',
+	'clip-distances',
+	'dual-source-blending',
+	'subgroups',
+	'texture-formats-tier1',
+	'texture-formats-tier2',
+	'primitive-index',
+	'texture-component-swizzle',
+	'core-features-and-limits',
+] )
+
+/**
+ * Observe a `<head>` early WebGPU device (`window.__earlyWebGPU`) without consuming it, so pipeline
+ * precompilation (`fastStart.js`) can start the instant the device resolves.
+ */
+export async function peekEarlyWebGPUDevice( host = globalThis ) {
+	const pending = host?.__earlyWebGPU
+	if ( !pending ) return undefined
+	try {
+		const entry = await pending
+		if ( entry?.device && !entry.lost ) return entry.device
+	} catch {
+		// Fall back to Three.js's normal adapter/device init.
+	}
+	return undefined
+}
+
+/**
+ * Single-use consumer for `window.__earlyWebGPU` started in `<head>` before `three.webgpu.js` loads.
+ * Clears `host.__earlyWebGPU` so subsequent renderer recreations (e.g. after device loss) request a fresh device.
+ */
+export async function consumeEarlyWebGPUDevice( host = globalThis ) {
+	const pending = host?.__earlyWebGPU
+	if ( !pending ) return undefined
+	host.__earlyWebGPU = null
+	try {
+		const entry = await pending
+		if ( entry?.device && !entry.lost ) return entry.device
+	} catch {
+		// Fall back to Three.js's normal adapter/device init.
+	}
+	return undefined
+}
 
 /**
  * True on Windows (Chromium User-Agent Client Hints, Win32/Win64 navigator.platform, or Windows UA).
@@ -103,13 +165,33 @@ export function resolvePipelineConcurrency(
 }
 
 /**
+ * Whether `cacheShaderModules` keeps modules for reuse: everywhere but WebKit, whose GPU process
+ * keeps the intermediate shader IR of every live `GPUShaderModule`, so a module kept for later only
+ * adds memory there. `?shadercache=on|off` decides.
+ */
+export function shouldCacheShaderModules(
+	search = globalThis.location?.search ?? '',
+	nav = globalThis.navigator
+) {
+	const flag = search ? new URLSearchParams( search ).get( 'shadercache' )?.toLowerCase() : undefined
+	if ( flag === 'on' ) return true
+	if ( flag === 'off' ) return false
+	return !isWebKitBrowser( nav, search )
+}
+
+/**
  * Deduplicate `device.createShaderModule({ code })` per `GPUDevice` with a bounded LRU-like FIFO map.
  * On Windows Dawn/D3D12, `createShaderModule` runs synchronous Tint WGSL parsing & validation on the
  * GPU main thread; caching modules by `code` avoids repeated IPC + WGSL parsing across render passes,
- * shadow casters, post-processing fullscreen quads, and gallery demo switches.
+ * shadow casters, post-processing fullscreen quads, and gallery demo switches. Off on WebKit
+ * (`shouldCacheShaderModules`).
  */
-export function cacheShaderModules( device, { maxEntries = 256 } = {} ) {
-	if ( !device || typeof device.createShaderModule !== 'function' || maxEntries <= 0 ) {
+export function cacheShaderModules( device, {
+	maxEntries = 256,
+	search = globalThis.location?.search ?? '',
+	nav = globalThis.navigator,
+} = {} ) {
+	if ( !device || typeof device.createShaderModule !== 'function' || maxEntries <= 0 || !shouldCacheShaderModules( search, nav ) ) {
 		return { size: () => 0, clear() {}, unwrap() {} }
 	}
 	const existing = SHADER_MODULE_CACHE.get( device )

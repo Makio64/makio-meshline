@@ -22,6 +22,7 @@ import { Color, DirectionalLight, DoubleSide, Group, HemisphereLight, Vector3 } 
 
 import { isMobile } from '@/makio/utils/detect'
 import random, { newSeed, pickInArray, randomInt, seedRandom } from '@/makio/utils/random'
+import { useOpaqueShadowPass } from '@/utils/opaqueShadowNode'
 import { linePoints, times } from '@/utils/points'
 import { createCanals, FIELD_WIDTH, LAND_REACH } from '@/utils/ricefieldLand'
 import { SUN_DIRECTION, VIEW_ONLY, WIND_DIRECTION } from '@/utils/ricefieldScenery'
@@ -1907,6 +1908,7 @@ class Village extends Group {
 		shadow.mapSize.setScalar( isMobile ? 1024 : 2048 )
 		Object.assign( shadow, { bias: -0.0008, normalBias: 0.16, autoUpdate: false, filterNode: softShadow( this.textures.paint ) } )
 		Object.assign( shadow.camera, { left: -SHADOW_REACH, right: SHADOW_REACH, bottom: SHADOW_RISE[0], top: SHADOW_RISE[1], near: 20, far: 380 } )
+		useOpaqueShadowPass( this.sun )
 		this.add( this.smoke, new HemisphereLight( sky.color, sky.ground, sky.intensity ), this.sun )
 		this.grow( seed )
 	}

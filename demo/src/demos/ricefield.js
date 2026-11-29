@@ -24,6 +24,7 @@ import { isMobile } from '@/makio/utils/detect'
 import { mouse, onClick, onMove } from '@/makio/utils/input/mouse'
 import { smoothstep as linearRamp } from '@/makio/utils/math'
 import random, { seedRandom } from '@/makio/utils/random'
+import { yieldStartup } from '@/standalone/webkitStartup'
 import { createDemoControls } from '@/utils/demoControls'
 import { createDemoHint } from '@/utils/demoHint'
 import { createCanopy, createGround, createPaddies, LAND_REACH } from '@/utils/ricefieldLand'
@@ -138,12 +139,27 @@ export default class RicefieldExample {
 	shockwaveOrigin = uniform( new Vector3() )
 	cutRing = uniform( new Vector2() ) // inner (x) and outer (y) radius of the shockwave
 	mouseSpeedUniform = uniform( 1 )
-	areaOfEffectUniform = uniform( 1 )
+	areaOfEffectUniform = uniform( 0 )
 	mouseSpeed = 0
+	pointerMoved = false
 	// Frames left before every stalk stands at its full height again.
-	unsettled = REGROWTH
+	unsettled = 0
 
 	async init() {
+		const noisePromise = new TextureLoader( stage3d.loadingManager() ).loadAsync( '/textures/noises/perlin/rgb-256x256.png' )
+		noisePromise.catch( () => {} )
+		const renderWarm = stage3d.warm( { background: SKY_HORIZON, far: 1600 } )
+		renderWarm.catch( () => {} )
+
+		// Build CPU-only procedural textures and paddy layout while WebGPU device & noise image load.
+		this.paint = stage3d.own( createVillageTextures() )
+		seedRandom( PLAIN_SEED )
+		this.paddies = createPaddies()
+		// Under the far rice, planted thin, the water wears the color of its canopy.
+		this.canopy = stage3d.own( createCanopy( this.paddies ) )
+		// The village takes ground from the rice: the planting, the bunds and the canopy read where.
+		this.ground = stage3d.own( createGround() )
+
 		await stage3d.initRender( { background: SKY_HORIZON, far: 1600 } )
 		// Only the village casts and receives shadows.
 		stage3d.renderer.shadowMap.enabled = true
@@ -158,18 +174,11 @@ export default class RicefieldExample {
 			maxRadius: 100,
 		} )
 
-		this.noiseTexture = stage3d.own( await new TextureLoader( stage3d.loadingManager() ).loadAsync( '/textures/noises/perlin/rgb-256x256.png' ) )
+		this.noiseTexture = stage3d.own( await noisePromise )
 		this.noiseTexture.wrapS = RepeatWrapping
 		this.noiseTexture.wrapT = RepeatWrapping
-		// The brush everything is painted with: the village, and the tones of the rice.
-		this.paint = stage3d.own( createVillageTextures() )
-
-		seedRandom( PLAIN_SEED )
-		this.paddies = createPaddies()
-		// Under the far rice, planted thin, the water wears the color of its canopy.
-		this.canopy = stage3d.own( createCanopy( this.paddies ) )
-		// The village takes ground from the rice: the planting, the bunds and the canopy read where.
-		this.ground = stage3d.own( createGround() )
+		// Let recorded pipeline compiles flush to GPU worker threads before planting & village build.
+		await yieldStartup()
 		// Level of detail: the paddies that keep every stalk are one planting of blades, and the
 		// thinned ones another, where each stalk stands for a tuft. What a stalk keeps for good
 		// is read off the same two textures the shaders use, once, as it is planted.
@@ -190,7 +199,7 @@ export default class RicefieldExample {
 		this.createCompute()
 		this.createControls()
 
-		this.hint = createDemoHint( 'Move to part the rice · click for a shockwave · toggle Ultra HD', { accent: '#fbbf24', hideAfter: 10000 } )
+		this.hint = createDemoHint( 'Move to part the rice · click for a shockwave', { accent: '#fbbf24', hideAfter: 10000 } )
 		stage3d.listen( onMove, this.onMouseMove )
 		stage3d.listen( onClick, this.onMouseClick )
 		stage3d.own( () => utils.remove( this.cutRing.value ) )
@@ -477,8 +486,12 @@ export default class RicefieldExample {
 	}
 
 	onMouseMove = () => {
+		this.pointerMoved = true
 		const hit = pickGround()
-		if ( hit ) this.mouseUniform.value.copy( hit )
+		if ( hit ) {
+			this.mouseUniform.value.copy( hit )
+			if ( this.areaOfEffectUniform.value < 0.2 ) this.areaOfEffectUniform.value = 0.2
+		}
 	}
 
 	onMouseClick = () => {
@@ -491,6 +504,7 @@ export default class RicefieldExample {
 		const ring = this.cutRing.value
 		utils.remove( ring )
 		this.shockwaveOrigin.value.set( x, 0, z )
+		this.unsettled = REGROWTH
 
 		// The ring widens as it rolls out over the whole plain.
 		animate( ring, {
@@ -505,7 +519,7 @@ export default class RicefieldExample {
 	}
 
 	update = dt => {
-		const distance = Math.hypot( mouse.moveX, mouse.moveY )
+		const distance = this.pointerMoved ? Math.hypot( mouse.moveX, mouse.moveY ) : 0
 		this.mouseSpeed = MathUtils.lerp( this.mouseSpeed, distance / ( dt / 16 || 1 ), 0.15 )
 		this.mouseSpeedUniform.value = MathUtils.clamp( 1 + this.mouseSpeed * 0.1, 1, 3 )
 

@@ -2,7 +2,7 @@
 
 A modern MeshLine library for Three.js wide screen strokes and world-space road/ribbon surfaces, with gradients, dashes, textures, shadows, GPU positions, and instancing.
 
-[Documentation](https://meshline.makio.io/) · [React Three Fiber](https://meshline.makio.io/react-three-fiber.html) · [Vue](https://meshline.makio.io/vue.html)
+[Documentation](https://meshline.makio.io/) · [React Three Fiber](https://meshline.makio.io/react-three-fiber) · [Vue](https://meshline.makio.io/vue)
 
 - Supports: Three.js r186+, `WebGPURenderer` (WebGPU and WebGL2 backends)
 - Features: gradients, dashes, textures, vertex colors, shadows, GPU positions, storage-buffer trails, instancing, TSL hooks, lit road/ribbon surfaces, optional native-WebGPU chunk culling, and an experimental point-centric GPU path
@@ -111,7 +111,7 @@ await path.prepare(renderer, camera)
 
 Version 2 keeps `MeshLine` as the preferred API and adds the supported world-space surface profile, hardened CPU billboard geometry, partial position updates, and optional native-WebGPU chunk culling. CPU point paths now derive progress and UVs from arc length, so uneven sampling no longer distorts gradients and dashes.
 
-The point-centric GPU path and compute/simplification labs remain experimental. See the [V2 migration guide](https://meshline.makio.io/v2-migration.html) and [V2 design contract](https://meshline.makio.io/v2-design.html) before upgrading advanced or low-level integrations.
+The point-centric GPU path and compute/simplification labs remain experimental. See the [V2 migration guide](https://meshline.makio.io/v2-migration) and [V2 design contract](https://meshline.makio.io/v2-design) before upgrading advanced or low-level integrations.
 
 ### Portable custom attributes
 
@@ -135,8 +135,8 @@ The facade validates the portable budget before pipeline creation. `addVertexAtt
 
 Ready-to-run examples with a declarative `<MeshLine>` wrapper:
 
-- **React Three Fiber** — [docs](https://meshline.makio.io/react-three-fiber.html) · [open in StackBlitz](https://stackblitz.com/github/Makio64/makio-meshline/tree/main/examples/react-three-fiber)
-- **Vue** — [docs](https://meshline.makio.io/vue.html) · [open in StackBlitz](https://stackblitz.com/github/Makio64/makio-meshline/tree/main/examples/vue)
+- **React Three Fiber** — [docs](https://meshline.makio.io/react-three-fiber) · [open in StackBlitz](https://stackblitz.com/github/Makio64/makio-meshline/tree/main/examples/react-three-fiber)
+- **Vue** — [docs](https://meshline.makio.io/vue) · [open in StackBlitz](https://stackblitz.com/github/Makio64/makio-meshline/tree/main/examples/vue)
 
 ## Documentation & Demos
 

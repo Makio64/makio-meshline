@@ -72,7 +72,7 @@ See [Common Patterns](./common-patterns.md) for more examples.
   - `'geometry'` (default) splits them in the vertex stage with no fragment cost. Split rows overlap slightly, which shows on translucent or additive lines.
   - `'exact'` clips them to the round tube silhouette in the fragment stage, and also melts over-limit corners into round.
   - `false` keeps plain miters.
- `type: 'round'` rounds every billboard join. World surfaces emit true bevel wedges and round fans; over-limit miters switch to bounded bevel topology. See [Projected folds](./common-patterns.md#12-projected-folds).
+ `type: 'round'` rounds every billboard join. World surfaces emit true bevel wedges and round fans; over-limit miters switch to bounded bevel topology. See [Projected folds](./common-patterns.md#_12-projected-folds).
 - `miterLimit(limit: number)` - Update the miter limit uniform in-place while preserving the current join type and fold policy.
 - `cap('butt' | 'square' | 'round')` or `cap({ type, segments })` - Configure open-path endpoints. World surfaces and the optional native-WebGPU path emit true square/round cap topology; the regular billboard profile remains butt-capped.
 - `smoothSharpBends(enabled: boolean)` - Toggle CPU-side splitting of polyline corners that are too sharp for the screen-space miter to render cleanly. Defaults to `false` so authored logical points retain their stable four-physical-vertices-per-point mapping. Enable for static sharp polylines when cleaner corners matter more than exact input topology.
@@ -111,7 +111,7 @@ The hook are used in the TSL Nodes in MeshLineNodeMaterial
 
 These controls are auto-detected from your configuration and rarely need manual override:
 
-- `needsUV(enable: boolean)` - Auto-detected from `map`, `alphaMap`, `uvFn`, `fragmentColorFn`, `fragmentAlphaFn`, `discardFn`
+- `needsUV(enable: boolean)` - Stores a real `uv` vertex buffer. Billboard lines otherwise derive `uv` from progress and side with no buffer; surfaces store one for `map` or `alphaMap`
 - `needsWidth(enable: boolean)` - Auto-detected from `widthCallback`, `widthFn`
 - `needsProgress(enable: boolean)` - Force the progress attribute on; the facade otherwise allocates it only when an active feature consumes path progress
 - `needsSide(enable: boolean)` - Force a separate physical side attribute for a custom low-level consumer. The built-in material normally decodes both side and incoming/outgoing ownership from the packed `joinRole` attribute, including after `toNonIndexed()`.
@@ -362,7 +362,7 @@ line.material.dashOffset.value += 0.01
 
 - **`needsWidth`** (`boolean`) — Whether the line needs width information. Auto-enabled by `widthCallback` or `widthFn`. Default: `false`.
 
-- **`needsUV`** (`boolean`) — Whether the line needs UV coordinates. Auto-enabled by textures, `uvFn`, fragment hooks, or `discardFn`. Default: `false`.
+- **`needsUV`** (`boolean`) — Stores a real `uv` vertex buffer. Billboard lines otherwise derive `uv` from progress and side with no buffer; surfaces store one for `map` or `alphaMap`. Default: `false`.
 
 - **`needsProgress`** (`boolean`) — Force a progress attribute for a custom low-level consumer. The facade otherwise enables it only for gradients, dashes, width callbacks, GPU positions, or hooks that consume progress.
 
@@ -410,7 +410,7 @@ Hook functions allow custom TSL (Three.js Shading Language) code to modify vario
 For lines controlled by the CPU whose vertices change every frame (for example interactive trails), avoid rebuilding the full geometry by calling **`line.setPositions( positionsF32 )`**.
 `positionsF32` must be the same length as the original `lines` array (and ideally the same Float32Array reused each frame).  Only the `position`, `previous` and `next` buffers are updated in-place, so no new GPU buffers are created.
 
-For efficient position updates, see [Dynamic Updates](./common-patterns.md#9-dynamic-updates) in Common Patterns.
+For efficient position updates, see [Dynamic Updates](./common-patterns.md#_9-dynamic-updates) in Common Patterns.
 
 Use `line.setPositions(positions, true)` or `geometry.setPositions(positions, true)` when dynamic motion changes the bounds enough for frustum culling to matter.
 
@@ -621,8 +621,8 @@ line.setInstanceValues( 'instanceOffset', offsets )
 ```
 
 For advanced instancing examples, see:
-- [Instanced Lines](./advanced-patterns.md#6-instanced-lines) for a complete packed-attribute example
-- [GPU Instanced Circles](./advanced-patterns.md#7-gpu-instanced-circles) for complex animated instances
+- [Instanced Lines](./advanced-patterns.md#_6-instanced-lines) for a complete packed-attribute example
+- [GPU Instanced Circles](./advanced-patterns.md#_7-gpu-instanced-circles) for complex animated instances
 
 ### Other Methods
 

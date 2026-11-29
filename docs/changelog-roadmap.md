@@ -26,7 +26,8 @@ The publishable manifest, standalone starters, changelog, and documentation now 
 
 - The root package exports `MeshLineCompute`, an experimental WebGPU-only façade that keeps positions, velocities, base positions, seeds, and cumulative curve distance in storage buffers.
 - `step( renderer, delta )` dispatches separate motion and arc-length passes. Material hooks can sample the updated distance with `arcLengthNode( progress )` for distance-stable dashes, bands, and pulses.
-- The [Compute Curves demo](./examples/compute-curves.md) exercises autonomous, follow, and field modes with mouse interaction and glowing textured ribbons.
+- `homes()`, `pinRoots()` and `forceFn()` turn it into an engine for curves rooted on a surface: you supply the rest pose of every strand and the force that moves it.
+- The [Groom demo](./examples/compute-curves.md) uses them for 36,000 strands of fur on a mascot that can be combed, restyled and shaken out.
 
 ### Optional native-WebGPU entries
 

@@ -501,6 +501,25 @@ export interface MeshLineVertexBufferUsage {
 
 export type MeshLineComputeMode = 'autonomous' | 'follow' | 'field' | number
 
+/**
+ * Hook over the force (vec3) on one point of a `MeshLineCompute` curve, run in the compute pass.
+ * `force` is the built-in sum, `home` the point's rest position, `progress` 0 at the root to 1 at the tip,
+ * `seed` four numbers in 0..1 (two per curve, one per point, the curve's rank).
+ * Note: When wrapped in Three's `Fn()`, destructure the parameter array: `Fn( ( [force, position, velocity, home, progress, seed] ) => ... )`.
+ */
+export type ComputeForceHookFn =
+	| ( ( force: MeshLineNodeValue, position: MeshLineNodeValue, velocity: MeshLineNodeValue, home: MeshLineNodeValue, progress: MeshLineNodeValue, seed: MeshLineNodeValue ) => MeshLineNodeValue )
+	| ( ( params: [force: MeshLineNodeValue, position?: MeshLineNodeValue, velocity?: MeshLineNodeValue, home?: MeshLineNodeValue, progress?: MeshLineNodeValue, seed?: MeshLineNodeValue] ) => MeshLineNodeValue )
+
+/**
+ * Hook over where one point of a `MeshLineCompute` curve may be (vec3), run after it moves and again as
+ * its curve is pulled back to length: return the position moved out of what it went into, or unchanged.
+ * Note: When wrapped in Three's `Fn()`, destructure the parameter array: `Fn( ( [position, home, progress] ) => ... )`.
+ */
+export type ComputeCollideHookFn =
+	| ( ( position: MeshLineNodeValue, home: MeshLineNodeValue, progress: MeshLineNodeValue ) => MeshLineNodeValue )
+	| ( ( params: [position: MeshLineNodeValue, home?: MeshLineNodeValue, progress?: MeshLineNodeValue] ) => MeshLineNodeValue )
+
 export interface MeshLineComputeOptions extends Omit<MeshLineConfigureOptions, 'lines' | 'points' | 'segments' | 'closed' | 'surface' | 'gpuPositionNode' | 'instances' | 'instanceCount' | 'needsPrevious' | 'needsNext'> {
 	/** Number of autonomous curve instances. Defaults to 128. */
 	curveCount?: number
@@ -532,6 +551,14 @@ export interface MeshLineComputeOptions extends Omit<MeshLineConfigureOptions, '
 	mode?: MeshLineComputeMode
 	/** Neighbour-spacing constraint blend in [0, 1]: 1 keeps curves inextensible, 0 lets points drift freely. Defaults to 1. */
 	stiffness?: number
+	/** Rest curves in place of the generated crown: x, y, z for the `pointsPerCurve` points of every curve, in one flat array. Sets the curve count. */
+	homes?: ArrayLike<number> | null
+	/** Keep the first point of every curve on its home (fur, grass, tentacles). Defaults to false. */
+	pinRoots?: boolean
+	/** TSL hook over the force on each point: `( force, position, velocity, home, progress, seed ) => vec3`. */
+	forceFn?: ComputeForceHookFn | null
+	/** TSL hook over where each point may be: `( position, home, progress ) => vec3`, its position moved out of a floor or a body. */
+	collideFn?: ComputeCollideHookFn | null
 	/** Initial mouse/attractor target. */
 	mouse?: Vector3 | { x: number; y: number; z?: number } | number[]
 	/** Alias for `mouse`. */
@@ -807,6 +834,14 @@ export class MeshLineCompute extends MeshLine {
 	textureStrength( strength: number ): this
 	mode( mode: MeshLineComputeMode ): this
 	stiffness( stiffness: number ): this
+	/** Rest curves in place of the generated crown; sets the curve count. With as many values as before, the curves spring to the new homes. */
+	homes( positions: ArrayLike<number> | null ): this
+	/** Keep the first point of every curve on its home. */
+	pinRoots( enabled?: boolean ): this
+	/** Replace or extend the force on each point; rebuilds the simulation. */
+	forceFn( fn: ComputeForceHookFn | null ): this
+	/** Keep each point out of a floor or a body: return its position moved out; rebuilds the simulation. */
+	collideFn( fn: ComputeCollideHookFn | null ): this
 	mouse( target: Vector3 | { x: number; y: number; z?: number } | number[] ): this
 	clearMouse(): this
 	arcLengthNode( progress: MeshLineNodeValue ): MeshLineNodeValue

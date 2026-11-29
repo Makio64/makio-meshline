@@ -205,60 +205,60 @@ export function createRoadPaintTexture() {
  * `uniforms.structure` is on. Without it the road keeps its gravel and earth.
  */
 export function createRoadPaintNodes( uniforms, noise, { clearance = null } = {} ) {
-	const coords = uv()
-	const across = coords.y.sub( 0.5 ).mul( uniforms.width )
-	const along = coords.x
-	const lateral = across.abs()
+	const coords = uv().toConst()
+	const across = coords.y.sub( 0.5 ).mul( uniforms.width ).toConst()
+	const along = coords.x.toConst()
+	const lateral = across.abs().toConst()
 	// Screen footprint of the across-road metre, so every band self-antialiases.
-	const aa = fwidth( lateral ).max( 0.004 )
-	const half = uniforms.width.mul( 0.5 )
-	const vergeHalf = half.sub( uniforms.verge )
-	const asphaltHalf = vergeHalf.sub( uniforms.shoulder )
+	const aa = fwidth( lateral ).max( 0.004 ).toConst()
+	const half = uniforms.width.mul( 0.5 ).toConst()
+	const vergeHalf = half.sub( uniforms.verge ).toConst()
+	const asphaltHalf = vergeHalf.sub( uniforms.shoulder ).toConst()
 	const sample = ( coordinates, channel ) => noise ? texture( noise, coordinates )[channel] : float( 0.5 )
-	const raised = clearance ? clearance.smoothstep( RAISED_FROM, RAISED_TO ).mul( uniforms.structure ) : float( 0 )
+	const raised = ( clearance ? clearance.smoothstep( RAISED_FROM, RAISED_TO ).mul( uniforms.structure ) : float( 0 ) ).toConst()
 	const grounded = raised.oneMinus()
 
 	// A 54 cm tile of millimetre-scale aggregate and a 5.4 m tile of weathering.
 	// Both make whole repeats per dash period, so editing cannot slide untouched spans.
 	// Leave coordinates unwrapped: the sampler repeats them without breaking mip derivatives at a seam.
-	const grainUV = vec2( along.div( DASH_PERIOD ).mul( 10 ), across.div( DASH_PERIOD / 10 ) )
-	const aggregate = sample( grainUV, 'r' )
-	const compacted = sample( grainUV.mul( 0.2 ), 'g' )
-	const mottle = sample( vec2( along.div( DASH_PERIOD ), across.div( DASH_PERIOD ) ), 'b' )
-	const grain = aggregate.sub( 0.42 )
+	const grainUV = vec2( along.div( DASH_PERIOD ).mul( 10 ), across.div( DASH_PERIOD / 10 ) ).toConst()
+	const aggregate = sample( grainUV, 'r' ).toConst()
+	const compacted = sample( grainUV.mul( 0.2 ), 'g' ).toConst()
+	const mottle = sample( vec2( along.div( DASH_PERIOD ), across.div( DASH_PERIOD ) ), 'b' ).toConst()
+	const grain = aggregate.sub( 0.42 ).toConst()
 	// Anchored to the world rather than to the road: tone that drifts over tens of
 	// metres, which no dash period could hold.
 	const world = positionWorld.xz
-	const drift = sample( world.div( 43 ), 'b' )
-	const patches = sample( world.div( 7.3 ), 'g' )
+	const drift = sample( world.div( 43 ), 'b' ).toConst()
+	const patches = sample( world.div( 7.3 ), 'g' ).toConst()
 
 	// A gravel shoulder spills over the asphalt edge; a paved one is cut straight.
-	const onShoulder = lateral.add( compacted.sub( 0.5 ).mul( 0.05 ).mul( grounded ) ).smoothstep( asphaltHalf.sub( aa ), asphaltHalf.add( aa ) )
-	const onVerge = lateral.smoothstep( vergeHalf.sub( aa ), vergeHalf.add( aa ) )
+	const onShoulder = lateral.add( compacted.sub( 0.5 ).mul( 0.05 ).mul( grounded ) ).smoothstep( asphaltHalf.sub( aa ), asphaltHalf.add( aa ) ).toConst()
+	const onVerge = lateral.smoothstep( vergeHalf.sub( aa ), vergeHalf.add( aa ) ).toConst()
 	const onAsphalt = onShoulder.oneMinus()
 
 	// Two tyre strips in each lane, polished darker and smoother than the asphalt between them.
-	const trackCentre = asphaltHalf.mul( 0.52 )
+	const trackCentre = asphaltHalf.mul( 0.52 ).toConst()
 	const tracks = lateral.sub( trackCentre ).abs().sub( 0.56 ).abs()
 		.smoothstep( 0.1, 0.36 ).oneMinus().mul( onAsphalt )
-		.mul( compacted.mul( 0.3 ).add( 0.7 ) )
+		.mul( compacted.mul( 0.3 ).add( 0.7 ) ).toConst()
 	// Between them the drip of every engine that passed.
-	const oil = lateral.sub( trackCentre ).abs().smoothstep( 0.08, 0.34 ).oneMinus().mul( onAsphalt ).mul( mottle.mul( 0.7 ).add( 0.3 ) )
+	const oil = lateral.sub( trackCentre ).abs().smoothstep( 0.08, 0.34 ).oneMinus().mul( onAsphalt ).mul( mottle.mul( 0.7 ).add( 0.3 ) ).toConst()
 
 	const edgeCentre = asphaltHalf.sub( 0.34 )
 	const edgeHalf = float( 0.08 )
 	const edge = lateral.sub( edgeCentre ).abs().add( grain.mul( 0.012 ) )
-		.smoothstep( edgeHalf.sub( aa ).max( 0 ), edgeHalf.add( aa ) ).oneMinus()
+		.smoothstep( edgeHalf.sub( aa ).max( 0 ), edgeHalf.add( aa ) ).oneMinus().toConst()
 
 	// The dash cycle is measured along the centreline, so dashes keep their real
 	// length through a bend instead of stretching with the geometry.
 	const cycle = fract( along.div( DASH_PERIOD ) )
-	const cycleAA = fwidth( along ).div( DASH_PERIOD ).max( 0.002 )
+	const cycleAA = fwidth( along ).div( DASH_PERIOD ).max( 0.002 ).toConst()
 	const dash = cycle.smoothstep( float( DASH_DUTY ).sub( cycleAA ), float( DASH_DUTY ).add( cycleAA ) ).oneMinus()
 	const centreHalf = float( 0.1 )
-	const centre = lateral.smoothstep( centreHalf.sub( aa ).max( 0 ), centreHalf.add( aa ) ).oneMinus().mul( dash )
-	const marking = edge.max( centre )
-	const paintWear = aggregate.smoothstep( 0.55, 0.75 ).mul( 0.2 ).add( compacted.mul( 0.06 ) ).oneMinus()
+	const centre = lateral.smoothstep( centreHalf.sub( aa ).max( 0 ), centreHalf.add( aa ) ).oneMinus().mul( dash ).toConst()
+	const marking = edge.max( centre ).toConst()
+	const paintWear = aggregate.smoothstep( 0.55, 0.75 ).mul( 0.2 ).add( compacted.mul( 0.06 ) ).oneMinus().toConst()
 
 	// The kerb of a bridge is cast in lengths: a joint every half dash period, and a gutter along its foot.
 	const kerbCycle = fract( along.div( DASH_PERIOD / 2 ) ).sub( 0.5 ).abs().mul( DASH_PERIOD / 2 )

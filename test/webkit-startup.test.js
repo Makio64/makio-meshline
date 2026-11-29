@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { sharePipelineCompiles } from '../demo/src/standalone/pipelineRecording.js'
 import {
+	installFreshShaderModules,
 	isWebKitBrowser,
 	keepCoreModeOnWebKit,
 	resizeIfChanged,
 	resolveCompileLaneCount,
 	startCompileLanes,
 	uploadWithoutMapping,
+	useFreshShaderModules,
 	yieldByTasks,
 } from '../demo/src/standalone/webkitStartup.js'
 
@@ -110,6 +113,90 @@ test( 'startCompileLanes mirrors shaders and pipelines on WebKit and restores me
 
 	assert.equal( device.createShaderModule, origShader )
 	assert.deepEqual( posted.map( m => m.type ), ['shader', 'compile', 'preload', 'close'] )
+} )
+
+function moduleDevice() {
+	const native = []
+	const calls = []
+	const device = {
+		createShaderModule( desc ) {
+			const module = { code: desc.code, getCompilationInfo: () => Promise.resolve( { messages: [desc.code] } ) }
+			native.push( module )
+			return module
+		},
+		createRenderPipeline( desc ) {
+			calls.push( desc )
+			return { desc }
+		},
+		createRenderPipelineAsync( desc ) {
+			calls.push( desc )
+			return Promise.resolve( { desc } )
+		},
+		createComputePipelineAsync( desc ) {
+			calls.push( desc )
+			return Promise.resolve( { desc } )
+		},
+	}
+	return { device, native, calls }
+}
+
+test( 'installFreshShaderModules hands out stand-ins and gives each pipeline call native modules nobody keeps', async () => {
+	assert.equal( useFreshShaderModules( '' ), false )
+	assert.equal( useFreshShaderModules( '?freshmodules=on' ), true )
+	assert.equal( useFreshShaderModules( '?freshmodules=off' ), false )
+
+	const { device, native, calls } = moduleDevice()
+	const nativeCreate = device.createShaderModule
+	assert.deepEqual( installFreshShaderModules( device, false ), { count: 0 } )
+	assert.equal( device.createShaderModule, nativeCreate )
+
+	const fresh = installFreshShaderModules( device, true )
+	assert.equal( installFreshShaderModules( device, true ), fresh, 'once per device' )
+
+	// Three refills one descriptor for every module.
+	const reused = { code: 'vertex', label: 'v' }
+	const vertex = device.createShaderModule( reused )
+	reused.code = 'fragment'
+	reused.label = 'f'
+	const fragment = device.createShaderModule( reused )
+	assert.equal( native.length, 0, 'no native module before a pipeline needs one' )
+	assert.equal( Object.prototype.toString.call( vertex ), '[object GPUShaderModule]' )
+	assert.equal( vertex.label, 'v' )
+
+	const descriptor = { layout: 'auto', vertex: { module: vertex, entryPoint: 'main' }, fragment: { module: fragment, entryPoint: 'main', targets: [] } }
+	await device.createRenderPipelineAsync( descriptor )
+	device.createRenderPipeline( descriptor )
+	assert.deepEqual( calls.map( call => [call.vertex.module.code, call.fragment.module.code] ), [['vertex', 'fragment'], ['vertex', 'fragment']] )
+	assert.notEqual( calls[1].vertex.module, calls[0].vertex.module, 'a native module per call' )
+	assert.equal( descriptor.vertex.module, vertex, 'the caller keeps its stand-ins' )
+
+	// One stand-in in both stages makes one native module; native modules pass as they are.
+	device.createRenderPipeline( { vertex: { module: vertex }, fragment: { module: vertex, targets: [] } } )
+	assert.equal( calls[2].vertex.module, calls[2].fragment.module )
+	const passed = { vertex: { module: native[0] } }
+	device.createRenderPipeline( passed )
+	assert.equal( calls[3], passed )
+
+	await device.createComputePipelineAsync( { layout: 'auto', compute: { module: device.createShaderModule( { code: 'compute' } ) } } )
+	assert.equal( calls[4].compute.module.code, 'compute' )
+	assert.deepEqual( await vertex.getCompilationInfo(), { messages: ['vertex'] } )
+	assert.equal( fresh.count, 7 )
+	assert.equal( native.length, 7 )
+} )
+
+test( 'installFreshShaderModules stand-ins survive shared compiles, which copy descriptors and put methods back', async () => {
+	const { device, calls } = moduleDevice()
+	installFreshShaderModules( device, true )
+	const swapping = device.createRenderPipelineAsync
+	const scope = sharePipelineCompiles( device, { limit: 1 } )
+	const module = device.createShaderModule( { code: 'shared' } )
+	await Promise.all( [
+		device.createRenderPipelineAsync( { layout: 'auto', vertex: { module, entryPoint: 'a' } } ),
+		device.createRenderPipelineAsync( { layout: 'auto', vertex: { module, entryPoint: 'b' } } ),
+	] )
+	assert.deepEqual( calls.map( call => call.vertex.module.code ), ['shared', 'shared'] )
+	scope.close()
+	assert.equal( device.createRenderPipelineAsync, swapping )
 } )
 
 test( 'yieldByTasks installs a MessageChannel scheduler.yield polyfill on WebKit', async () => {

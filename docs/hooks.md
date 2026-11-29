@@ -449,7 +449,7 @@ const line = new MeshLine()
 ## Performance Tips
 
 - **Hooks run on the GPU** — they add shader instructions, not CPU overhead.
-- **Prefer `progress` and `lineCoord.y` / `side` over `uv` when not sampling textures** — `MeshLineNodeMaterial` lazily emits `vProgress`, `vSide`, and `uvCoords` only when referenced. In `discardFn`, `fragmentColorFn`, and `fragmentAlphaFn`, reading `progress` or `lineCoord.y` instead of `uv` and setting `.needsUV( false )` saves a `vec2` vertex attribute and a `vec2` interpolated varying.
+- **Prefer `progress` and `lineCoord.y` / `side` over `uv` when not sampling textures** — `MeshLineNodeMaterial` lazily emits `vProgress`, `vSide`, and `uvCoords` only when referenced. Billboard lines derive `uv` from `progress` and `side` with no vertex buffer, so reading them directly skips that step; only `.needsUV( true )` stores a `vec2` `uv` buffer.
 - **Define reusable `Fn()` hooks at module scope** — Three.js deduplicates compiled shaders by exact WGSL/GLSL string. Sharing a module-level `Fn()` and passing per-line parameters via `uniform()` lets multiple lines reuse a single compiled shader stage.
 - **Keep it simple** — complex branching or deep function chains increase shader compilation time.
 - **Use uniforms for animation** — pass `time`, `uniform()` values, or `attribute()` data rather than recompiling the shader each frame.

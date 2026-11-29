@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 
 import { demoCatalog, demoSections } from '../demo/src/demoCatalog.js'
-import { controlSlug, findControl, sliderValue } from '../demo/src/webmcp/controls.js'
+import { colorValue, controlSlug, findControl, sliderValue } from '../demo/src/webmcp/controls.js'
 import { createDemoTools, DEMO_DOCS } from '../demo/src/webmcp/tools.js'
 import { parseDocPage } from '../docs/.vitepress/theme/webmcp/markdown.js'
 
@@ -41,9 +41,9 @@ function fakeSite( { start = 'basic', controls = CONTROLS, failure = null, hint 
 				return control.type === 'slider' && typeof value !== 'number' ? { error: 'pass a number' } : { done: `used ${control.id}` }
 			}
 		},
-		loadSource: async file => {
-			state.sources.push( file )
-			return read( `demo/src/demos/${file}` )
+		loadSource: async path => {
+			state.sources.push( path )
+			return read( `demo/src/${path}` ).catch( () => null )
 		},
 		getBackend: async () => 'webgpu',
 		getTitle: () => state.title,
@@ -59,10 +59,12 @@ test( 'demo WebMCP: register.js is the docs site copy', async () => {
 
 test( 'demo WebMCP: every docs link and source file exists', async () => {
 	const ids = new Set( demoCatalog.map( demo => demo.id ) )
+	for ( const id of ids ) assert.ok( id in DEMO_DOCS, `${id} needs a DEMO_DOCS entry` )
 	for ( const [id, link] of Object.entries( DEMO_DOCS ) ) {
 		assert.ok( ids.has( id ), `${id} is a catalog demo` )
 		const [path, anchor] = link.split( '#' )
-		const relativePath = path.slice( 1 ).replace( /\.html$/, '.md' )
+		assert.equal( path.endsWith( '.html' ), false, `${id} docs path should use clean URLs` )
+		const relativePath = `${path.slice( 1 ).replace( /\.html$/, '' )}.md`
 		const page = parseDocPage( await read( `docs/${relativePath}` ), { relativePath } )
 		if ( anchor ) assert.ok( page.headings.some( heading => heading.slug === anchor ), `${link} has a #${anchor} heading` )
 	}
@@ -89,7 +91,7 @@ test( 'demo WebMCP: list_demos follows the menu', async () => {
 	assert.equal( listed.length, demoCatalog.filter( demo => !demo.hidden ).length )
 	const road = listed.find( demo => demo.id === 'surface-road' )
 	assert.equal( road.url, 'https://meshline-demo.makio.io/examples/surface-road' )
-	assert.equal( road.docs, 'https://meshline.makio.io/examples/road.html' )
+	assert.equal( road.docs, 'https://meshline.makio.io/examples/road' )
 	assert.equal( road.source, 'https://github.com/Makio64/makio-meshline/blob/main/demo/src/demos/surfaceRoad.js' )
 	assert.equal( listed.find( demo => demo.id === 'compute-curves' ).requires, 'webgpu' )
 	assert.equal( all.current, 'basic' )
@@ -166,8 +168,20 @@ test( 'demo WebMCP: get_demo_source returns the deployed demo file', async () =>
 	assert.match( current.source, /makio-meshline/ )
 	const other = await byName.get_demo_source.execute( { id: 'feature-gallery' } )
 	assert.equal( other.id, 'basic' )
-	assert.deepEqual( state.sources, ['gpuPath.js', 'featureGallery.js'] )
+	assert.deepEqual( state.sources, ['demos/gpuPath.js', 'demos/featureGallery.js'] )
 	assert.ok( ( await byName.get_demo_source.execute( { id: 'nope' } ) ).error )
+
+	// A demo lists the helper modules it imports, and each one reads by any spelling.
+	const willow = await byName.get_demo_source.execute( { id: 'willow' } )
+	assert.ok( willow.helpers.includes( 'demo/src/utils/willowPhysics.js' ), 'the rope solver is one import away' )
+	for ( const file of ['demo/src/utils/willowPhysics.js', 'willowPhysics', 'utils/willowPhysics.js'] ) {
+		const helper = await byName.get_demo_source.execute( { id: 'willow', file } )
+		assert.equal( helper.file, 'demo/src/utils/willowPhysics.js', file )
+		assert.equal( helper.url, 'https://github.com/Makio64/makio-meshline/blob/main/demo/src/utils/willowPhysics.js' )
+		assert.match( helper.source, /export/ )
+	}
+	assert.match( ( await byName.get_demo_source.execute( { id: 'willow', file: '../../package.json' } ) ).error, /not a module/ )
+	assert.match( ( await byName.get_demo_source.execute( { id: 'willow', file: 'noSuchHelper' } ) ).error, /No helper/ )
 } )
 
 test( 'demo WebMCP: control lookup and slider values match the browser', () => {
@@ -183,6 +197,9 @@ test( 'demo WebMCP: control lookup and slider values match the browser', () => {
 	assert.equal( sliderValue( slider, 53 ), 55 )
 	assert.equal( sliderValue( { min: 0, max: 1, step: 0.1 }, 0.33 ), 0.3 )
 	assert.equal( sliderValue( slider, 'many' ), null )
+	assert.equal( colorValue( '#FF8800' ), '#ff8800', 'a color input holds lowercase #rrggbb' )
+	assert.equal( colorValue( 'f80' ), '#ff8800' )
+	assert.equal( colorValue( 'orange' ), null )
 } )
 
 test( 'demo WebMCP: App.vue loads the tools only with a model context, outside docs embeds', async () => {

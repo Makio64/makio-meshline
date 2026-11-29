@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { Fn, vec3 } from 'three/tsl'
 import { Group } from 'three/webgpu'
 
 import MeshLineComputeDefault, { MeshLineCompute as MeshLineComputeNamed } from '../src/MeshLineCompute.js'
 import MeshLineDefault, { MeshLine, MeshLineCompute } from '../src/index.js'
+import { createRenderer } from './helpers/shaderBuilder.js'
 
 const STORAGE_FIELDS = [
 	['positionBuffer', 3],
@@ -192,4 +194,232 @@ test( 'stiffness clamps to a unit blend and feeds the constraint uniform', () =>
 	assert.equal( line.stiffness( -1 )._uStiffness.value, 0 )
 	assert.equal( line.stiffness( Number.NaN )._uStiffness.value, 0 )
 	assert.equal( 'stiffness' in line._options, false, 'stiffness must stay a compute-managed option' )
+} )
+
+// Two curves of three points: one straight up, one bent in the XZ plane.
+const HOMES = [0, 0, 0, 0, 1, 0, 0, 3, 0, 2, 0, 0, 2, 0, 2, 2, 0, 3]
+
+const captureWarnings = run => {
+	const warnings = []
+	const originalWarn = console.warn
+	console.warn = message => warnings.push( message )
+	try {
+		run()
+	} finally {
+		console.warn = originalWarn
+	}
+	return warnings
+}
+
+test( 'homes replace the generated crown and set the curve count', () => {
+	const homes = new Float32Array( HOMES )
+	const line = new MeshLineCompute( { curveCount: 5, pointsPerCurve: 3, bounds: 4, homes } ).build()
+
+	assert.equal( line._computeOptions.curveCount, 2 )
+	assert.equal( line._options.instanceCount, 2 )
+	assert.deepEqual( Array.from( line.positionBuffer.array ), HOMES )
+	assert.ok( line.velocityBuffer.array.every( value => value === 0 ), 'curves start at rest on their homes' )
+	assert.deepEqual( Array.from( line.distanceBuffer.array ), [0, 1, 3, 0, 2, 3] )
+
+	// xyz is the home, w the point's progress from root to tip.
+	const base = Array.from( line.baseBuffer.array )
+	assert.deepEqual( base.slice( 0, 12 ), [0, 0, 0, 0, 0, 1, 0, 0.5, 0, 3, 0, 1] )
+	assert.deepEqual( base.slice( 20 ), [2, 0, 3, 1] )
+
+	// Two seeds per curve, one per point, then the curve's rank.
+	const seed = line.seedBuffer.array
+	assert.deepEqual( [seed[0], seed[1]], [seed[4], seed[5]] )
+	assert.notEqual( seed[0], seed[12] )
+	assert.notEqual( seed[2], seed[6] )
+	assert.deepEqual( [seed[3], seed[15]], [0, 1] )
+	assert.ok( seed.every( value => value >= 0 && value <= 1 ) )
+	line.dispose()
+} )
+
+test( 'homes set again move the rest curves and keep the simulated state until reset', () => {
+	const line = new MeshLineCompute( { pointsPerCurve: 3, bounds: 5, homes: new Float32Array( HOMES ) } ).build()
+	const computeNode = line._computeNode
+	const versions = { position: line.positionBuffer.version, base: line.baseBuffer.version }
+	// What the GPU would have simulated by now.
+	line.positionBuffer.array.fill( 7 )
+
+	const moved = new Float32Array( HOMES ).map( value => value + 1 )
+	assert.equal( line.homes( moved ), line )
+	assert.equal( line._built, true, 'as many values need no rebuild' )
+	assert.equal( line._computeNode, computeNode, 'and no new compute pipeline' )
+	assert.equal( line.baseBuffer.array[0], 1 )
+	assert.equal( line.baseBuffer.version, versions.base + 1 )
+	assert.ok( line.positionBuffer.array.every( value => value === 7 ), 'the curves spring to the new homes from where they are' )
+	assert.equal( line.positionBuffer.version, versions.position )
+
+	line.reset()
+	assert.deepEqual( Array.from( line.positionBuffer.array ), Array.from( moved ) )
+	assert.equal( line.positionBuffer.version, versions.position + 1 )
+
+	// Another number of curves is another storage.
+	line.homes( new Float32Array( HOMES.slice( 0, 9 ) ) )
+	assert.equal( line._built, false )
+	line.build()
+	assert.equal( line.positionBuffer.count, 3 )
+	assert.notEqual( line._computeNode, computeNode )
+	line.dispose()
+} )
+
+test( 'homes that cannot be used warn and leave the crown', () => {
+	const line = new MeshLineCompute( { curveCount: 2, pointsPerCurve: 3 } ).build()
+	const crown = Array.from( line.positionBuffer.array )
+
+	const badLength = captureWarnings( () => line.homes( new Float32Array( 10 ) ) )
+	assert.equal( badLength.length, 1 )
+	assert.match( badLength[0], /a multiple of 9 values, and got 10/ )
+	assert.deepEqual( Array.from( line.positionBuffer.array ), crown )
+
+	// pointsPerCurve() after homes() leaves homes of another size behind.
+	const stale = new MeshLineCompute( { pointsPerCurve: 3, homes: new Float32Array( HOMES ) } ).pointsPerCurve( 4 )
+	const mismatch = captureWarnings( () => stale.build().reset() )
+	assert.equal( mismatch.length, 1, 'warned once' )
+	assert.match( mismatch[0], /the generated crown is used/ )
+	assert.equal( stale.positionBuffer.count, 8 )
+
+	const clamped = new MeshLineCompute( { pointsPerCurve: 3, bounds: 2, homes: new Float32Array( HOMES ) } )
+	const reach = captureWarnings( () => clamped.build() )
+	assert.equal( reach.length, 1 )
+	assert.match( reach[0], /homes reach 3\.00 from the origin and bounds is 2/ )
+
+	const restored = new MeshLineCompute( { curveCount: 2, pointsPerCurve: 3, homes: new Float32Array( HOMES ) } ).build()
+	assert.equal( restored.homes( null ), restored )
+	assert.deepEqual( Array.from( restored.build().positionBuffer.array ), crown )
+	for ( const each of [line, stale, clamped, restored] ) each.dispose()
+} )
+
+test( 'pinRoots and forceFn reach the compute shader', () => {
+	const renderer = createRenderer( false )
+	const computeShader = line => {
+		const builder = renderer.backend.createNodeBuilder( null, renderer )
+		builder.compute = line._computeNode
+		return builder.build().computeShader
+	}
+	const PIN = /if \( \( \( object\.\w+ > 0\.5 \) && \( pointProgress <= 0\.0 \) \) \)/
+
+	const plain = new MeshLineCompute( { curveCount: 2, pointsPerCurve: 4 } ).build()
+	assert.equal( plain._uPinRoots.value, 0 )
+	assert.match( computeShader( plain ), PIN, 'the pin is a uniform: toggling it compiles nothing' )
+	assert.equal( plain.pinRoots()._uPinRoots.value, 1 )
+	assert.equal( plain.pinRoots( false )._uPinRoots.value, 0 )
+
+	// A Fn destructures its six arguments from one array.
+	const names = []
+	const spring = new MeshLineCompute( {
+		curveCount: 2,
+		pointsPerCurve: 4,
+		pinRoots: true,
+		forceFn: Fn( ( [force, position, velocity, home, progress, seed] ) => {
+			names.push( force.isNode, position.isNode, velocity.isNode, home.isNode, progress.isNode, seed.isNode )
+			return home.sub( position ).mul( 12.5 ).sub( velocity.mul( 0.25 ) ).add( vec3( 0, progress.mul( seed.x ), 0 ) )
+		} ),
+	} ).build()
+	assert.equal( spring._uPinRoots.value, 1 )
+	const springShader = computeShader( spring )
+	assert.deepEqual( names, [true, true, true, true, true, true] )
+	assert.match( springShader, /force = \(.*vec3<f32>\( 12\.5 \)/ )
+	assert.match( springShader, /pointProgress \* \w+\.value\[ instanceIndex \]\.x/ )
+
+	// A plain function takes them one by one, and may build on the built-in force.
+	const computeNode = plain._computeNode
+	assert.equal( plain.forceFn( force => force.mul( 3.25 ) ), plain )
+	assert.equal( plain._built, false, 'a new force is a new simulation' )
+	plain.build()
+	assert.notEqual( plain._computeNode, computeNode )
+	assert.match( computeShader( plain ), /force = \( force \* vec3<f32>\( 3\.25 \) \)/ )
+
+	plain.forceFn( null ).build()
+	assert.doesNotMatch( computeShader( plain ), /3\.25/ )
+	assert.equal( 'forceFn' in plain._options, false, 'the hook stays out of the render material' )
+	plain.dispose()
+	spring.dispose()
+} )
+
+test( 'collideFn moves points out in both passes, as velocity', () => {
+	const renderer = createRenderer( false )
+	const shaderOf = node => {
+		const builder = renderer.backend.createNodeBuilder( null, renderer )
+		builder.compute = node
+		return builder.build().computeShader
+	}
+
+	const plain = new MeshLineCompute( { curveCount: 2, pointsPerCurve: 4 } ).build()
+	assert.doesNotMatch( shaderOf( plain._computeNode ), /collidedPosition/ )
+	assert.doesNotMatch( shaderOf( plain._distanceComputeNode ), /constraintSegmentLength/ )
+
+	// A floor at y = 0.25: a Fn destructures its three arguments from one array.
+	const names = []
+	const computeNode = plain._computeNode
+	assert.equal( plain.collideFn( Fn( ( [position, home, progress] ) => {
+		names.push( position.isNode, home.isNode, progress.isNode )
+		return vec3( position.x, position.y.max( 0.25 ), position.z )
+	} ) ), plain )
+	assert.equal( plain._built, false, 'a new collision is a new simulation' )
+	plain.build()
+	assert.notEqual( plain._computeNode, computeNode )
+
+	// After the move: the position takes the collided point, and the velocity the move over the step.
+	const motion = shaderOf( plain._computeNode )
+	assert.match( motion, /collidedPosition = vec3<f32>\( \w+\.value\[ instanceIndex \]\.x, max\( \w+\.value\[ instanceIndex \]\.y, 0\.25 \)/ )
+	assert.match( motion, /\( collidedPosition - \w+\.value\[ instanceIndex \] \) \/ vec3<f32>\( object\.\w+ \)/ )
+	// The constraint moves the corrected point, and the arc length follows it.
+	const constraint = shaderOf( plain._distanceComputeNode )
+	assert.match( constraint, /constraintPoint = vec3<f32>\( constraintPoint\.x, max\( constraintPoint\.y, 0\.25 \), constraintPoint\.z \)/ )
+	assert.match( constraint, /constraintSegmentLength = length\( \( constraintPoint - distancePoint0 \) \)/ )
+	assert.match( constraint, /accumulatedDistance = \( accumulatedDistance \+ constraintSegmentLength \)/ )
+	assert.deepEqual( names, [true, true, true, true, true, true], 'once in each pass' )
+
+	plain.collideFn( null ).build()
+	assert.doesNotMatch( shaderOf( plain._computeNode ), /collidedPosition/ )
+	assert.equal( 'collideFn' in plain._options, false, 'the hook stays out of the render material' )
+	plain.dispose()
+} )
+
+test( 'forceFn skips built-in flow/mouse force when force is unused, fragment hooks keep zero vertex attributes, and compute warns on bad hooks or aliases', () => {
+	const renderer = createRenderer( false )
+	const shaderOf = node => {
+		const builder = renderer.backend.createNodeBuilder( null, renderer )
+		builder.compute = node
+		return builder.build().computeShader
+	}
+
+	// 1. Both a TSL Fn and a plain function ignoring `force` prune curl/sin/cos/mouseForce completely
+	const customFn = new MeshLineCompute( {
+		curveCount: 4,
+		pointsPerCurve: 8,
+		forceFn: Fn( ( [, position, , home, progress] ) => home.sub( position ).mul( 40 ).add( vec3( progress, 0, 0 ) ) ),
+		fragmentColorFn: ( color, lineUv ) => color.mul( lineUv.x ),
+	} ).build()
+	const customFnShader = shaderOf( customFn._computeNode )
+	assert.doesNotMatch( customFnShader, /\bcurl\b|\bmouseForce\b|\bsin\s*\(|\bcos\s*\(/ )
+	assert.deepEqual( Object.keys( customFn.geometry.attributes ), ['position'] )
+
+	const customPlain = new MeshLineCompute( {
+		curveCount: 4,
+		pointsPerCurve: 8,
+		forceFn: ( _force, position, _velocity, home ) => home.sub( position ).mul( 10 ),
+	} ).build()
+	const customPlainShader = shaderOf( customPlain._computeNode )
+	assert.doesNotMatch( customPlainShader, /\bcurl\b|\bmouseForce\b|\bsin\s*\(|\bcos\s*\(/ )
+
+	// 2. Non-destructured Fn on forceFn/collideFn warns clearly, and `count` alias suggests `curveCount`
+	const warnings = captureWarnings( () => {
+		new MeshLineCompute( {
+			curveCount: 2,
+			pointsPerCurve: 3,
+			count: 5,
+			forceFn: Fn( ( force, pos ) => force.add( pos ) ),
+			collideFn: Fn( ( pos, home ) => pos.add( home.mul( 0 ) ) ),
+		} ).build().dispose()
+	} )
+	assert.ok( warnings.some( w => /unknown option "count"/.test( w ) && /curveCount/.test( w ) ) )
+	assert.ok( warnings.some( w => /forceFn is Fn\(/.test( w ) ) )
+	assert.ok( warnings.some( w => /collideFn is Fn\(/.test( w ) ) )
+
+	customFn.dispose()
+	customPlain.dispose()
 } )

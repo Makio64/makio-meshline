@@ -1,6 +1,3 @@
-// A relative path: this module is also imported as is by the Node tests.
-import { replaceUrlSilently } from './silentUrl.js'
-
 export const pick = ( value, allowed ) => allowed.includes( value ) ? value : allowed[0]
 
 export const DEFAULT_SIMPLIFY = 99
@@ -47,16 +44,24 @@ export function readQuery() {
 	}
 }
 
+const replaceUrl = url => {
+	try {
+		window.history.replaceState( null, '', url )
+	} catch {
+		// Browsers refuse too many writes in a row: the next one tells the same state.
+	}
+}
+
 export function writeSimplify( simplify ) {
 	const url = new URL( window.location.href )
 	for ( const key of ['simplify', 'topology', 'cap'] ) url.searchParams.delete( key )
 	if ( simplify !== DEFAULT_SIMPLIFY ) url.searchParams.set( 'simplify', String( simplify ) )
-	replaceUrlSilently( url )
+	replaceUrl( url )
 }
 
 export function writeWireframe( enabled ) {
 	const url = new URL( window.location.href )
 	if ( enabled ) url.searchParams.set( 'wireframe', '1' )
 	else url.searchParams.delete( 'wireframe' )
-	replaceUrlSilently( url )
+	replaceUrl( url )
 }

@@ -12,7 +12,7 @@
 			@focusin="tell( true )"
 			@focusout="tell( false )"
 		>
-			<p class="CodeButton-about">{{ current.blurb }}</p>
+			<p ref="about" class="CodeButton-about">{{ current.blurb }}</p>
 			<div class="CodeButton-bar">
 				<a
 					v-if="prevDemo"
@@ -83,8 +83,28 @@ const browseTitle = index >= 0
 // The caption says what the demo shows: on arrival, then whenever the bar is hovered or focused.
 const INTRO_MS = 6000
 const telling = ref( true )
+const about = ref( null )
 let introTimer = 0
+let coverCheck = 0
 let hovering = false
+
+// On a phone a demo's own panel or dock often sits where the caption shows: the intro then
+// gives way to it. A layer as big as the screen (the canvas, the view) does not count.
+const isCovered = () => {
+	const box = about.value?.getBoundingClientRect()
+	if ( !box?.width ) return false
+	const screen = window.innerWidth * window.innerHeight
+	const isLayer = element => {
+		const rect = element.getBoundingClientRect()
+		return element.tagName === 'CANVAS' || rect.width * rect.height > screen * 0.8
+	}
+	const inset = 6
+	const points = [[box.left + inset, box.top + inset], [box.right - inset, box.top + inset], [box.left + box.width / 2, box.top + box.height / 2], [box.left + inset, box.bottom - inset], [box.right - inset, box.bottom - inset]]
+	return points.some( ( [x, y] ) => {
+		const top = document.elementFromPoint( x, y )
+		return !!top && !isLayer( top ) && !top.closest( '.CodeButton' )
+	} )
+}
 
 const tell = on => {
 	hovering = on
@@ -110,13 +130,21 @@ onMounted( () => {
 	keyboard.onDown.add( onKey )
 	introTimer = window.setTimeout( () => {
 		introTimer = 0
+		window.clearInterval( coverCheck )
 		if ( !hovering ) telling.value = false
 	}, INTRO_MS )
+	// The demo builds its UI while the intro runs, so look again until it ends.
+	coverCheck = window.setInterval( () => {
+		if ( hovering || !isCovered() ) return
+		window.clearInterval( coverCheck )
+		telling.value = false
+	}, 250 )
 } )
 
 onBeforeUnmount( () => {
 	keyboard.onDown.remove( onKey )
 	window.clearTimeout( introTimer )
+	window.clearInterval( coverCheck )
 } )
 </script>
 

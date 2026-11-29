@@ -7,8 +7,8 @@
  * shine. None of it is MeshLine API: the village hands these nodes to the material of its
  * surface ribbons.
  */
-import { abs, BRDF_Lambert, cameraPosition, cameraViewMatrix, color, diffuseColor, dot, exp, float, floor, Fn, fract, fwidth, interleavedGradientNoise, length, max, min, mix, normalView, output, positionLocal, positionViewDirection, positionWorld, pow, reference, screenCoordinate, sin, smoothstep, step, texture, time, uv, vec2, vec3, vec4 } from 'three/tsl'
-import { AdditiveBlending, LightingModel, MultiplyBlending } from 'three/webgpu'
+import { abs, BRDF_Lambert, cameraPosition, cameraViewMatrix, color, diffuseColor, dot, exp, float, floor, Fn, fract, fwidth, interleavedGradientNoise, length, max, min, mix, normalView, output, positionLocal, positionViewDirection, positionWorld, pow, reference, renderGroup, screenCoordinate, sin, smoothstep, step, texture, time, uniform, uv, vec2, vec3, vec4 } from 'three/tsl'
+import { AdditiveBlending, Color, LightingModel, MultiplyBlending, Vector4 } from 'three/webgpu'
 
 import { groundMist, gustOver, mistOver, SUN_DIRECTION, SUN_GLOW, WIND_DIRECTION } from '@/utils/ricefieldScenery'
 
@@ -54,14 +54,16 @@ const TURF = [0x35663A, 0x4F833A, 0x74A440, 0x9EBC4C, 0xC6CF62]
 
 // Aerial perspective: distance veils the village in the warm haze of the horizon, and the
 // haze is brightest toward the low sun.
-const toFragment = positionWorld.sub( cameraPosition )
-const distance = length( toFragment )
-const sunward = max( dot( toFragment.div( distance ), vec3( SUN_DIRECTION ) ), 0 )
-const hazeColor = mix( color( 0xE9A871 ), color( SUN_GLOW ), pow( sunward, 4 ) )
-const hazeAmount = exp( distance.mul( -0.0042 ) ).oneMinus().mul( pow( sunward, 2 ).mul( 0.24 ).add( 0.14 ) )
+const toFragment = positionWorld.sub( cameraPosition ).toConst()
+const distance = length( toFragment ).toConst()
+const viewDirection = toFragment.div( distance ).toConst()
+const sunward = max( dot( viewDirection, vec3( SUN_DIRECTION ) ), 0 ).toConst()
+const hazeColor = mix( color( 0xE9A871 ), color( SUN_GLOW ), pow( sunward, 4 ) ).toConst()
+const hazeAmount = exp( distance.mul( -0.0042 ) ).oneMinus().mul( pow( sunward, 2 ).mul( 0.24 ).add( 0.14 ) ).toConst()
+const mistAmount = mistOver( length( positionWorld.xz ) ).toConst()
 
 /** `rgb` seen through the evening haze, and through the mist that takes the far plain. */
-export const veil = rgb => mix( mix( rgb, hazeColor, hazeAmount ), groundMist( toFragment.div( distance ) ), mistOver( length( positionWorld.xz ) ) )
+export const veil = rgb => mix( mix( rgb, hazeColor, hazeAmount ), groundMist( viewDirection ), mistAmount )
 
 /**
  * The orbiting camera flies over the farmsteads on its own side of the paddies. What comes
@@ -70,7 +72,7 @@ export const veil = rgb => mix( mix( rgb, hazeColor, hazeAmount ), groundMist( t
  * samples of each pixel, and a little noise hides the steps from one sample to the next.
  * What stands low never fills the view: a lantern, a scarecrow or the foot of a wall stays whole.
  */
-const near = smoothstep( 12, 26, distance )
+const near = smoothstep( 12, 26, distance ).toConst()
 const faded = near.add( interleavedGradientNoise( screenCoordinate.xy ).sub( 0.5 ).mul( 0.25 ).mul( near.oneMinus().mul( 8 ).clamp() ) ).clamp()
 export const presence = faded.oneMinus().mul( smoothstep( 4.4, 7, positionWorld.y ) ).oneMinus()
 
@@ -102,15 +104,29 @@ class PaintedLight extends LightingModel {
 	}
 }
 
+const paintedLighting = new PaintedLight()
+const setupPaintedLighting = () => paintedLighting
+const veiledOutput = vec4( veil( output.rgb ), output.a )
+const shadowMapSizes = new WeakMap()
+
+function shadowMapSize( shadow ) {
+	let node = shadowMapSizes.get( shadow )
+	if ( !node ) {
+		node = reference( 'mapSize', 'vec2', shadow ).setGroup( renderGroup )
+		shadowMapSizes.set( shadow, node )
+	}
+	return node
+}
+
 /**
  * A filter for `shadow.filterNode`: soft shadows with no grain. The hardware blends the four
  * texels around a tap, so four taps two texels apart weigh sixteen texels evenly: a shadow
  * fades over four of them, and the brush of `paint` wobbles where its edge falls.
  */
 export const softShadow = paint => Fn( ( { depthTexture, shadowCoord, shadow } ) => {
-	const texel = vec2( 1 ).div( reference( 'mapSize', 'vec2', shadow ) )
+	const texel = vec2( 1 ).div( shadowMapSize( shadow ) ).toConst()
 	const wobble = texture( paint, positionWorld.xz.add( positionWorld.y ).div( 6 ) ).rg.sub( 0.5 ).mul( 2.6 )
-	const middle = shadowCoord.xy.add( wobble.mul( texel ) )
+	const middle = shadowCoord.xy.add( wobble.mul( texel ) ).toConst()
 	let lit = float( 0 )
 	for ( const x of [-1, 1] ) {
 		for ( const y of [-1, 1] ) {
@@ -125,7 +141,8 @@ export const softShadow = paint => Fn( ( { depthTexture, shadowCoord, shadow } )
  * painting. A look with `shade` or `glow` is laid over the picture instead: it multiplies
  * what is under it, or adds to it, by its alpha.
  */
-export function paint( material, { color: wash, emissive, normal, position, shade, glow } ) {
+export function paint( material, { color: wash, emissive, normal, position, shade, glow, userData } ) {
+	if ( userData ) Object.assign( material.userData, userData )
 	if ( shade || glow ) {
 		material.transparent = true
 		material.depthWrite = false
@@ -138,28 +155,39 @@ export function paint( material, { color: wash, emissive, normal, position, shad
 	if ( emissive ) material.emissiveNode = emissive
 	if ( normal ) material.normalNode = normal
 	if ( position ) material.positionNode = position
-	material.setupLightingModel = () => new PaintedLight()
+	material.setupLightingModel = setupPaintedLighting
 	material.alphaToCoverage = true
 	material.opacityNode = presence
-	material.outputNode = vec4( veil( output.rgb ), output.a )
+	material.outputNode = veiledOutput
 }
 
 /** 1 on the integer lines of `coord`, antialiased, and faded to its mean once thinner than a pixel. */
 function gridLine( coord, halfWidth ) {
-	const pixel = max( fwidth( coord ), 0.0001 )
-	const offset = abs( fract( coord.add( 0.5 ) ).sub( 0.5 ) )
+	const c = coord.toConst()
+	const pixel = max( fwidth( c ), 0.0001 ).toConst()
+	const offset = abs( fract( c.add( 0.5 ) ).sub( 0.5 ) )
 	const line = smoothstep( pixel.negate(), pixel, float( halfWidth ).sub( offset ) )
 	return mix( line, halfWidth * 2, smoothstep( 0.15, 0.45, pixel ) )
 }
 
 /** The color of `palette` at `at`, from 0 for its deepest tone to 1 for its lightest. Between two tones the paint is mixed. */
 function pick( palette, at ) {
+	const t = at.toConst()
 	const steps = palette.length - 1
-	return palette.slice( 1 ).reduce( ( mixed, tone, i ) => mix( mixed, color( tone ), smoothstep( i / steps, ( i + 1 ) / steps, at ) ), color( palette[0] ) )
+	return palette.slice( 1 ).reduce( ( mixed, tone, i ) => mix( mixed, color( tone ), smoothstep( i / steps, ( i + 1 ) / steps, t ) ), color( palette[0] ) )
+}
+
+function pickNodes( stops, at ) {
+	const t = at.toConst()
+	const steps = stops.length - 1
+	return stops.slice( 1 ).reduce( ( mixed, stop, i ) => mix( mixed, stop, smoothstep( i / steps, ( i + 1 ) / steps, t ) ), stops[0] )
 }
 
 /** `rgb` in a painted shade, cooler than a darker copy of itself. */
-const shaded = ( rgb, amount ) => mix( rgb, rgb.mul( vec3( 0.56, 0.56, 0.76 ) ), amount )
+const shaded = ( rgb, amount ) => {
+	const base = rgb.toConst()
+	return mix( base, base.mul( vec3( 0.56, 0.56, 0.76 ) ), amount )
+}
 
 /**
  * The look of each material: `color`, and optionally `emissive`, `normal` and `position`, or
@@ -168,21 +196,27 @@ const shaded = ( rgb, amount ) => mix( rgb, rgb.mul( vec3( 0.56, 0.56, 0.76 ) ),
  * edge of a roof course.
  */
 export function createVillageLooks( noise, textures ) {
-	const along = uv().x
-	const across = uv().y
-	const height = positionWorld.y
-	const ground = positionWorld.xz
-	const face = vec2( along, height )
+	const along = uv().x.toConst()
+	const across = uv().y.toConst()
+	const height = positionWorld.y.toConst()
+	const ground = positionWorld.xz.toConst()
+	const face = vec2( along, height ).toConst()
 	const broad = ( scale, offset = 0 ) => texture( noise, ground.mul( scale ).add( offset ) )
 	// The brush, laid twice over `coords`: once in strokes `far` world units long, which read
 	// from across the paddies, and once in strokes `near` units long, which read from the yard.
 	// r broad strokes laid every way, g long strokes along v, b the streaks of their bristles,
 	// a thin accents darker or lighter than one half.
-	const brushed = ( coords, far, near ) => ( { far: texture( textures.paint, coords.div( far ) ), near: texture( textures.paint, coords.div( near ).add( 0.37 ) ) } )
+	const brushed = ( coords, far, near ) => {
+		const c = coords.toConst()
+		return {
+			far: texture( textures.paint, c.div( far ) ).toConst(),
+			near: texture( textures.paint, c.div( near ).add( 0.37 ) ).toConst(),
+		}
+	}
 	// Long strokes, as for straw or the grain of a board: 0 to 1, about one half.
-	const drawn = strokes => strokes.far.g.mul( 0.5 ).add( strokes.near.g.mul( 0.34 ) ).add( strokes.far.r.mul( 0.16 ) )
+	const drawn = strokes => strokes.far.g.mul( 0.5 ).add( strokes.near.g.mul( 0.34 ) ).add( strokes.far.r.mul( 0.16 ) ).toConst()
 	// Broad strokes, as for plaster or earth.
-	const daubed = strokes => strokes.far.r.mul( 0.55 ).add( strokes.near.r.mul( 0.3 ) ).add( strokes.near.g.mul( 0.15 ) )
+	const daubed = strokes => strokes.far.r.mul( 0.55 ).add( strokes.near.r.mul( 0.3 ) ).add( strokes.near.g.mul( 0.15 ) ).toConst()
 	// The bristles leave a stroke streaked, and a few thin accents stand darker or lighter.
 	const streaked = ( rgb, strokes, amount = 0.16 ) => rgb.mul( strokes.near.b.sub( 0.75 ).mul( amount ).add( 1 ) )
 	const accented = ( rgb, strokes, dark, light, amount = 0.6 ) => {
@@ -190,17 +224,17 @@ export function createVillageLooks( noise, textures ) {
 		return mix( mix( rgb, color( dark ), smoothstep( 0.42, 0.22, accent ).mul( amount ) ), color( light ), smoothstep( 0.6, 0.82, accent ).mul( amount * 0.8 ) )
 	}
 	// From the foot of a wall, where the damp rises, up to where it is dry.
-	const rising = smoothstep( 0.5, 3.4, height )
-	const foot = smoothstep( 1.5, 0.45, height )
+	const rising = smoothstep( 0.5, 3.4, height ).toConst()
+	const foot = smoothstep( 1.5, 0.45, height ).toConst()
 
 	// Turf: the same paint wherever grass grows, so a path, a bank and a blade can all melt
 	// into it. Deep green in its hollows, sunny yellow-green on its rises, small pale flowers.
 	const turfStrokes = brushed( ground, 15, 4.6 )
 	const lush = broad( 0.012, 0.4 ).g.mul( 0.9 ).add( broad( 0.05, 0.7 ).r.mul( 0.3 ) ).sub( 0.32 )
-	const turfTone = lush.add( daubed( turfStrokes ).sub( 0.5 ).mul( 0.55 ) ).clamp()
-	const turf = accented( pick( TURF, turfTone ), turfStrokes, 0x30603A, 0xD6DA74, 0.4 )
+	const turfTone = lush.add( daubed( turfStrokes ).sub( 0.5 ).mul( 0.55 ) ).clamp().toConst()
+	const turf = accented( pick( TURF, turfTone ), turfStrokes, 0x30603A, 0xD6DA74, 0.4 ).toConst()
 	const flowers = smoothstep( 0.78, 0.92, texture( textures.paint, ground.div( 3.1 ) ).a ).mul( smoothstep( 0.5, 0.62, broad( 0.035, 0.2 ).b ) )
-	const lawn = mix( turf, color( 0xFFF3C4 ), flowers.mul( 0.9 ) )
+	const lawn = mix( turf, color( 0xFFF3C4 ), flowers.mul( 0.9 ) ).toConst()
 	// The bank of a mound darkens down to the water.
 	const meadow = mix( color( 0x234F38 ), lawn, smoothstep( -0.05, 0.42, height ) )
 
@@ -220,8 +254,8 @@ export function createVillageLooks( noise, textures ) {
 	// Thatch: strokes of straw down the slope, pale at the sunny ridge and browner down to
 	// the eaves, older and greyer from one farmstead to the next, with moss low on the roof.
 	const strawStrokes = brushed( face, vec2( 7.5, 9 ), vec2( 2.7, 3.6 ) )
-	const roofRise = smoothstep( 3.6, 13.5, height )
-	const strawTone = roofRise.mul( 0.4 ).add( 0.24 ).add( drawn( strawStrokes ).sub( 0.5 ).mul( 0.8 ) ).clamp()
+	const roofRise = smoothstep( 3.6, 13.5, height ).toConst()
+	const strawTone = roofRise.mul( 0.4 ).add( 0.24 ).add( drawn( strawStrokes ).sub( 0.5 ).mul( 0.8 ) ).clamp().toConst()
 	const age = smoothstep( 0.36, 0.7, broad( 0.0045, vec2( 0.13, 0.71 ) ).b ).mul( 0.8 )
 	const moss = smoothstep( 0.5, 0.74, broad( 0.05 ).r.mul( 0.55 ).add( strawStrokes.far.r.mul( 0.45 ) ) ).mul( roofRise.oneMinus() ).mul( 0.75 )
 	// Japanese thatch is combed smooth: only a darker line tells one course from the next
@@ -238,52 +272,94 @@ export function createVillageLooks( noise, textures ) {
 	const cutStrokes = brushed( vec2( across.mul( 0.9 ), along ), vec2( 2.4, 6 ), vec2( 0.9, 2.2 ) )
 	const thatchEdge = streaked( pick( CUT_STRAW, across.mul( 0.5 ).add( 0.2 ).add( drawn( cutStrokes ).sub( 0.5 ).mul( 0.7 ) ).clamp() ), cutStrokes, 0.2 )
 
-	// Walls, in broad strokes. Earthen plaster is warm and greener at the foot. Under the
-	// eaves every wall goes into a cool painted shade.
+	// Walls, in broad strokes. Earthen plaster and lime storehouse walls share one shader graph
+	// parameterized by per-batch palette and wash weights so Three compiles a single pipeline.
 	const wallStrokes = brushed( face, vec2( 9, 7 ), vec2( 3.1, 2.6 ) )
 	const wallTone = daubed( wallStrokes ).sub( 0.5 )
-	const eaveShade = smoothstep( 0.45, 1, across ).mul( 0.5 )
-	const plaster = shaded( mix( pick( CLAY, rising.mul( 0.4 ).add( 0.3 ).add( wallTone.mul( 0.7 ) ).clamp() ), color( 0x86904F ), foot.mul( 0.45 ) ), eaveShade )
-	// Lime plaster of a storehouse: almost white, with faint grey runs where rain leaves the roof.
+	const eaveShade = smoothstep( 0.45, 1, across ).mul( 0.5 ).toConst()
 	const runs = smoothstep( 0.45, 0.2, wallStrokes.near.a ).mul( smoothstep( 0.3, 1, across ) ).mul( 0.3 )
-	const white = shaded( mix( pick( LIME, rising.mul( 0.35 ).add( 0.42 ).add( wallTone.mul( 0.6 ) ).clamp() ), color( 0xA5AF82 ), foot.mul( 0.42 ) ), eaveShade.add( runs ) )
+	const wallC0 = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.wall.c0 )
+	const wallC1 = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.wall.c1 )
+	const wallC2 = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.wall.c2 )
+	const wallC3 = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.wall.c3 )
+	const wallFoot = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.wall.foot )
+	const wallParams = uniform( new Vector4() ).onObjectUpdate( ( { material } ) => material.userData.wall.params )
+	const wallRuns = uniform( 0 ).onObjectUpdate( ( { material } ) => material.userData.wall.runs )
+	const sharedWall = shaded(
+		mix(
+			pickNodes( [wallC0, wallC1, wallC2, wallC3], rising.mul( wallParams.x ).add( wallParams.y ).add( wallTone.mul( wallParams.z ) ).clamp() ),
+			wallFoot,
+			foot.mul( wallParams.w ),
+		),
+		eaveShade.add( runs.mul( wallRuns ) ),
+	)
+	const wallLook = ( palette, footHex, params, runsWeight ) => ( {
+		color: sharedWall,
+		userData: {
+			wall: {
+				c0: new Color( palette[0] ),
+				c1: new Color( palette[1] ),
+				c2: new Color( palette[2] ),
+				c3: new Color( palette[3] ),
+				foot: new Color( footHex ),
+				params: new Vector4( ...params ),
+				runs: runsWeight,
+			},
+		},
+	} )
 
 	// Boards: every board its own tone, the grain drawn down it, a thin dark seam between two.
+	// Timber, yakisugi (char) and veranda deck share one board shader graph.
 	const boardWidth = 0.3 * M
-	const boardTone = fract( sin( floor( along.div( boardWidth ) ).mul( 12.9898 ) ).mul( 43758.5453 ) )
-	const seams = gridLine( along.div( boardWidth ), 0.035 ).mul( -0.45 ).add( 1 )
+	const boardTone = fract( sin( floor( along.div( boardWidth ) ).mul( 12.9898 ) ).mul( 43758.5453 ) ).toConst()
+	const seams = gridLine( along.div( boardWidth ), 0.035 ).mul( -0.45 ).add( 1 ).toConst()
 	const grain = brushed( face, vec2( 3.4, 8 ), vec2( 1.2, 3.2 ) )
-	const boards = palette => streaked( pick( palette, boardTone.mul( 0.34 ).add( rising.mul( 0.2 ) ).add( 0.16 ).add( drawn( grain ).sub( 0.5 ).mul( 0.62 ) ).clamp() ), grain, 0.3 ).mul( seams )
-	const wood = shaded( boards( TIMBER ), eaveShade )
-	// Yakisugi: cedar boards charred black against rot.
-	const char = boards( CHARRED )
-	// The veranda is walked on in socks: its boards are pale and worn.
-	const deck = boards( WORN_BOARDS )
+	const boardAt = boardTone.mul( 0.34 ).add( rising.mul( 0.2 ) ).add( 0.16 ).add( drawn( grain ).sub( 0.5 ).mul( 0.62 ) ).clamp().toConst()
+	const timberBoards = streaked( pick( TIMBER, boardAt ), grain, 0.3 ).mul( seams )
+	const boardC0 = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.boards.c0 )
+	const boardC1 = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.boards.c1 )
+	const boardC2 = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.boards.c2 )
+	const boardC3 = uniform( new Color() ).onObjectUpdate( ( { material } ) => material.userData.boards.c3 )
+	const boardShade = uniform( 0 ).onObjectUpdate( ( { material } ) => material.userData.boards.shade )
+	const sharedBoards = shaded( streaked( pickNodes( [boardC0, boardC1, boardC2, boardC3], boardAt ), grain, 0.3 ).mul( seams ), eaveShade.mul( boardShade ) )
+	const boardLook = ( palette, shade ) => ( {
+		color: sharedBoards,
+		userData: {
+			boards: {
+				c0: new Color( palette[0] ),
+				c1: new Color( palette[1] ),
+				c2: new Color( palette[2] ),
+				c3: new Color( palette[3] ),
+				shade,
+			},
+		},
+	} )
 
-	// Shoji: two sliding panels per bay, each a board at the foot and paper above it in a
-	// lattice of thin bars, wider than they are tall. A lamp inside lights the paper unevenly,
-	// a little stronger low down, and it flickers.
+	// Shoji & windows: lit and unlit bays share one shader graph per lattice style via `userData.lit`.
 	const panel = 0.83 * M
-	const board = step( across, 0.17 )
-	const kumiko = max( max( gridLine( along.div( panel ), 0.04 ), gridLine( along.div( panel / 4 ), 0.06 ) ), gridLine( across.sub( 0.17 ).mul( 9 / 0.83 ), 0.07 ) )
-	const washi = pick( WASHI, across.mul( 0.3 ).add( 0.35 ).add( wallTone.mul( 0.6 ) ).clamp() )
-	const paper = mix( mix( washi, color( 0x3A281C ), kumiko ), boards( TIMBER ), board )
+	const board = step( across, 0.17 ).toConst()
+	const kumiko = max( max( gridLine( along.div( panel ), 0.04 ), gridLine( along.div( panel / 4 ), 0.06 ) ), gridLine( across.sub( 0.17 ).mul( 9 / 0.83 ), 0.07 ) ).toConst()
+	const washi = pick( WASHI, across.mul( 0.3 ).add( 0.35 ).add( wallTone.mul( 0.6 ) ).clamp() ).toConst()
+	const paper = mix( mix( washi, color( 0x3A281C ), kumiko ), timberBoards, board )
 	const flicker = sin( time.mul( 2.3 ).add( positionWorld.x.mul( 0.7 ) ) ).mul( 0.04 )
 		.add( sin( time.mul( 5.1 ).add( positionWorld.z ) ).mul( 0.03 ) )
 		.add( 1 )
+		.toConst()
 	const pool = texture( noise, vec2( along.mul( 0.11 ), 0.37 ) ).r.mul( 0.9 ).add( 0.55 )
-	const lamp = color( 0xFFA24A ).mul( flicker ).mul( pool ).mul( across.mul( -0.45 ).add( 1.15 ) ).mul( 1.5 )
-	const lamplight = lamp.mul( kumiko.oneMinus() ).mul( board.oneMinus() )
+	const lamp = color( 0xFFA24A ).mul( flicker ).mul( pool ).mul( across.mul( -0.45 ).add( 1.15 ) ).mul( 1.5 ).toConst()
+	const uBayLit = uniform( 0 ).onObjectUpdate( ( { material } ) => material.userData.lit ?? 0 )
+	const lamplight = lamp.mul( kumiko.oneMinus() ).mul( board.oneMinus() ).mul( uBayLit )
 	// A small window: the same lattice, without the board.
-	const bars = max( gridLine( along.div( panel / 4 ), 0.07 ), gridLine( across.mul( 4 ), 0.06 ) )
+	const bars = max( gridLine( along.div( panel / 4 ), 0.07 ), gridLine( across.mul( 4 ), 0.06 ) ).toConst()
 	const pane = mix( washi, color( 0x3A281C ), bars )
+	const windowLight = lamp.mul( bars.oneMinus() ).mul( uBayLit )
 	// Koshi-do: an entrance door of close-set vertical slats, the lamp showing between them.
-	const slats = gridLine( along.div( 0.075 * M ), 0.3 )
+	const slats = gridLine( along.div( 0.075 * M ), 0.3 ).toConst()
 	const door = mix( washi.mul( 0.55 ), color( 0x33241A ), slats )
 	// Noren: an indigo cloth in three panels over the entrance, with the white ring of a family crest.
 	const cloth = 1.5 * M
 	const slit = gridLine( along.div( cloth / 3 ), 0.012 ).mul( step( across, 0.7 ) )
-	const crest = length( vec2( along.sub( cloth / 2 ), across.sub( 0.5 ).mul( 0.8 * M ) ) )
+	const crest = length( vec2( along.sub( cloth / 2 ), across.sub( 0.5 ).mul( 0.8 * M ) ) ).toConst()
 	const ring = smoothstep( 0.17 * M, 0.2 * M, crest ).oneMinus().mul( smoothstep( 0.1 * M, 0.13 * M, crest ) )
 	const noren = mix( pick( INDIGO, across.mul( 0.5 ).add( 0.2 ).add( wallTone.mul( 0.5 ) ).clamp() ), color( 0xF6F1E4 ), ring ).mul( slit.mul( -0.75 ).add( 1 ) )
 
@@ -300,7 +376,7 @@ export function createVillageLooks( noise, textures ) {
 
 	// Cut stone, as of a lantern: one soft grey wash up its height, the same that runs up a
 	// stone carved in one line (see carved() in the village), under a few broad strokes.
-	const granite = pick( GRANITE, smoothstep( -0.9, 3.2, height ).add( daubed( brushed( face, 2.2, 0.8 ) ).sub( 0.5 ).mul( 0.14 ) ).clamp() )
+	const graniteTone = pick( GRANITE, smoothstep( -0.9, 3.2, height ).add( daubed( brushed( face, 2.2, 0.8 ) ).sub( 0.5 ).mul( 0.14 ) ).clamp() ).toConst()
 
 	// A yard of packed earth, worn pale where people walk. Its edges are brushed into the
 	// turf, so a path has no outline.
@@ -313,7 +389,8 @@ export function createVillageLooks( noise, textures ) {
 	// shade here. Lamplight spills from a lit facade in a pool that thins toward its ends:
 	// its ribbon tapers, and across it uv.y is one half along its middle.
 	const kept = near
-	const gathered = smoothstep( 1, 0.08, across ).mul( smoothstep( 1, 0.08, across ) ).mul( 0.62 ).mul( kept )
+	const shadeFalloff = smoothstep( 1, 0.08, across ).toConst()
+	const gathered = shadeFalloff.mul( shadeFalloff ).mul( 0.62 ).mul( kept ).toConst()
 	const contact = vec4( vec3( 0.5, 0.5, 0.72 ).mul( gathered ), gathered )
 	const spilled = pow( abs( across.sub( 0.5 ) ).mul( 2 ).oneMinus().clamp(), 1.6 ).mul( flicker ).mul( kept )
 	const lampPool = vec4( color( 0xFF9A40 ).mul( spilled ).mul( 0.34 ), 0 )
@@ -321,21 +398,21 @@ export function createVillageLooks( noise, textures ) {
 	return {
 		thatch: { color: thatch, emissive: color( SUN_GLOW ).mul( rim ).mul( 0.5 ) },
 		thatchEdge: { color: thatchEdge },
-		plaster: { color: plaster },
-		white: { color: white },
-		wood: { color: wood },
-		char: { color: char },
-		deck: { color: deck },
-		shoji: { color: paper, emissive: lamplight },
-		paper: { color: paper },
-		window: { color: pane, emissive: lamp.mul( bars.oneMinus() ) },
-		pane: { color: pane },
+		plaster: wallLook( CLAY, 0x86904F, [0.4, 0.3, 0.7, 0.45], 0 ),
+		white: wallLook( LIME, 0xA5AF82, [0.35, 0.42, 0.6, 0.42], 1 ),
+		wood: boardLook( TIMBER, 1 ),
+		char: boardLook( CHARRED, 0 ),
+		deck: boardLook( WORN_BOARDS, 0 ),
+		shoji: { color: paper, emissive: lamplight, userData: { lit: 1 } },
+		paper: { color: paper, emissive: lamplight, userData: { lit: 0 } },
+		window: { color: pane, emissive: windowLight, userData: { lit: 1 } },
+		pane: { color: pane, emissive: windowLight, userData: { lit: 0 } },
 		door: { color: door, emissive: lamp.mul( slats.oneMinus() ).mul( 0.55 ) },
 		noren: { color: noren },
 		shingles: { color: shingles },
 		stone: { color: stone },
 		// It keeps a part of its wash whatever the light, so its shaded faces stay soft.
-		granite: { color: granite.mul( 0.78 ), emissive: granite.mul( 0.34 ) },
+		granite: { color: graniteTone.mul( 0.78 ), emissive: graniteTone.mul( 0.34 ) },
 		earth: { color: earth },
 		grass: { color: meadow },
 		blade: { color: blade, normal: vec3( 0, 1, 0 ).transformDirection( cameraViewMatrix ), position: blown },

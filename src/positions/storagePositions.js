@@ -1,5 +1,11 @@
 import { clamp, float, floor, Fn, instanceIndex, mix, storage, uint } from 'three/tsl'
 
+const directSnapStorage = new WeakMap()
+
+export const getDirectSnapStorage = node => ( node != null && ( typeof node === 'function' || typeof node === 'object' ) )
+	? ( directSnapStorage.get( node ) ?? null )
+	: null
+
 /**
  * Build a `gpuPositionNode` that reads line points straight from a storage
  * buffer, so a compute pass or storage upload can move them without rebuilding
@@ -67,7 +73,7 @@ export function storagePositions( buffer, { pointsPerLine, head = null, toBuffer
 	const lastPoint = float( pointsPerLine - 1 )
 	const invLastPoint = float( 1 / ( pointsPerLine - 1 ) )
 
-	return Fn( ( [progress] ) => {
+	const fn = Fn( ( [progress] ) => {
 		// Progress may leave [0, 1] when the material samples previous/next past
 		// an end; clamping the pivot rather than progress extrapolates the end
 		// segment instead of collapsing onto the endpoint. When `closed` is set
@@ -116,6 +122,12 @@ export function storagePositions( buffer, { pointsPerLine, head = null, toBuffer
 
 		return fromSample
 	} )
+
+	if ( snap && ( closed === null || closed === false ) ) {
+		directSnapStorage.set( fn, { points, toPoints, morph, pointsPerLine, head, isPowerOfTwo, lengthMask } )
+	}
+
+	return fn
 }
 
 export default storagePositions

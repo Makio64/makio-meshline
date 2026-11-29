@@ -1,12 +1,12 @@
 ---
-description: "Reference MeshLineCompute, the experimental WebGPU storage-buffer curve engine for autonomous MeshLine ribbons."
+description: "Reference MeshLineCompute, the experimental WebGPU storage-buffer curve engine: autonomous ribbons, and fur or grass that springs back to its rest curves."
 ---
 
 # MeshLineCompute
 
 `MeshLineCompute` is an experimental WebGPU-only curve engine. It keeps curve point state in storage buffers, updates that state with TSL motion and arc-length compute passes, and renders the result through the same MeshLine ribbon material used by `MeshLine`.
 
-Use it when the curve itself is alive: autonomous trails, flow-field ribbons, mouse-driven energy lines, audio-reactive curves, or other effects where uploading CPU point arrays every frame would become the bottleneck.
+Use it when the curve itself is alive: autonomous trails, flow-field ribbons, mouse-driven energy lines, audio-reactive curves, fur and grass rooted on a surface, or other effects where uploading CPU point arrays every frame would become the bottleneck.
 
 ```js
 import { MeshLineCompute } from 'makio-meshline'
@@ -66,6 +66,10 @@ This first implementation intentionally avoids a custom material fork. The stora
 | `textureStrength` | `0` | Placeholder seeded force variation; it does not sample a texture yet |
 | `mode` | `'autonomous'` | `'autonomous'`, `'follow'`, `'field'`, or a numeric blend from `0` to `2` |
 | `stiffness` | `1` | Neighbour-spacing constraint: `1` keeps each curve an inextensible streamer led by its head, `0` lets points drift independently |
+| `homes` | `null` | Rest curves in place of the generated crown: x, y, z for the `pointsPerCurve` points of every curve, in one flat array. Sets the curve count |
+| `pinRoots` | `false` | Keeps the first point of every curve on its home |
+| `forceFn` | `null` | TSL hook over the force on every point: `( force, position, velocity, home, progress, seed ) => vec3` |
+| `collideFn` | `null` | TSL hook over where every point may be: `( position, home, progress ) => vec3`, its position moved out of a floor or a body |
 
 ## Runtime API
 
@@ -87,6 +91,35 @@ Most simulation setters update uniforms live. Changing `curveCount`, `pointsPerC
 
 After storage has been created, the `positionBuffer`, `velocityBuffer`, `baseBuffer`, `seedBuffer`, and `distanceBuffer` getters expose the owned `StorageBufferAttribute` instances for advanced integrations. `MeshLineCompute` owns their lifecycle; reacquire them after changing the curve or point count.
 
+## Your Own Curves and Forces
+
+By default `MeshLineCompute` generates a crown of curves and moves them with its built-in forces. For curves that grow from a surface (fur, grass, tentacles), give it the rest pose and the force yourself:
+
+```js
+import { MeshLineCompute } from 'makio-meshline'
+import { vec3 } from 'three/tsl'
+
+const STRANDS = 2000
+const POINTS = 8
+const homes = new Float32Array( STRANDS * POINTS * 3 ) // x, y, z per point, strand after strand
+// ... fill homes with the rest pose of every strand ...
+
+const grass = new MeshLineCompute( { pointsPerCurve: POINTS, bounds: 4, lineWidth: 0.03 } )
+	.homes( homes )
+	.pinRoots()
+	.forceFn( ( force, position, velocity, home, progress ) =>
+		home.sub( position ).mul( 40 ).add( vec3( progress.mul( 6 ), 0, 0 ) ) )
+	.collideFn( position => vec3( position.x, position.y.max( 0 ), position.z ) )
+```
+
+- `homes( positions )` takes one flat array with the `pointsPerCurve` points of every curve, so set `pointsPerCurve` first. The curve count follows the array. Each curve springs back to its home and keeps the spacing of its home's points. Keep the homes inside `bounds`, the box the points are clamped to. Called again with as many values, `homes()` only moves the rest pose: the curves spring to it from where they are, with no rebuild. `reset()` snaps them there, and `homes( null )` restores the crown.
+- `pinRoots()` puts the first point of every curve back on its home after each step. It is a uniform: toggling it compiles nothing.
+- `forceFn( fn )` runs in the compute pass, once per point per step. `force` is the built-in sum (home spring, flow, mouse): return it changed, or a force of your own. `home` is the point's rest position, `progress` runs from 0 at the root to 1 at the tip, and `seed` holds four numbers in 0..1: two per curve, one per point, and the curve's rank. `instanceIndex` is the point's index there, so the curve's is `instanceIndex / pointsPerCurve`. As with every hook, pass a plain function, or a `Fn` that destructures one array. Setting it on a built line compiles the simulation again and puts the curves back on their homes.
+- `collideFn( fn )` returns where a point may be: its position moved out of whatever it went into, a floor or a body, or unchanged. It runs after the point moves, and again as its curve is pulled back to length, so a strand bends on a floor rather than cross it. The move is folded into the velocity, as in position-based dynamics, and a pinned root stays on its home. A force cannot do this when the obstacle sweeps through the curves faster than the velocity cap (`bounds × 0.5` per second): a floor seen from a rolling body, say. Setting it on a built line compiles the simulation again.
+- **Homes that move.** On a body that moves, such as fur on a dancing skeleton, move the rest pose on the GPU. `baseBuffer` holds each point's home in xyz and its progress in w (`i / (pointsPerCurve - 1)`). A compute pass of yours that rewrites it before each `step()` carries every home with the body: `pinRoots()` plants the roots on the moving skin, and the force's `home` is the moved one. Rigid moves keep each curve's length. [Fur Dance](/examples/fur-dance) does this with one matrix per bone.
+
+The force is an acceleration: the step adds `force × delta` to the velocity, applies `damping`, and moves the point. The neighbour-spacing pass then restores each curve's length.
+
 Use `arcLengthNode( progress )` inside TSL hooks when an effect must stay distance-stable on animated curves:
 
 ```js
@@ -95,7 +128,6 @@ import { float, Fn, mod, smoothstep, uniform } from 'three/tsl'
 const dashSpacing = uniform( 1.5 )
 
 curves
-	.needsUV( false )
 	.fragmentAlphaFn( Fn( ( [alpha, , progress] ) => {
 		const cycle = mod( curves.arcLengthNode( progress ).div( dashSpacing ), 1 )
 		const dashIn = smoothstep( 0, 0.08, cycle )
@@ -108,7 +140,7 @@ curves
 ## Current Limits
 
 - It is experimental and WebGPU-only.
-- Curves keep their own spacing, but do not collide with each other or with scene geometry. Collision passes and exact compute picking are planned follow-ups.
+- Curves keep their own spacing, but do not collide with each other, and they do not see scene meshes: describe obstacles such as a floor or a body in `collideFn()`. Exact compute picking is a planned follow-up.
 - It inherits `MeshLine.raycast()`, but the CPU geometry is only an instanced progress template and cannot represent the GPU-updated curve shape. Use `MeshLinePicker` for rendered ID picking.
 
-See the [Compute Curves example](./examples/compute-curves.md) for a full scene with mouse interaction, arc-length pulses, per-curve colors, and glow.
+See the [Groom example](./examples/compute-curves.md) for a full scene: fur planted on a mascot with `homes()`, combed and blown through `forceFn()`, restyled by calling `homes()` again, and shaded per strand in `colorFn()`.

@@ -41,11 +41,13 @@ if ( typeof window !== 'undefined' ) {
 	else if ( pathname === '/sandbox' ) initialId = 'sandbox'
 	else if ( pathname.startsWith( '/examples/' ) ) initialId = pathname.slice( '/examples/'.length ).split( '/' )[0]
 	if ( initialId ) {
-		( resolveDemoMeta( initialId ) || resolveDemoMeta( 'basic' ) )?.load?.()?.catch( () => {} )
+		resolveDemoMeta( initialId )?.load?.()?.catch( () => {} )
 	}
 }
 
 const exampleViewPromise = import( '@/ExampleView' )
+// A first import or fetch that fails would leave the loader up for good: index.html reloads once, then says so.
+exampleViewPromise.catch( () => window.__bootFailed?.() )
 const ExampleView = markRaw( defineAsyncComponent( () => exampleViewPromise ) )
 const AsyncMenuFullscreen = markRaw( defineAsyncComponent( () => import( '@/components/ui/MenuFullscreen.vue' ) ) )
 
@@ -121,7 +123,12 @@ export default {
 		if ( window.top === window && ( document.modelContext || navigator.modelContext ) ) {
 			import( '@/webmcp/index.js' ).then( ( { setupWebMcp } ) => setupWebMcp() )
 		}
-		await ( translationsPromise ?? loadTranslations( '/translations/' + detectLang( ['en', 'fr'] ) + '.json' ) )
+		try {
+			await ( translationsPromise ?? loadTranslations( '/translations/' + detectLang( ['en', 'fr'] ) + '.json' ) )
+		} catch {
+			window.__bootFailed?.()
+			return
+		}
 		this.basicLoaded = true
 	},
 	components: {

@@ -1,10 +1,10 @@
-import './verletRopesRipple.styl'
+import './willowRipple.styl'
 
 import stage3d from '@/makio/three/stage3d'
 import { noUI, reducedMotion } from '@/makio/utils/detect'
 
 /** Returns `ripple( x, y )`, which pops a fading ring at a screen position. */
-export function createPluckRipples() {
+export function createTapRipples() {
 	if ( noUI ) return () => {}
 
 	const layer = stage3d.own( document.createElement( 'div' ) )
@@ -14,7 +14,7 @@ export function createPluckRipples() {
 		if ( reducedMotion.matches ) return
 
 		const ripple = document.createElement( 'div' )
-		ripple.className = 'VerletRopesPulse'
+		ripple.className = 'WillowRipple'
 		ripple.style.left = `${x}px`
 		ripple.style.top = `${y}px`
 		ripple.addEventListener( 'animationend', () => ripple.remove(), { once: true } )

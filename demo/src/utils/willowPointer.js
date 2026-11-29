@@ -1,13 +1,13 @@
-/** Turns the mouse into what the rope solvers read: a swept world-space ray, a fading brush velocity and plucks. */
+/** Turns the mouse into what the rope solvers read: a swept world-space ray, a fading stir of the air, and taps. */
 import { Plane, Raycaster, Vector2, Vector3 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
 import { onDown, onLeave, onMove, onUp } from '@/makio/utils/input/mouse'
-import { createPluckRipples } from '@/utils/verletRopesRipple'
+import { createTapRipples } from '@/utils/willowRipple'
 
-const POINTER_VELOCITY_DECAY = 9
-const POINTER_ENGAGE_DECAY = 5
-const MAX_POINTER_SPEED = 15
+const POINTER_VELOCITY_DECAY = 6
+const POINTER_ENGAGE_DECAY = 3
+const MAX_POINTER_SPEED = 18
 
 const _pointerNDC = new Vector2()
 const _pointerWorld = new Vector3()
@@ -18,9 +18,9 @@ const _raycaster = new Raycaster()
 
 export const coarsePointer = matchMedia( '(pointer: coarse)' )
 
-export class RopePointer {
-	rayOriginFrom = new Vector3( 0, 0, 18 )
-	rayOriginTarget = new Vector3( 0, 0, 18 )
+export class WindPointer {
+	rayOriginFrom = new Vector3( 0, 0, 20 )
+	rayOriginTarget = new Vector3( 0, 0, 20 )
 	rayDirFrom = new Vector3( 0, 0, -1 )
 	rayDirTarget = new Vector3( 0, 0, -1 )
 	lastPointerWorld = new Vector3()
@@ -28,12 +28,13 @@ export class RopePointer {
 	hasPointerPosition = false
 	downScreenPos = new Vector2()
 	pointerDragged = false
-	pluckRipple = createPluckRipples()
+	tapRipple = createTapRipples()
 
-	constructor( sim, control, hint ) {
+	/** `onTap( rayOrigin, rayDirection )` runs on a click or tap that was not an orbit drag. */
+	constructor( sim, control, onTap ) {
 		this.sim = sim
 		this.control = control
-		this.hint = hint
+		this.onTap = onTap
 		stage3d.listen( onMove, this.onPointerMove )
 		stage3d.listen( onDown, this.onPointerDown )
 		stage3d.listen( onUp, this.onPointerUp )
@@ -71,21 +72,20 @@ export class RopePointer {
 		this.rayDirTarget.copy( ray.direction )
 	}
 
-	pluck( mouseData ) {
+	tap( mouseData ) {
 		_pointerNDC.set( mouseData.normalizedX, -mouseData.normalizedY )
 		this.refreshPointerRay( false )
 
-		this.sim.pluckOrigin.value.copy( _pointerWorld )
-		this.sim.pluck.value = 1
-		this.pluckRipple( mouseData.x, mouseData.y )
-		this.hint.hide()
+		const { ray } = _raycaster
+		this.sim.shockOrigin.value.copy( ray.origin )
+		this.sim.shockDir.value.copy( ray.direction )
+		this.sim.shock.value = 1
+		this.tapRipple( mouseData.x, mouseData.y )
+		this.onTap( ray.origin, ray.direction )
 	}
 
 	onPointerMove = mouseData => {
-		if ( this.control.isDown && this.downScreenPos.distanceTo( mouseData ) > 6 ) {
-			this.pointerDragged = true
-			this.hint.hide()
-		}
+		if ( this.control.isDown && this.downScreenPos.distanceTo( mouseData ) > 6 ) this.pointerDragged = true
 		_pointerNDC.set( mouseData.normalizedX, -mouseData.normalizedY )
 		this.refreshPointerRay( true )
 	}
@@ -98,7 +98,7 @@ export class RopePointer {
 	}
 
 	onPointerUp = mouseData => {
-		if ( !this.pointerDragged ) this.pluck( mouseData )
+		if ( !this.pointerDragged ) this.tap( mouseData )
 		this.pointerDragged = false
 		if ( coarsePointer.matches ) this.onPointerLeave()
 	}
