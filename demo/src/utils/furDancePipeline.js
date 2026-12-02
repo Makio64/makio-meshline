@@ -1,7 +1,10 @@
 /**
  * What Fur Dance lays over its picture: ambient occlusion (GTAO), light bounced from one
  * surface onto another (SSGI), SVGF + ReLAX spatio-temporal denoising, motion blur,
- * Karis-prefiltered bloom, audio-reactive VJ grading and a vignette.
+ * Karis-prefiltered bloom, audio-reactive VJ grading and a vignette, and how its edges are
+ * smoothed: by the renderer's MSAA, or by TAAU, from three-advanced-techniques (MIT, in
+ * demo/src/vendor), which gathers jittered frames drawn at the picture's size (TAA) or at
+ * half of it (TAAU).
  *
  * The occlusion, bounce and motion blur read a second, plain drawing of the dancer: its fur
  * on a flat floor. It is drawn at half the size and without MSAA, since the effects gather
@@ -15,18 +18,28 @@
 import { temporalDenoise } from 'three/addons/tsl/display/DenoiseNode.js'
 import { ao } from 'three/addons/tsl/display/GTAONode.js'
 import { ssgi } from 'three/addons/tsl/display/SSGINode.js'
-import { cameraFar, cameraNear, cameraViewMatrix, clamp, context, dot, float, floor, Fn, getCurrentStack, If, interleavedGradientNoise, isBackgroundDepth, ivec2, length, luminance, max, mix, mrt, normalView, packNormalToRGB, pass, passTexture, perspectiveDepthToViewZ, rtt, sample, screenCoordinate, screenUV, select, setCurrentStack, smoothstep, texture, textureLoad, textureSize, uniform, unpackRGBToNormal, uv, vec2, vec3, vec4, velocity } from 'three/tsl'
+import { abs, cameraViewMatrix, clamp, context, dot, float, floor, Fn, getCurrentStack, If, interleavedGradientNoise, isBackgroundDepth, ivec2, length, luminance, max, min, mix, mrt, normalView, output, packNormalToRGB, pass, passTexture, perspectiveDepthToViewZ, rtt, sample, screenCoordinate, screenSize, screenUV, select, setCurrentStack, smoothstep, texture, textureLoad, textureSize, uniform, unpackRGBToNormal, uv, vec2, vec3, vec4, velocity } from 'three/tsl'
 import { CircleGeometry, ClampToEdgeWrapping, HalfFloatType, Layers, LinearFilter, Mesh, MeshBasicNodeMaterial, Node, NodeMaterial, NodeUpdateType, QuadMesh, RendererUtils, RenderPipeline, RenderTarget, RGBAFormat, RGFormat, UnsignedByteType, Vector2 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
 import { dither } from '@/utils/dither'
+import { syncUnjitteredProjection, taau } from '@/vendor/three-advanced-techniques/rendering/taau/TAAUNode.js'
 
 /** The layer of what the plain drawing shows: the fur and a floor made here. */
 export const STAND_IN_LAYER = 3
 
-const TAPS = 9 // the samples of the motion blur
+/** How the picture's edges are smoothed: the `aa` of `set()`. */
+export const AA_MODES = [
+	{ id: 'msaa', label: 'MSAA', title: 'Four samples a pixel: sharp edges, also in motion (A)' },
+	{ id: 'taa', label: 'TAA', title: 'Jittered frames gathered over time: the finest hair edges, a little softer in motion (A)' },
+	{ id: 'taau', label: 'TAAU', title: 'Drawn at half the size, then gathered over time to the full size: lighter to draw, softer (A)' },
+]
+
+const TAPS = 8 // the samples of the motion blur, besides the pixel's own
 const TILE = 8 // pixels: a moving thing blurs up to twice as far past its own outline
 const LONGEST = 0.05 // the longest blur, as a part of the picture
+const SOFT_DEPTH = 0.05 // how far apart two points are, as a part of their distance, for one to be fully in front
+const STALL = 0.1 // seconds: the longest frame the stage steps by, after a stall or on a return to the tab
 
 const BLOOM_MIPS = 5
 const LIGHT_SCALE = 0.25 // the occlusion and the bounce are gathered and denoised at a quarter of the picture
@@ -58,6 +71,10 @@ const rollHighlights = Fn( ( [col] ) => {
 // Packed velocity MRT: `.xy` holds full camera+object NDC velocity (`curNDC - prevNDC`) for
 // `temporalDenoise`, and `.zw` holds camera-free UV motion for artistic motion blur.
 const standInMotion = Fn( ( { material } ) => vec4( material.userData.ndcVelocity ?? velocity, material.userData.motion ?? vec2( 0 ) ) )()
+
+// What TAAU brings the last frames back by: NDC velocity, the coat's from its own points, since
+// three's `velocity` sees only the camera move lines whose points live in storage.
+const sceneVelocity = Fn( ( { material } ) => vec4( material.userData.ndcVelocity ?? velocity, 0, 1 ) )()
 
 // Of a few samples of `source`, `step` apart, the one that moved the farthest.
 const fastest = ( source, taps, step, channel = 'xy' ) => Fn( () => {
@@ -104,6 +121,14 @@ class KarisBloomNode extends Node {
 
 	getTextureNode() {
 		return this._textureNode
+	}
+
+	// Blooms another picture: its passes are built again, from the same shaders, on the next frame.
+	setInput( scenePass, inputNode ) {
+		if ( scenePass === this.scenePass ) return
+		this.scenePass = scenePass
+		this.inputNode = inputNode
+		this._built = false
 	}
 
 	setSize( width, height ) {
@@ -250,17 +275,19 @@ class KarisBloomNode extends Node {
 }
 
 /**
- * `floorRadius`: the plain floor's. `set( { ao, gi, blur, dof, bloom, vignette } )` turns each
- * on or off, and with all six off the scene renders straight, at no cost. `aoAmount`, `giAmount`,
- * `blurAmount`, `bloomAmount`, `bloomBoost`, `gamma`, `contrast`, `brightness`, `vignetteAmount`
- * and `resetHistory` are exposed. `canGI` is false on a device that cannot render the bounce's
- * texture format.
+ * `floorRadius`: the plain floor's. `set( { aa, ao, gi, blur, bloom, vignette, sound } )` picks how
+ * the edges are smoothed (an id of `AA_MODES`) and turns each effect on or off; with MSAA and every
+ * effect off the scene renders straight, at no cost. `update( delta )` runs once a frame, after the
+ * camera moved. `aoAmount`, `giAmount`, `blurAmount`, `bloomAmount`, `bloomBoost`, `gamma`,
+ * `contrast`, `brightness`, `vignetteAmount` and `resetHistory` are exposed. `canGI` is false on a
+ * device that cannot render the bounce's texture format.
  */
 export function createFurDancePipeline( { floorRadius } ) {
 	const { renderer, scene, camera } = stage3d
 	const renderPipeline = new RenderPipeline( renderer )
-	const scenePass = pass( scene, camera )
-	const picture = scenePass.getTextureNode( 'output' )
+	// The scene camera's range: over the whole picture, `cameraNear` and `cameraFar` are the quad's.
+	const sceneNear = uniform( camera.near ).onRenderUpdate( () => camera.near )
+	const sceneFar = uniform( camera.far ).onRenderUpdate( () => camera.far )
 
 	const standInFloor = new Mesh( new CircleGeometry( floorRadius, 48 ), new MeshBasicNodeMaterial() )
 	standInFloor.rotation.x = -Math.PI / 2
@@ -293,6 +320,35 @@ export function createFurDancePipeline( { floorRadius } ) {
 	// Rendered smaller, filtered there, and read back by the picture.
 	const smaller = ( node, scale, options ) => rtt( node, null, null, { resolutionScale: scale, depthBuffer: false, ...options } )
 
+	// The picture, drawn the first time a way of smoothing it is picked: `pass` renders it,
+	// `picture` is its smoothed colour, and `raw` the colour the bounce gathers.
+	const pictures = {}
+
+	// Four samples a pixel: the renderer's own antialiasing.
+	const drawMSAA = () => {
+		const scenePass = pass( scene, camera )
+		const picture = scenePass.getTextureNode( 'output' )
+		return { key: 'msaa', pass: scenePass, picture, raw: picture, nodes: [scenePass] }
+	}
+
+	// One sample a pixel, the camera jittered a little differently each frame, and the frames before
+	// brought back over it by how everything moved since. At the picture's size, or at half of it,
+	// which TAAU brings back to the full size.
+	const drawJittered = () => {
+		const jittered = pass( scene, camera, { samples: 0 } )
+		jittered.name = 'Fur Dance jittered'
+		jittered.setMRT( mrt( { output, velocity: sceneVelocity } ) )
+		const raw = jittered.getTextureNode( 'output' )
+		const smooth = taau( raw, jittered.getTextureNode( 'depth' ), jittered.getTextureNode( 'velocity' ), camera )
+		return { key: 'taa', pass: smooth, picture: smooth.getTextureNode(), raw, jittered, smooth, nodes: [smooth, jittered] }
+	}
+
+	const pictureFor = aa => {
+		const key = aa === 'msaa' ? 'msaa' : 'taa'
+		pictures[key] ??= key === 'msaa' ? drawMSAA() : drawJittered()
+		return pictures[key]
+	}
+
 	// Darker where the fur and the floor hide the sky: under the dancer, under its long hair, between its limbs.
 	// At a quarter of the size, like the bounce below: the denoiser brings both back to the picture.
 	const aoPass = ao( depth, sceneNormal, camera )
@@ -304,18 +360,23 @@ export function createFurDancePipeline( { floorRadius } ) {
 
 	// The colours nearby surfaces send each other: the coat onto the floor, the floor under the arms.
 	// Also provides horizon-bitfield AO (`getAONode()`) from the same pass when GI is enabled, saving
-	// an extra GTAO pass.
+	// an extra GTAO pass. It gathers the colours of the picture in use.
 	const canGI = !renderer.backend.isWebGPUBackend || renderer.hasFeature( 'rg11b10ufloat-renderable' )
-	const giPass = canGI ? ssgi( picture, depth, sceneNormal, camera ) : null
-	if ( giPass ) {
-		giPass.resolutionScale = LIGHT_SCALE
-		giPass.useTemporalFiltering = true
-		giPass.sliceCount.value = 2
-		giPass.stepCount.value = 8
-		giPass.radius.value = 3
-		giPass.thickness.value = 0.5
-		giPass.aoIntensity.value = 1.35
-		giPass.giIntensity.value = 16
+	let giPass = null
+	const bounceOf = from => {
+		if ( !giPass ) {
+			giPass = ssgi( from.raw, depth, sceneNormal, camera )
+			giPass.resolutionScale = LIGHT_SCALE
+			giPass.useTemporalFiltering = true
+			giPass.sliceCount.value = 2
+			giPass.stepCount.value = 8
+			giPass.radius.value = 3
+			giPass.thickness.value = 0.5
+			giPass.aoIntensity.value = 1.35
+			giPass.giIntensity.value = 16
+		}
+		giPass.beautyNode = from.raw
+		return giPass
 	}
 
 	const makeRawLight = ( withAO, withGI ) => Fn( () => {
@@ -404,12 +465,15 @@ export function createFurDancePipeline( { floorRadius } ) {
 	let lightKey = null
 	let wasDenoising = false
 
-	const ensureDenoiser = ( withAO, withGI ) => {
-		const key = `${withAO}:${withGI}`
+	// The bounce is gathered from the picture in use, so the denoiser built around it is made
+	// again when the picture changes; the occlusion alone reads the plain drawing only.
+	const ensureDenoiser = ( from, withAO, withGI ) => {
+		const key = withGI ? `${from.key}:${withAO}:gi` : 'ao'
 		if ( key === lightKey && denoiseNode !== null ) return denoiseNode
 		lightKey = key
 		denoiseNode?.dispose()
 		rawLight?.dispose()
+		if ( withGI ) bounceOf( from )
 		// Denoised at the size it was gathered at: the three passes of the denoiser at half the size
 		// cost four times as much, to sharpen what the picture then reads through a bilinear tap.
 		rawLight = rtt( makeRawNode( withAO, withGI ), null, null, { resolutionScale: LIGHT_SCALE, depthBuffer: false, type: HalfFloatType } )
@@ -437,15 +501,75 @@ export function createFurDancePipeline( { floorRadius } ) {
 	let lit = null
 	const around = [-1, 0, 1].flatMap( y => [-1, 0, 1].map( x => [x, y] ) )
 	const blurAmount = uniform( 0.6 )
+	const frameScale = uniform( 1 ) // a usual frame over this one, set by update()
+
+	// Half of a streak, as a part of the picture: how far `motion` goes this frame while the shutter
+	// is open, at most half the longest blur.
+	const halfStreak = motion => {
+		const reach = motion.mul( blurAmount.mul( frameScale ).mul( 0.5 ) ).toVar()
+		return reach.mul( float( LONGEST / 2 ).div( length( reach ).max( LONGEST / 2 ) ) )
+	}
+	// How much a streak `radius` pixels long covers a point `apart` pixels from where it starts:
+	// less and less to its end (cone), or all of it to its end (cylinder).
+	const cone = ( apart, radius ) => clamp( float( 1 ).sub( apart.div( radius ) ), 0, 1 )
+	const cylinder = ( apart, radius ) => float( 1 ).sub( smoothstep( radius.mul( 0.95 ), radius.mul( 1.05 ), apart ) )
+	// How far in front of `b` `a` is, both distances from the camera: 1 in front, 0 behind.
+	const inFront = ( a, b ) => clamp( float( 1 ).sub( a.sub( b ).div( min( a, b ).mul( SOFT_DEPTH ) ) ), 0, 1 )
+
+	// After McGuire et al., "A Reconstruction Filter for Plausible Motion Blur" (2012).
 	const smear = source => Fn( () => {
-		const reach = spread.sample( screenUV ).xy.mul( blurAmount ).toVar()
-		reach.mulAssign( float( LONGEST ).div( length( reach ).max( LONGEST ) ) )
-		// The samples start a little apart from one pixel to the next, so few of them do.
-		const start = interleavedGradientNoise( screenCoordinate.xy )
-		const sum = vec3( 0 ).toVar()
-		for ( let tap = 0; tap < TAPS; tap++ ) sum.addAssign( source.sample( screenUV.add( reach.mul( start.add( tap ).div( TAPS ).sub( 0.5 ) ) ) ).rgb )
-		return sum.div( TAPS )
+		const own = source.sample( screenUV ).rgb.toVar()
+		const out = own.toVar()
+		// The farthest anything near the pixel moves: under half a pixel, there is nothing to blur.
+		const reach = halfStreak( spread.sample( screenUV ).xy ).toVar()
+		const reachPixels = length( reach.mul( screenSize ) ).toVar()
+		If( reachPixels.greaterThan( 0.5 ), () => {
+			// The plain drawing, texel by texel: how far each point is, and how far it moved.
+			const size = vec2( textureSize( moved ) ).toConst()
+			const last = ivec2( size ).sub( 1 ).toConst()
+			const texelAt = at => clamp( ivec2( floor( at.mul( size ) ) ), ivec2( 0 ), last )
+			const distanceAt = texel => perspectiveDepthToViewZ( textureLoad( depth, texel ).r, sceneNear, sceneFar ).negate()
+			const streakAt = texel => length( halfStreak( textureLoad( moved, texel ).zw ).mul( screenSize ) ).max( 0.5 )
+			const here = texelAt( screenUV ).toConst()
+			const distance = distanceAt( here ).toConst()
+			const streak = streakAt( here ).toConst()
+			// The pixel's own colour counts for less, the longer its streak.
+			const weight = streak.reciprocal().toVar()
+			const sum = own.mul( weight ).toVar()
+			// The samples start a little apart from one pixel to the next, so few of them do.
+			const start = interleavedGradientNoise( screenCoordinate.xy ).sub( 0.5 ).toConst()
+			for ( let tap = 0; tap < TAPS; tap++ ) {
+				// Along the streak, from one end to the other.
+				const along = start.add( tap + 1 ).div( TAPS + 1 ).mul( 2 ).sub( 1 )
+				const at = screenUV.add( reach.mul( along ) )
+				const there = texelAt( at )
+				const distanceThere = distanceAt( there )
+				const streakThere = streakAt( there )
+				const apart = reachPixels.mul( abs( along ) )
+				// What moves in front blurs over the pixel, the pixel's own streak shows what is behind
+				// it, and two streaks blend where both reach.
+				const tapWeight = inFront( distanceThere, distance ).mul( cone( apart, streakThere ) )
+					.add( inFront( distance, distanceThere ).mul( cone( apart, streak ) ) )
+					.add( cylinder( apart, streakThere ).mul( cylinder( apart, streak ) ).mul( 2 ) )
+					.toVar()
+				weight.addAssign( tapWeight )
+				sum.addAssign( source.sample( at ).level( 0 ).rgb.mul( tapWeight ) )
+			}
+			out.assign( sum.div( weight ) )
+		} )
+		return out
 	} )()
+
+	// The length of a usual frame, in seconds: each frame moves it a little, and by half again at most.
+	let usualFrame = 1 / 60
+	const update = delta => {
+		usualFrame += ( Math.min( delta, usualFrame * 1.5 ) - usualFrame ) * 0.05
+		// A streak spans a usual frame's motion, whatever this frame's length: a longer one moved
+		// farther, and would streak farther. A frame as long as the stage allows blurs nothing.
+		frameScale.value = delta >= STALL ? 0 : Math.min( 4, usualFrame / delta )
+		// The materials TAAU compiled read the projection without its jitter, also once it is no longer in use.
+		if ( pictures.taa ) syncUnjitteredProjection( camera )
+	}
 
 	const aoAmount = uniform( 1 )
 	const giAmount = uniform( 1 )
@@ -456,9 +580,13 @@ export function createFurDancePipeline( { floorRadius } ) {
 	const brightness = uniform( 0 )
 	const vignetteAmount = uniform( 0.65 )
 
-	// Highlight bloom across bright fur tips, specular glints, and floor rings.
-	const bloomPass = new KarisBloomNode( scenePass, picture, 1.45, 0.6, 0.92, 0.12 )
-	const bloomTex = bloomPass.getTextureNode()
+	// Highlight bloom across bright fur tips, specular glints, and floor rings, of the picture in use.
+	let bloomPass = null
+	const bloomOf = from => {
+		bloomPass ??= new KarisBloomNode( from.pass, from.picture, 1.45, 0.6, 0.92, 0.12 )
+		bloomPass.setInput( from.pass, from.picture )
+		return bloomPass.getTextureNode()
+	}
 
 	// Audio-reactive gamma / contrast / brightness grade after Stained Glass's vjing.fs.
 	const vjGrade = Fn( ( [col] ) => {
@@ -466,24 +594,36 @@ export function createFurDancePipeline( { floorRadius } ) {
 		return max( vec3( 0 ), lifted.sub( 0.5 ).mul( contrast ).add( 0.5 ).add( brightness ) )
 	} )
 
-	const set = ( { ao: withAO, gi: withGI, blur: withBlur, bloom: withBloom, vignette: withVignette, sound: withSound = false } ) => {
+	let smoothing = null // the last `aa`
+	const set = ( { aa = 'msaa', ao: withAO, gi: withGI, blur: withBlur, bloom: withBloom, vignette: withVignette, sound: withSound = false } ) => {
 		withGI = withGI && canGI
+		if ( !AA_MODES.some( mode => mode.id === aa ) ) aa = 'msaa'
+		const from = pictureFor( aa )
+		if ( from.smooth ) {
+			from.jittered.setResolutionScale( aa === 'taau' ? 0.5 : 1 )
+			// About 8 jitter phases for each output pixel an input pixel covers, as TAAU advises.
+			from.smooth.jitterPhases = aa === 'taau' ? 32 : 8
+			if ( aa !== smoothing ) from.smooth.resetHistory()
+		}
+		smoothing = aa
+		const { picture } = from
 
 		let color = picture.rgb
 		if ( withAO || withGI ) {
-			const denoiser = ensureDenoiser( withAO, withGI )
+			const denoiser = ensureDenoiser( from, withAO, withGI )
 			if ( !wasDenoising ) denoiser.reset()
 			wasDenoising = true
 			const denoised = denoiser.getTextureNode()
 			const lightAt = denoised.sample( screenUV ).toVar()
-			const distance = perspectiveDepthToViewZ( depth.sample( screenUV ).r, cameraNear, cameraFar ).negate().toVar()
-			const valid = distance.lessThan( cameraFar.mul( 0.99 ) )
+			const distance = perspectiveDepthToViewZ( depth.sample( screenUV ).r, sceneNear, sceneFar ).negate().toVar()
+			const valid = distance.lessThan( sceneFar.mul( 0.99 ) )
 			if ( withAO ) {
 				const aoSample = withGI ? lightAt.a : lightAt.r
-				// Deep in the fur a little light always gets through, and far floor occlusion fades out.
+				// Deep in the fur a little light always gets through, and far floor occlusion fades out
+				// from 18 units away, past the dancer even when the camera is pulled all the way back.
 				const aoFactor = select(
 					valid,
-					mix( float( 1 ), aoSample.mul( 0.8 ).add( 0.2 ), smoothstep( 24, 14, distance ) ),
+					mix( float( 1 ), aoSample.mul( 0.8 ).add( 0.2 ), smoothstep( 28, 18, distance ) ),
 					float( 1 )
 				)
 				color = color.mul( mix( float( 1 ), aoFactor, aoAmount ) )
@@ -513,7 +653,7 @@ export function createFurDancePipeline( { floorRadius } ) {
 		}
 		color = rollHighlights( vjGrade( color ) )
 		if ( withBloom ) {
-			color = color.add( bloomTex.sample( screenUV ).rgb.mul( bloomAmount.add( bloomBoost ) ) )
+			color = color.add( bloomOf( from ).sample( screenUV ).rgb.mul( bloomAmount.add( bloomBoost ) ) )
 		}
 		if ( withVignette ) {
 			// From the middle of the picture, 0, to its corners, 1.
@@ -523,7 +663,7 @@ export function createFurDancePipeline( { floorRadius } ) {
 		// Single final 8-bit sRGB dither over the denoised, graded, bloomed output.
 		renderPipeline.outputNode = vec4( dither( color ), picture.a )
 		renderPipeline.needsUpdate = true
-		stage3d.renderPipeline = withAO || withGI || withBlur || withBloom || withVignette || withSound ? renderPipeline : null
+		stage3d.renderPipeline = aa !== 'msaa' || withAO || withGI || withBlur || withBloom || withVignette || withSound ? renderPipeline : null
 	}
 
 	return stage3d.own( {
@@ -537,15 +677,20 @@ export function createFurDancePipeline( { floorRadius } ) {
 		contrast,
 		brightness,
 		vignetteAmount,
-		resetHistory: () => denoiseNode?.reset(),
+		resetHistory: () => {
+			denoiseNode?.reset()
+			pictures.taa?.smooth.resetHistory()
+		},
 		set,
+		update,
 		dispose() {
 			if ( stage3d.renderPipeline === renderPipeline ) stage3d.renderPipeline = null
 			renderPipeline.dispose()
 			standInFloor.removeFromParent()
 			standInFloor.geometry.dispose()
 			standInFloor.material.dispose()
-			for ( const node of [lit, spread, tiles, denoiseNode, rawLight, bloomPass, giPass, aoPass, standIn, scenePass] ) node?.dispose()
+			const drawn = Object.values( pictures ).flatMap( from => from.nodes )
+			for ( const node of [lit, spread, tiles, denoiseNode, rawLight, bloomPass, giPass, aoPass, standIn, ...drawn] ) node?.dispose()
 		},
 	} )
 }

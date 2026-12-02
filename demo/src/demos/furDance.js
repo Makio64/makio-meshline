@@ -4,10 +4,10 @@
  * street dances motion captured from real dancers (AIST++), one after another, each in its own
  * colours. Click for a gust of wind. Clip films it like a music video; Sound listens to the
  * microphone, or to a song dropped on the page: every hit of the music shivers the fur, the
- * strong ones cut the camera and send a ring of light across the floor, and the busier the
- * music, the faster the dance. The panel paints the coat's gradient, hides the body under the
- * fur, and sets the light (ambient occlusion, bounced light and soft shadows) and the lens
- * (motion blur, vignette).
+ * strong ones cut the camera and send a ring of light across the floor. The panel paints the
+ * coat's gradient, hides the body under the fur, and sets the light (ambient occlusion,
+ * bounced light and soft shadows), the lens (motion blur, vignette) and how the edges are
+ * smoothed (MSAA, TAA or TAAU, A).
  * Demonstrates: MeshLineCompute on a moving body. homes() plants the strands in the rest pose;
  * each frame one compute pass moves that rest pose with the bones by writing the line's
  * baseBuffer, so pinRoots() keeps every root on the skin as it dances and forceFn() swings
@@ -15,11 +15,11 @@
  * The dancer and its fur are made in utils/furDancer.js, its dances played in
  * utils/furDanceMoves.js, its colours in utils/furDanceLooks.js, the studio's wall and how it
  * passes from one dance's layout to the next (T) in utils/furDanceStudio.js, its occlusion,
- * bounced light, motion blur and vignette in utils/furDancePipeline.js. The music's hits are
- * felt in utils/beatListener.js and shown by utils/beatDebug.js.
+ * bounced light, motion blur, vignette and anti-aliasing in utils/furDancePipeline.js. The
+ * music's hits are felt in utils/beatListener.js and shown by utils/beatDebug.js.
  */
 import { MeshLine, MeshLineCompute, storagePositions } from 'makio-meshline'
-import { abs, cameraProjectionMatrix, cameraViewMatrix, clamp, cos, dot, float, floor, Fn, fwidth, HALF_PI, If, instanceIndex, inverseSqrt, length, Loop, max, min, mix, positionWorld, select, sin, smoothstep, storage, uint, uniform, uv, varyingProperty, vec2, vec3, vec4 } from 'three/tsl'
+import { abs, cameraViewMatrix, clamp, cos, dot, float, floor, Fn, fwidth, HALF_PI, If, instanceIndex, inverseSqrt, length, Loop, max, min, mix, positionWorld, select, sin, smoothstep, storage, uint, uniform, uv, varyingProperty, vec2, vec3, vec4 } from 'three/tsl'
 import { CircleGeometry, DirectionalLight, Group, Matrix4, Mesh, MeshBasicNodeMaterial, ShadowNodeMaterial, StorageBufferAttribute, Vector2, Vector3, VSMShadowMap } from 'three/webgpu'
 import { markRaw, reactive } from 'vue'
 
@@ -37,7 +37,7 @@ import { WebGPURequiredError } from '@/utils/demoFailure'
 import { createDemoHint } from '@/utils/demoHint'
 import { coatColor, fadeToPalette, paletteOf, paletteUniforms } from '@/utils/furDanceLooks'
 import { loadMove, MOVES } from '@/utils/furDanceMoves'
-import { createFurDancePipeline, STAND_IN_LAYER } from '@/utils/furDancePipeline'
+import { AA_MODES, createFurDancePipeline, STAND_IN_LAYER } from '@/utils/furDancePipeline'
 import { createDancer, plantFur } from '@/utils/furDancer'
 import { StudioWall, WALL_TRANSITIONS } from '@/utils/furDanceStudio'
 import { createMirrorFloor } from '@/utils/mirrorFloor'
@@ -57,6 +57,8 @@ const RING_TIME = 0.5 // seconds a ring takes to run out, when a hit of the musi
 const KEY = new Vector3( -0.55, 0.75, 0.6 ).normalize()
 const RIM = new Vector3( 0.55, 0.3, -0.78 ).normalize()
 const FOV = 30
+// `?aa=taa` or `?aa=taau` opens the demo with that anti-aliasing.
+const AA = new URLSearchParams( globalThis.location?.search ).get( 'aa' )
 
 const SOUND_DEFAULTS = {
 	volumeGain: 1,
@@ -282,9 +284,10 @@ const furColor = ( look, fur ) => Fn( ( [, progress] ) => {
 	const away = here.sub( points.element( first ).sub( normal.mul( 0.2 ) ) ).normalize().toVar()
 	const facing = away.sub( tangent.mul( dot( away, tangent ).mul( 0.85 ) ) ).normalize()
 	furFacing.assign( cameraViewMatrix.mul( vec4( facing, 0 ) ).xyz )
-	// Where the point was a frame ago: camera-free motion for blur, and camera-included NDC velocity for denoise.
+	// Where the point was a frame ago: camera-free motion for blur, and camera-included NDC velocity
+	// for denoise, both measured without TAAU's jitter, which only the render adds to the camera.
 	const beforePos = vec4( fur.before.element( first.add( index ) ), 1 ).toVar()
-	const toClip = cameraProjectionMatrix.mul( cameraViewMatrix )
+	const toClip = look.viewProj
 	const now = toClip.mul( vec4( here, 1 ) ).toVar()
 	const nowNDC = now.xy.div( now.w ).toVar()
 	const then = toClip.mul( beforePos ).toVar()
@@ -317,14 +320,17 @@ const furColor = ( look, fur ) => Fn( ( [, progress] ) => {
 // Interpolated tangent and view-to-point vector (+ diffuse tone in w) for the smooth coat.
 const vCoatTangent = varyingProperty( 'vec3', 'vCoatTangent' )
 const vCoatView = varyingProperty( 'vec4', 'vCoatView' )
+// The coat's NDC velocity, which TAAU brings the last frames back by.
+const vCoatVelocity = varyingProperty( 'vec2', 'vCoatVelocity' )
 
-/** Expands simulated strands into smooth Catmull-Rom curves once per frame. */
+/** Expands simulated strands into smooth Catmull-Rom curves once per frame, keeping the last frame's. */
 const coatPass = fur => Fn( () => {
 	const idx = instanceIndex.toUint()
 	const pointIdx = idx.mod( uint( COAT_POINTS ) )
 	const strand = idx.div( uint( COAT_POINTS ) )
 	const progress = pointIdx.toFloat().div( COAT_POINTS - 1 )
 	const center = sampleSpline( fur.points(), strand.mul( uint( POINTS ) ), progress )
+	fur.coatBeforeWrite.element( instanceIndex ).assign( fur.coatWrite.element( instanceIndex ) )
 	fur.coatWrite.element( instanceIndex ).assign( vec3( center.x, center.y.max( FLOOR ), center.z ) )
 } )().compute( fur.count * COAT_POINTS )
 
@@ -354,6 +360,9 @@ const coatColorFn = ( look, fur ) => Fn( ( [, progress] ) => {
 
 	vCoatTangent.assign( tangent )
 	vCoatView.assign( vec4( viewVec, tone ) )
+	const now = look.viewProj.mul( vec4( here, 1 ) ).toVar()
+	const then = look.prevViewProj.mul( vec4( mix( here, fur.coatBefore.element( hairBase.add( pIdx ) ), look.moving ), 1 ) ).toVar()
+	vCoatVelocity.assign( now.xy.div( now.w ).sub( then.xy.div( then.w ) ) )
 
 	const depth = smoothstep( 0, 0.75, progress ).toVar()
 	const shelter = mix( 0.55, 1, smoothstep( -0.9, 0.25, normal.y ) )
@@ -423,7 +432,8 @@ const createLook = palette => ( {
 	ringGain: uniform( 1 ),
 	center: uniform( new Vector2() ), // under the dancer
 	view: uniform( new Vector3( 0, 2, 10 ) ),
-	prevViewProj: uniform( new Matrix4() ),
+	viewProj: uniform( new Matrix4() ), // the camera's projection × view, without TAAU's jitter
+	prevViewProj: uniform( new Matrix4() ), // the same, a frame ago
 	moving: uniform( 1 ), // 1 while dancing/settling, 0 on pause so denoiser tracks pure camera motion
 	shadows: uniform( 1 ), // how much the body shades its own fur
 	softness: uniform( 0.3 ), // how wide the key light is, in radians: the softer its shadows
@@ -440,6 +450,7 @@ export default class FurDanceExample {
 	moves = MOVES
 	soundDefaults = SOUND_DEFAULTS
 	walls = WALL_TRANSITIONS
+	antialiasModes = AA_MODES
 	palette = paletteOf( MOVES[0].id ) // the colours the look fades to
 	look = createLook( this.palette )
 	loaded = new Map() // the dances downloaded so far
@@ -460,6 +471,7 @@ export default class FurDanceExample {
 		bloomAmount: 0.65,
 		vignette: true,
 		vignetteAmount: 0.65,
+		aa: AA_MODES.some( mode => mode.id === AA ) ? AA : 'msaa', // how the edges are smoothed
 		length: 1, // scale for every hair
 		faceLength: 1, // scale for the hair on the head and face
 		blur: false,
@@ -497,7 +509,7 @@ export default class FurDanceExample {
 	shotFor = SOUND_DEFAULTS.camHold // seconds the camera's shot lasts at least, before a strong hit may cut it
 	center = new Vector3()
 	focus = new Vector3() // the dancer's middle, which the wall's transitions start behind
-	currentViewProj = new Matrix4()
+	currentViewProj = this.look.viewProj.value
 	cameraCutPending = false
 
 	async init() {
@@ -509,7 +521,8 @@ export default class FurDanceExample {
 		stage3d.own( () => stage3d.camera.layers.disable( VIEW_ONLY ) )
 		// The first dance downloads while the stage is set, the others while it dances.
 		const first = this.loadMove( MOVES[0].id )
-		this.control = stage3d.orbit( this.fitRadius(), { target: [0, 1.5, 0], phi: 1.38, minRadius: 2.6, maxRadius: 16, minPhi: 0.6, maxPhi: 1.62, autoRotate: 0.00004 } )
+		// The camera stays above the floor, a little below Clip's lowest shot, so pausing one never moves it.
+		this.control = stage3d.orbit( this.fitRadius(), { target: [0, 1.5, 0], phi: 1.38, minRadius: 2.6, maxRadius: 16, minPhi: 0.6, maxPhi: 1.62, minHeight: 0.25, autoRotate: 0.00004 } )
 		stage3d.scene.backgroundNode = this.look.wallA
 
 		this.dancer = createDancer( { onEnd: this.onDanceEnd } )
@@ -540,6 +553,7 @@ export default class FurDanceExample {
 			{ id: 'sound', label: 'Sound', key: 'm', pressed: false, title: 'Dance to the microphone (M), or drop a song on the page', onClick: this.toggleSound },
 		], { accent: this.accent(), label: 'Fur Dance' } )
 		MOVES.forEach( ( { id }, index ) => onShortcut( String( index + 1 ), () => this.setMove( id ) ) )
+		onShortcut( 'a', this.nextAntialias )
 		onShortcut( 'b', () => this.setEffect( 'blur', !this.params.blur ) )
 		onShortcut( 'd', () => this.debug.toggle() )
 		onShortcut( 't', this.nextWall )
@@ -639,6 +653,7 @@ export default class FurDanceExample {
 			shade: new StorageBufferAttribute( new Float32Array( count * 2 ).fill( 1 ), 2 ), // the key light at each root and tip
 			before: new StorageBufferAttribute( count * POINTS, 3 ), // where each point was a frame ago
 			coat: new StorageBufferAttribute( count * COAT_POINTS, 3 ), // expanded smooth Catmull-Rom curves
+			coatBefore: new StorageBufferAttribute( count * COAT_POINTS, 3 ), // where each point of the coat was a frame ago
 		}
 		let pointsNode = null
 		const fur = {
@@ -657,6 +672,8 @@ export default class FurDanceExample {
 			beforeWrite: storage( buffers.before, 'vec3', count * POINTS ),
 			coatPoints: storage( buffers.coat, 'vec3', count * COAT_POINTS ).toReadOnly(),
 			coatWrite: storage( buffers.coat, 'vec3', count * COAT_POINTS ),
+			coatBefore: storage( buffers.coatBefore, 'vec3', count * COAT_POINTS ).toReadOnly(),
+			coatBeforeWrite: storage( buffers.coatBefore, 'vec3', count * COAT_POINTS ),
 			points: () => ( pointsNode ??= storage( fur.line.positionBuffer, 'vec3', count * POINTS ).toReadOnly() ),
 		}
 		this.fur = fur
@@ -707,6 +724,7 @@ export default class FurDanceExample {
 			.needsUV( false )
 			.autoResize()
 			.build()
+		fur.coat.material.userData.ndcVelocity = vCoatVelocity
 		fur.coat.layers.set( VIEW_ONLY )
 
 		// One-shot sync for init, pause/unpause transitions, and settling; active frames record inside skinPass.
@@ -825,19 +843,29 @@ export default class FurDanceExample {
 
 	/** Turns the occlusion (`ao`), the bounced light (`gi`), the `shadows`, the `bloom`, the `vignette` or the motion `blur` on or off. */
 	setEffect = ( key, on ) => {
-		const was = this.params[key]
 		this.params[key] = on
 		if ( key === 'shadows' ) {
 			this.look.shadows.value = on ? 1 : 0
 			this.shadow.visible = on
 			return
 		}
-		if ( ( key === 'ao' || key === 'gi' ) && on && !was ) {
-			this.pipeline?.resetHistory?.()
-		}
+		// The pipeline starts the occlusion's and the bounce's denoiser afresh when it turns them on.
 		this.pipeline.set( { ...this.params, sound: this.listener?.source != null } )
 		// The occlusion grounds the feet themselves; without it, a soft dark spot stays under the hips.
 		this.contact.visible = !this.params.ao
+	}
+
+	/** How the picture's edges are smoothed: an id of `antialiasModes`. */
+	setAntialias = id => {
+		if ( !AA_MODES.some( mode => mode.id === id ) ) return
+		this.params.aa = id
+		this.pipeline.set( { ...this.params, sound: this.listener?.source != null } )
+	}
+
+	/** The next way of smoothing the edges (A). */
+	nextAntialias = () => {
+		const index = AA_MODES.findIndex( mode => mode.id === this.params.aa )
+		this.setAntialias( AA_MODES[( index + 1 ) % AA_MODES.length].id )
 	}
 
 	/** How strong the occlusion (`aoAmount`), the bounced light (`giAmount`), the `bloom` (`bloomAmount`) or the `vignette` (`vignetteAmount`) is, how soft the shadows (`softness`), or how long the blur (`blurAmount`). */
@@ -1185,5 +1213,6 @@ export default class FurDanceExample {
 			this.look.prevViewProj.value.copy( this.currentViewProj )
 			this.updateViewProj( false )
 		}
+		this.pipeline.update( delta )
 	}
 }

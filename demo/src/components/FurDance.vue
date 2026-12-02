@@ -157,6 +157,24 @@
 				</div>
 			</section>
 
+			<section class="FurPanel__group" aria-label="Anti-aliasing">
+				<h2>Anti-aliasing</h2>
+				<div class="FurPanel__modes" role="group" aria-label="How the picture's edges are smoothed">
+					<button
+						v-for="mode in api.antialiasModes"
+						:key="mode.id"
+						type="button"
+						class="FurPanel__move"
+						:data-control-id="`aa-${mode.id}`"
+						:aria-pressed="String( params.aa === mode.id )"
+						:title="mode.title"
+						@click="api.setAntialias( mode.id )"
+					>
+						{{ mode.label }}
+					</button>
+				</div>
+			</section>
+
 			<p class="FurPanel__credit">
 				Dances motion captured by <a href="https://google.github.io/aistplusplus_dataset/" target="_blank" rel="noopener">AIST++</a> · CC BY 4.0
 			</p>
@@ -594,14 +612,17 @@ $font = 'Inter', system-ui, -apple-system, sans-serif
 		&:disabled
 			opacity .3
 
-	// The wall's transitions, then a step to its next layout.
-	&__walls
+	// The wall's transitions, then a step to its next layout; the ways to smooth the edges.
+	&__walls, &__modes
 		display grid
 		grid-template-columns repeat(3, minmax(0, 1fr)) 30px
 		gap 3px
 		margin-bottom 4px
 		.FurPanel__move::after
 			display none
+
+	&__modes
+		grid-template-columns repeat(3, minmax(0, 1fr))
 
 	&__next
 		display grid

@@ -70,6 +70,8 @@ export default class OrbitControl {
 		this.isThetaRestricted = false
 		this.minPhi = 0.7
 		this.maxPhi = Math.PI * 0.8
+		// The lowest the camera goes, in world units: nearer in, it stops swinging down sooner.
+		this.minHeight = -Infinity
 		this.minTheta = -1.7
 		this.maxTheta = 1.7
 
@@ -163,6 +165,10 @@ export default class OrbitControl {
 
 		if ( this.isPhiRestricted )
 			phi = clamp( phi, this.minPhi, this.maxPhi )
+
+		const lowest = ( this.minHeight - this.cameraOffset.y - this.panOffset.y - this.offset.y ) / this._radius
+		if ( lowest > -1 )
+			phi = Math.min( phi, Math.acos( Math.min( 1, lowest ) ) )
 
 		this.camera.position.set(
 			this.cameraOffset.x + this._radius * Math.sin( phi ) * Math.cos( theta ),

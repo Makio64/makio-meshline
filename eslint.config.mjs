@@ -6,7 +6,7 @@ import unusedImports from 'eslint-plugin-unused-imports'
 
 import autoImportGlobals from './demo/.eslintrc-auto-import.json' with { type: 'json' }
 
-const ignores = ['**/node_modules/**', '**/dist/**', '**/out/**', 'docs/.vitepress/dist/**']
+const ignores = ['**/node_modules/**', '**/dist/**', '**/out/**', 'docs/.vitepress/dist/**', 'demo/src/vendor/**']
 
 const plugins = {
 	'@stylistic': stylistic,
