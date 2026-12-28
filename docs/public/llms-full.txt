@@ -123,7 +123,7 @@ They are also importable without the classes from `'makio-meshline/positions'`.
 | `receiveShadow` / `.setReceiveShadow( on )` | boolean | `false` | |
 | `wireframe` / `.wireframe( on )` | boolean | `false` | |
 | `surface` / `.surface( options )` | object, `true` or `false` | `false` | the world-space lit profile (section 5.1) |
-| `dynamic` / `.dynamic( value )` | `true` or `'storage'` | `false` | per-frame `setPositions()`; `'storage'` also keeps the points in a WebGPU storage buffer, for open lines of `Float32Array`s of one length without gradient, dashes, textures, vertex colors, `widthCallback`, hooks or instances (others, and WebGL2, behave as `true`) |
+| `dynamic` / `.dynamic( value )` | `true` or `'storage'` | `false` | per-frame `setPositions()`; `'storage'` also keeps the points in a WebGPU storage buffer, for open lines of `Float32Array`s of one length. Gradient, dashes, textures, progress hooks and `widthCallback` work there: arc-length progress rides in `vec4.w`; a `widthCallback` shares `vec4.w` when nothing on the GPU reads progress (still 16 B/point, 1 buffer), or uses a second float buffer (+4 B/point) when combined with gradient, dashes, textures, or progress hooks (pass `.needsProgress( false )` on a hook that ignores `progress` to skip the arc-length pass and keep the plain xyz copy or single-buffer width). Vertex colors, position hooks, instances, closed loops, `needsUV( true )` and custom attributes do not (those, and WebGL2, behave as `true`) |
 | `instances` / `.instances( count )` | integer | none | alias `instanceCount`; set it before the first build |
 | `gpuPositionNode` / `.gpuPositionNode( fn )` | hook (section 6) | `null` | points placed on the GPU, no CPU points; open lines use a zero-attribute template |
 | `segments` / `.segments( n )` | integer | `1` | samples along a `gpuPositionNode` line |
@@ -131,7 +131,7 @@ They are also importable without the classes from `'makio-meshline/positions'`.
 | `smoothSharpBends` / `.smoothSharpBends( on )` | boolean | `false` | CPU-subdivides corners too sharp for a miter |
 | `frustumCulled` / `.setFrustumCulled( on )` | boolean | automatic | off by itself for lines moved on the GPU |
 | `renderWidth`, `renderHeight` / `.renderSize( w, h )` | CSS pixels | the window size | prefer `resize()` |
-| `needsUV`, `needsProgress`, `needsWidth`, `needsSide`, `needsPrevious`, `needsNext`, `needsVertexColor` | boolean | inferred | force an optional attribute on for a custom hook, or off to save a vertex buffer; billboard UVs derive from progress and side unless `needsUV( true )` |
+| `needsUV`, `needsProgress`, `needsWidth`, `needsSide`, `needsPrevious`, `needsNext`, `needsVertexColor` | boolean | inferred | force an optional attribute on for a custom hook, or off to save a vertex buffer; billboard UVs derive from progress and side unless `needsUV( true )` (`.needsProgress( false )` on a hook that ignores `progress` skips the per-frame arc-length pass on `'storage'` lines) |
 | `colorFn` and the other hooks | section 6 | `null` | billboard profile only |
 
 Rarely needed: `usage`, `dpr`, `verbose`, `smoothSharpBendsAlpha`, `smoothSharpBendsThreshold` (see `index.d.ts`).
@@ -141,7 +141,7 @@ Join notes. Billboard `'miter'` resolves corners that fold in 3D without a disca
 | Method | What it does |
 |---|---|
 | `setPositions( points, updateBounding = false )` | writes new points into the existing buffers; another point count rebuilds |
-| `setPositionRange( points, startPoint, { lineIndex, updateBounding } )` | overwrites part of a line and uploads only that range (CPU billboard lines) |
+| `setPositionRange( points, startPoint, { lineIndex, updateBounding } )` | overwrites part of a line and uploads only that range (CPU billboard lines; on a batch with stored progress/width, rewrites only the affected line) |
 | `resize( width, height )` | sets the viewport size in CSS pixels |
 | `build()`, `rebuild()`, `ensureBuilt()` | builds now, again, or if needed |
 | `warmupAsync( renderer, camera, scene? )` | compiles the pipeline before the first visible frame |

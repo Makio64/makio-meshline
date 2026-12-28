@@ -25,8 +25,15 @@ export function createLabel( text, color, position ) {
 }
 
 export function paintBadge( badge, metrics ) {
-	badge.textContent = metrics.badge
-	badge.classList.toggle( 'VariableTopologyLabel__meta--clipped', metrics.join === 'miter' && metrics.variableTopology )
+	if ( badge._text !== metrics.badge ) {
+		badge._text = metrics.badge
+		badge.textContent = metrics.badge
+	}
+	const clipped = metrics.join === 'miter' && metrics.variableTopology
+	if ( badge._clipped !== clipped ) {
+		badge._clipped = clipped
+		badge.classList.toggle( 'VariableTopologyLabel__meta--clipped', clipped )
+	}
 }
 
 export function addBadge( label ) {

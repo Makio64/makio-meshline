@@ -3,7 +3,9 @@
  * None of it is MeshLine API. The demo only hands these nodes to its hooks.
  */
 import { abs, cameraPosition, clamp, color, dot, float, Fn, fract, instanceIndex, length, max, min, mix, normalize, positionWorld, pow, reflect, sin, smoothstep, storage, texture, time, vec2, vec3, vec4 } from 'three/tsl'
+import { StorageInstancedBufferAttribute } from 'three/webgpu'
 
+import stage3d from '@/makio/three/stage3d'
 import { FIELD_HEIGHT, FIELD_WIDTH, MAX_THINNING, RICE_DETAIL, RICE_FALLOFF } from '@/utils/ricefieldLand'
 import { STALK_HEIGHT } from '@/utils/ricefieldPlanting'
 import { groundMist, mistOver, SUN_DIRECTION, SUN_GLOW, WIND_DIRECTION } from '@/utils/ricefieldScenery'
@@ -11,25 +13,10 @@ import { groundMist, mistOver, SUN_DIRECTION, SUN_GLOW, WIND_DIRECTION } from '@
 // The water mirrors fewer stalks than stand in it, each a plain spike this much wider.
 const MIRRORED_WIDTH = 2.8
 
-/**
- * What every stalk of a planting shares along its length, read from the two storage buffers
- * of the planting (see createPlanting() in ricefieldPlanting.js). What a stalk keeps for
- * good comes ready from there: only the wind is worked out here, for every vertex.
- */
-export function riceNodes( { transformBuffer, stateBuffer }, noiseTexture ) {
-	// These values are invariant for the current/previous/next samples that
-	// MeshLine evaluates for each vertex. Share them so wind and storage reads
-	// are emitted once instead of three times in the vertex shader.
-	const instanceTransform = storage( transformBuffer ).element( instanceIndex ).toVar( 'riceInstanceTransform' )
-	const instanceState = storage( stateBuffer ).element( instanceIndex ).toVar( 'riceInstanceState' )
+function computeWindState( instanceTransform, instanceState, noiseTexture ) {
 	const storageScale = instanceState.x
 	const finalScale = instanceTransform.w.mul( storageScale ).toVar( 'riceFinalScale' )
 	const scaleInfluence = smoothstep( 0.55, 1, finalScale ).toVar( 'riceScaleInfluence' )
-	const colorVariation = fract( sin( float( instanceIndex ).mul( 12.9898 ) ).mul( 43758.5453 ) ).toVar( 'riceColorVariation' )
-	// From afar the plain is a patchwork of greens and golds, painted like the village: each
-	// stalk carries its place in it, from green to gold, and how light or dark it stands there.
-	const fieldTint = instanceTransform.y
-	const shade = instanceState.y
 
 	// Domain-warped two-octave wind field: advect a coarse noise layer along
 	// WIND_DIRECTION and use it to warp a finer layer and the gust phase so
@@ -44,7 +31,6 @@ export function riceNodes( { transformBuffer, stateBuffer }, noiseTexture ) {
 	const windDirection = windPrimary.rg.sub( 0.32 )
 		.add( windSecondary.rg.sub( 0.38 ).mul( 0.65 ) )
 		.toVar( 'riceWindDirection' )
-	const windStrength = sin( time.mul( 0.45 ) ).mul( 0.25 ).add( 0.95 ).toVar( 'riceWindStrength' )
 
 	const gustAlong = instanceTransform.x.mul( WIND_DIRECTION.x ).add( instanceTransform.z.mul( WIND_DIRECTION.y ) )
 	const gustAcross = instanceTransform.x.mul( -WIND_DIRECTION.y ).add( instanceTransform.z.mul( WIND_DIRECTION.x ) )
@@ -58,11 +44,83 @@ export function riceNodes( { transformBuffer, stateBuffer }, noiseTexture ) {
 	// and a stalk is drawn wider: one line then stands for a tuft. It stays a little slimmer
 	// than the gap it fills, or it would read as a cone: the canopy on the water fills the rest.
 	const fromMiddle = length( instanceTransform.xz ).toVar( 'riceFromMiddle' )
-	const thinning = min( max( fromMiddle.sub( RICE_DETAIL ), 0 ).div( RICE_FALLOFF ).pow( 2 ).add( 1 ), MAX_THINNING )
+	const falloff = max( fromMiddle.sub( RICE_DETAIL ), 0 ).div( RICE_FALLOFF ).toVar()
+	const thinning = min( falloff.mul( falloff ).add( 1 ), MAX_THINNING )
 	const widthMultiplier = smoothstep( 0.1, 1, storageScale ).mul( 0.7 ).add( 0.3 ).mul( thinning.pow( 0.75 ) )
 	const mist = mistOver( fromMiddle ).toVar( 'riceMist' )
 
-	return { colorVariation, fieldTint, finalScale, gust, gustAlong, instanceTransform, mist, scaleInfluence, shade, widthMultiplier, windDirection, windSecondary, windStrength }
+	return { finalScale, gust, gustAlong, mist, scaleInfluence, widthMultiplier, windDirection, windSecondary }
+}
+
+/**
+ * WebGPU compute pass that evaluates the per-stalk wind field once per frame per stalk,
+ * writing compact `windA` and `windB` vec4 buffers for `riceNodes()` to read cheaply.
+ */
+export function createWindCompute( rice, noiseTexture ) {
+	const { capacity, count, transformBuffer, stateBuffer } = rice
+	const windA = stage3d.own( new StorageInstancedBufferAttribute( capacity, 4 ) )
+	const windB = stage3d.own( new StorageInstancedBufferAttribute( capacity, 4 ) )
+	const windAStorage = storage( windA, 'vec4' )
+	const windBStorage = storage( windB, 'vec4' )
+	const transformRead = storage( transformBuffer, 'vec4' ).toReadOnly()
+	const stateRead = storage( stateBuffer, 'vec2' ).toReadOnly()
+
+	const windCompute = stage3d.own( Fn( () => {
+		const instanceTransform = transformRead.element( instanceIndex ).toVar( 'riceInstanceTransform' )
+		const instanceState = stateRead.element( instanceIndex ).toVar( 'riceInstanceState' )
+		const { finalScale, gust, mist, scaleInfluence, widthMultiplier, windDirection, windSecondary } = computeWindState( instanceTransform, instanceState, noiseTexture )
+		windAStorage.element( instanceIndex ).assign( vec4( windDirection.x, windDirection.y, gust, widthMultiplier ) )
+		windBStorage.element( instanceIndex ).assign( vec4( windSecondary.b, mist, scaleInfluence, finalScale ) )
+	} )().compute( Math.max( 1, count ) ) )
+
+	rice.windA = windA
+	rice.windB = windB
+	rice.wind = windCompute
+	return windCompute
+}
+
+/**
+ * What every stalk of a planting shares along its length, read from the two storage buffers
+ * of the planting (see createPlanting() in ricefieldPlanting.js). What a stalk keeps for
+ * good comes ready from there: only the wind is worked out here on WebGL2, or read from
+ * precomputed storage vec4s on WebGPU.
+ */
+export function riceNodes( { transformBuffer, stateBuffer, windA, windB }, noiseTexture ) {
+	// These values are invariant for the current/previous/next samples that
+	// MeshLine evaluates for each vertex. Share them so wind and storage reads
+	// are emitted once instead of three times in the vertex shader.
+	const instanceTransform = storage( transformBuffer ).element( instanceIndex ).toVar( 'riceInstanceTransform' )
+	const instanceState = storage( stateBuffer ).element( instanceIndex ).toVar( 'riceInstanceState' )
+	const colorVariation = fract( sin( float( instanceIndex ).mul( 12.9898 ) ).mul( 43758.5453 ) ).toVar( 'riceColorVariation' )
+	// From afar the plain is a patchwork of greens and golds, painted like the village: each
+	// stalk carries its place in it, from green to gold, and how light or dark it stands there.
+	const fieldTint = instanceTransform.y
+	const shade = instanceState.y
+	const windStrength = sin( time.mul( 0.45 ) ).mul( 0.25 ).add( 0.95 ).toVar( 'riceWindStrength' )
+
+	if ( windA && windB ) {
+		const preA = storage( windA, 'vec4' ).toReadOnly().element( instanceIndex ).toVar( 'riceWindA' )
+		const preB = storage( windB, 'vec4' ).toReadOnly().element( instanceIndex ).toVar( 'riceWindB' )
+		const gustAlong = instanceTransform.x.mul( WIND_DIRECTION.x ).add( instanceTransform.z.mul( WIND_DIRECTION.y ) )
+		return {
+			colorVariation,
+			fieldTint,
+			finalScale: preB.w,
+			gust: preA.z,
+			gustAlong,
+			instanceTransform,
+			mist: preB.y,
+			scaleInfluence: preB.z,
+			shade,
+			widthMultiplier: preA.w,
+			windDirection: preA.xy,
+			windSecondary: vec3( 0, 0, preB.x ),
+			windStrength,
+		}
+	}
+
+	const wind = computeWindState( instanceTransform, instanceState, noiseTexture )
+	return { colorVariation, fieldTint, ...wind, instanceTransform, shade, windStrength }
 }
 
 /** A blade at `progress` along it: lush paddy greens at the root and body, warming toward ripe chartreuse-gold only near the tip. */
@@ -122,9 +180,10 @@ export function stalkColorFn( rice, isUltra ) {
 		// Subtle warm rim shimmer on the steepest gust crests and backlit tips.
 		const stalkPosition = vec3( instanceTransform.x, progress.mul( STALK_HEIGHT ).mul( finalScale ), instanceTransform.z )
 		const viewVec = cameraPosition.sub( stalkPosition ).normalize()
-		const towardSun = max( dot( viewVec.negate(), sunDirection ), 0 )
+		const towardSun = max( dot( viewVec.negate(), sunDirection ), 0 ).toVar()
+		const towardSun2 = towardSun.mul( towardSun ).toVar()
 		const crestRim = pow( activeGust, 2.2 ).mul( 0.18 )
-			.add( pow( towardSun, 5 ).mul( 0.14 ) )
+			.add( towardSun2.mul( towardSun2 ).mul( towardSun ).mul( 0.14 ) )
 			.mul( pow( progress, 2.6 ) )
 			.mul( scaleInfluence )
 		const lit = shaded.add( color( 0xFFBF5E ).mul( crestRim ) )
@@ -140,7 +199,10 @@ export function stalkColorFn( rice, isUltra ) {
 		const halfVec = normalize( viewVec.add( sunDirection ) )
 		const tDotH = dot( bladeTangent, halfVec )
 		const sinTH = max( float( 1 ).sub( tDotH.mul( tDotH ) ), 0 )
-		const anisoSpec = pow( sinTH, 24 )
+		const sinTH2 = sinTH.mul( sinTH ).toVar()
+		const sinTH4 = sinTH2.mul( sinTH2 ).toVar()
+		const sinTH8 = sinTH4.mul( sinTH4 ).toVar()
+		const anisoSpec = sinTH8.mul( sinTH8 ).mul( sinTH8 )
 			.mul( smoothstep( 0.25, 0.95, progress ) )
 			.mul( float( 1 ).sub( abs( side ).mul( 0.45 ) ) )
 			.mul( activeGust.mul( 0.65 ).add( 0.35 ) )
@@ -185,7 +247,12 @@ export const bundColorFn = ( noiseTexture, isUltra ) => Fn( ( [baseColor, , side
 	const dryEarth = mix( color( 0x5E4328 ), color( 0x9A7244 ), soilSample.r )
 	const dampEdge = mix( dryEarth, color( 0x2E1F12 ), pow( abs( side ), 1.4 ).mul( 0.65 ) )
 	const crownNormal = normalize( vec3( side.mul( 0.35 ), float( 1 ), side.mul( 0.2 ) ) )
-	const wetGlint = pow( max( dot( reflect( toEye.negate(), crownNormal ), vec3( SUN_DIRECTION ) ), 0 ), 36 )
+	const wetDot = max( dot( reflect( toEye.negate(), crownNormal ), vec3( SUN_DIRECTION ) ), 0 ).toVar()
+	const wet2 = wetDot.mul( wetDot ).toVar()
+	const wet4 = wet2.mul( wet2 ).toVar()
+	const wet8 = wet4.mul( wet4 ).toVar()
+	const wet16 = wet8.mul( wet8 ).toVar()
+	const wetGlint = wet16.mul( wet16 ).mul( wet4 )
 		.mul( soilSample.g.mul( 0.7 ).add( 0.3 ) )
 		.mul( 0.55 )
 	return misted( dampEdge.add( color( SUN_GLOW ).mul( wetGlint ) ) )

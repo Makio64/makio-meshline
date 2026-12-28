@@ -121,11 +121,12 @@ test( 'billboard vertex graph projects each point once and reuses projected dire
 			const builder = buildShaderGraph( renderer, line )
 			const shader = builder.vertexShader
 
-			// No per-vertex projection * modelView matrix product: every centerline
-			// sample goes to view space once, and that view position is projected.
-			assert.equal( ( shader.match( /modelViewMatrix \* vec4/g ) || [] ).length, 3 )
-			assert.equal( ( shader.match( /cameraProjectionMatrix \* view(Position|Previous|Next)\b/g ) || [] ).length, 3 )
-			assert.doesNotMatch( shader, /cameraProjectionMatrix \* modelViewMatrix\s*\)/ )
+			// Pre-multiplied CPU MV matrix transforms all 3 centerline samples once to view space
+			// (without cameraViewMatrix * modelWorldMatrix on GPU) and resolves 3D turn attenuation
+			// immediately before NDC miter math so neighbor vectors do not stay live across the shader.
+			assert.doesNotMatch( shader, /modelViewMatrix \* vec4/ )
+			assert.doesNotMatch( shader, /cameraProjectionMatrix \* modelViewMatrix/ )
+			assert.equal( ( shader.match( /\* vec4(?:<f32>)?\(/g ) || [] ).length, 3 )
 			// Default geometry fold mode projects the half-width once into NDC (`baseRadiusNdc`)
 			// via scalar `cameraProjectionMatrix[1].y` and reuses it for both `innerRetreat`
 			// and `foldReach`, without converting to/from `pixelsPerNdc`, projecting with a
@@ -1767,7 +1768,7 @@ test( 'Round 7 branchless billboard shaders, zero-attribute dynamic storage, sur
 	const constraintShader = buildComputeShader( computeLines._distanceComputeNode )
 	assert.equal( ( mainComputeShader.match( /\blength\s*\(/g ) || [] ).length, 0 )
 	assert.match( mainComputeShader, /mouseDistSq\s*</ )
-	assert.equal( ( constraintShader.match( /\blength\s*\(/g ) || [] ).length, 1 )
+	assert.equal( ( constraintShader.match( /\blength\s*\(/g ) || [] ).length, 0 )
 	computeLines.dispose()
 } )
 
@@ -2291,8 +2292,8 @@ test( 'Round 10 procedural UVs, universal procedural templates, widthFn arity, S
 		assert.ok( autoLine.geometry.getAttribute( 'progress' ), `${label} keeps progress attribute` )
 		for ( const renderer of [wgslRenderer, glslRenderer] ) {
 			const graph = buildShaderGraph( renderer, autoLine )
-			assert.match( graph.fragmentShader, /vProgress/ )
-			assert.match( graph.fragmentShader, /vSide/ )
+			assert.match( graph.fragmentShader, /vProgressSide|vProgress/ )
+			assert.match( graph.fragmentShader, /vProgressSide|vSide/ )
 		}
 		autoLine.dispose()
 
@@ -2357,6 +2358,105 @@ test( 'Round 10 procedural UVs, universal procedural templates, widthFn arity, S
 	assert.equal( vertexIfCount <= 5, true, `expected <= 5 vertex if(), got ${vertexIfCount}` )
 	plainLine.dispose()
 	texture.dispose()
+} )
+
+test( 'widthCallback omits unused progress attribute and keeps single-buffer storage when no shader reads progress', () => {
+	const points = createWave( 16, 1, 0 )
+	const callback = progress => 0.5 + progress
+	const line = new MeshLine()
+		.lines( points )
+		.widthCallback( callback )
+		.build()
+
+	assert.equal( line.geometry.getAttribute( 'width' ) !== undefined, true )
+	assert.equal( line.geometry.getAttribute( 'progress' ), undefined )
+	assert.equal( line.material._needsProgress, false )
+	line.dispose()
+
+	const explicitFalse = new MeshLine()
+		.lines( points )
+		.widthCallback( callback )
+		.needsProgress( false )
+		.build()
+	assert.equal( explicitFalse.geometry.getAttribute( 'width' ) !== undefined, true )
+	assert.equal( explicitFalse.geometry.getAttribute( 'progress' ), undefined )
+	explicitFalse.dispose()
+
+	const stored = new MeshLine()
+		.lines( points )
+		.dynamic( 'storage' )
+		.widthCallback( callback )
+	stored._syncPositionStorage( { backend: { isWebGPUBackend: true } } )
+	stored.build()
+	assert.equal( Boolean( stored.positionStorage ), true )
+	assert.equal( stored._positionStorage.widthInW, true )
+	assert.equal( stored._positionStorage.widthBuffer, null )
+	assert.equal( stored._positionStorage.progressInW, false )
+	stored.dispose()
+} )
+
+test( 'MeshLineCullingSystem reuses a ReadbackBuffer for repeated visibility snapshots and disposes it', async () => {
+	const line = new MeshLine( {
+		lines: createWave( 32, 1, 0 ),
+		needsUV: false,
+	} ).build()
+	const scene = new Scene()
+	scene.add( line )
+	const camera = new PerspectiveCamera( 60, 1, 0.1, 100 )
+	camera.position.set( 10, 0, 20 )
+	camera.updateMatrixWorld( true )
+	camera.updateProjectionMatrix()
+
+	const calls = []
+	const renderer = {
+		isWebGPURenderer: true,
+		backend: { isWebGPUBackend: true, device: {} },
+		compute() {},
+		async getArrayBufferAsync( attribute, target = null, offset = 0, count = -1 ) {
+			calls.push( { attribute, target, offset, count } )
+			const byteLength = count > 0 ? count : attribute.array.byteLength
+			const out = new ArrayBuffer( byteLength )
+			new Uint32Array( out ).fill( 1 )
+			if ( target?.isReadbackBuffer ) {
+				target.buffer = out
+				return target
+			}
+			return out
+		},
+	}
+	const system = new MeshLineCullingSystem( renderer, scene )
+	const handle = system.add( line )
+	handle._resources = {
+		chunks: [[0, 6]],
+		visibilityAttribute: new StorageBufferAttribute( 4, 1 ),
+	}
+	handle.prepared = true
+	handle.warmedUp = true
+	handle.chunkCount = 1
+	handle.indexCount = 6
+	handle._cullingRevision = 1
+	system._preparedCamera = camera
+	handle._preparedCamera = camera
+	handle._isPreparedFor = () => true
+	handle._hasCurrentDevice = () => true
+
+	const first = await handle.readCullingSnapshot()
+	assert.equal( first.visibleChunkCount, 1 )
+	const firstTarget = calls[0].target
+	assert.equal( firstTarget?.isReadbackBuffer, true )
+	assert.equal( firstTarget._mapped, false )
+
+	handle._cullingRevision = 2
+	const second = await handle.readCullingSnapshot()
+	assert.equal( second.visibleChunkCount, 1 )
+	assert.equal( calls[1].target, firstTarget )
+	assert.equal( calls[1].count, 4 )
+
+	let disposed = false
+	firstTarget.addEventListener( 'dispose', () => { disposed = true } )
+	handle._disposeResources()
+	assert.equal( disposed, true )
+	line.dispose()
 } )
 
 

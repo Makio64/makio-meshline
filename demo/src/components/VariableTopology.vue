@@ -1,6 +1,6 @@
 <template>
 	<aside
-		v-show="!noUI"
+		v-if="!noUI"
 		class="VariableTopologyGui"
 		:data-clipped="miterClipped ? 'true' : 'false'"
 		:data-open="params.open ? 'true' : 'false'"

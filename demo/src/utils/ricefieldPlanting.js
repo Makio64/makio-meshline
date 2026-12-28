@@ -9,6 +9,7 @@
  */
 import { StorageInstancedBufferAttribute } from 'three/webgpu'
 
+import { isMobile } from '@/makio/utils/detect'
 import random from '@/makio/utils/random'
 import { FIELD_HEIGHT, FIELD_WIDTH } from '@/utils/ricefieldLand'
 
@@ -16,7 +17,7 @@ export const STALK_HEIGHT = 3
 const STALK_SPACING = 0.3
 const STALK_JITTER = 0.1
 // The water mirrors every other stalk, drawn wider: they come first in the buffers.
-const MIRRORED = 0.5
+const MIRRORED = isMobile ? 0.35 : 0.5
 // The brush strokes of the village lie across the paddies too, this many units to a repeat.
 const STROKE_REPEAT = 54
 

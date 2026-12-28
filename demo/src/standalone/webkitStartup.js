@@ -210,7 +210,13 @@ export function resolveCompileLaneCount(
 		const parsed = Number.parseInt( raw, 10 )
 		return Number.isFinite( parsed ) && parsed > 0 ? Math.min( 4, parsed ) : 0
 	}
-	return isWebKitBrowser( nav, search ) ? 1 : 0
+	if ( !isWebKitBrowser( nav, search ) ) return 0
+	// On iOS / low-core WebKit (<= 4 cores), background compile workers contend with Metal and slow startup.
+	const ua = nav?.userAgent ?? ''
+	const isIOS = /iPad|iPhone|iPod/.test( ua ) || ( ua.includes( 'Macintosh' ) && ( nav?.maxTouchPoints ?? 0 ) > 1 )
+	const cores = Number( nav?.hardwareConcurrency ) || 0
+	if ( isIOS || ( cores > 0 && cores <= 4 ) ) return 0
+	return 1
 }
 
 /**

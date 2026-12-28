@@ -141,7 +141,7 @@ export const softShadow = paint => Fn( ( { depthTexture, shadowCoord, shadow } )
  * painting. A look with `shade` or `glow` is laid over the picture instead: it multiplies
  * what is under it, or adds to it, by its alpha.
  */
-export function paint( material, { color: wash, emissive, normal, position, shade, glow, userData } ) {
+export function paint( material, { color: wash, emissive, normal, position, shade, glow, fadeNear = false, userData } ) {
 	if ( userData ) Object.assign( material.userData, userData )
 	if ( shade || glow ) {
 		material.transparent = true
@@ -156,8 +156,11 @@ export function paint( material, { color: wash, emissive, normal, position, shad
 	if ( normal ) material.normalNode = normal
 	if ( position ) material.positionNode = position
 	material.setupLightingModel = setupPaintedLighting
-	material.alphaToCoverage = true
-	material.opacityNode = presence
+	// Only tall structures (y > 4.4) ever fade near the camera; keeping Early-Z on low ground saves TBDR fillrate.
+	if ( fadeNear ) {
+		material.alphaToCoverage = true
+		material.opacityNode = presence
+	}
 	material.outputNode = veiledOutput
 }
 
@@ -295,6 +298,7 @@ export function createVillageLooks( noise, textures ) {
 	)
 	const wallLook = ( palette, footHex, params, runsWeight ) => ( {
 		color: sharedWall,
+		fadeNear: true,
 		userData: {
 			wall: {
 				c0: new Color( palette[0] ),
@@ -324,6 +328,7 @@ export function createVillageLooks( noise, textures ) {
 	const sharedBoards = shaded( streaked( pickNodes( [boardC0, boardC1, boardC2, boardC3], boardAt ), grain, 0.3 ).mul( seams ), eaveShade.mul( boardShade ) )
 	const boardLook = ( palette, shade ) => ( {
 		color: sharedBoards,
+		fadeNear: true,
 		userData: {
 			boards: {
 				c0: new Color( palette[0] ),
@@ -396,20 +401,20 @@ export function createVillageLooks( noise, textures ) {
 	const lampPool = vec4( color( 0xFF9A40 ).mul( spilled ).mul( 0.34 ), 0 )
 
 	return {
-		thatch: { color: thatch, emissive: color( SUN_GLOW ).mul( rim ).mul( 0.5 ) },
-		thatchEdge: { color: thatchEdge },
+		thatch: { color: thatch, emissive: color( SUN_GLOW ).mul( rim ).mul( 0.5 ), fadeNear: true },
+		thatchEdge: { color: thatchEdge, fadeNear: true },
 		plaster: wallLook( CLAY, 0x86904F, [0.4, 0.3, 0.7, 0.45], 0 ),
 		white: wallLook( LIME, 0xA5AF82, [0.35, 0.42, 0.6, 0.42], 1 ),
 		wood: boardLook( TIMBER, 1 ),
 		char: boardLook( CHARRED, 0 ),
 		deck: boardLook( WORN_BOARDS, 0 ),
-		shoji: { color: paper, emissive: lamplight, userData: { lit: 1 } },
-		paper: { color: paper, emissive: lamplight, userData: { lit: 0 } },
+		shoji: { color: paper, emissive: lamplight, fadeNear: true, userData: { lit: 1 } },
+		paper: { color: paper, emissive: lamplight, fadeNear: true, userData: { lit: 0 } },
 		window: { color: pane, emissive: windowLight, userData: { lit: 1 } },
 		pane: { color: pane, emissive: windowLight, userData: { lit: 0 } },
 		door: { color: door, emissive: lamp.mul( slats.oneMinus() ).mul( 0.55 ) },
 		noren: { color: noren },
-		shingles: { color: shingles },
+		shingles: { color: shingles, fadeNear: true },
 		stone: { color: stone },
 		// It keeps a part of its wash whatever the light, so its shaded faces stay soft.
 		granite: { color: graniteTone.mul( 0.78 ), emissive: graniteTone.mul( 0.34 ) },

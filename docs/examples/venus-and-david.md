@@ -48,4 +48,4 @@ scene.add( line )
 morph.value = 0.5
 ```
 
-The live demo keeps its rings in two `DataTexture`s read by `gpuPositionNode()` and adds BVH sampling, interaction, and bloom, but the morph itself is still one `mix()` between two position sets.
+In the live demo every line is an outline of the statue, cut from its mesh by a horizontal plane. The points sit in two `DataTexture`s read by `gpuPositionNode()`, each with the normal of the marble under it, so `widthFn()` and `colorFn()` can light the line: it swells and brightens where the lamp hits. The morph itself is still one `mix()` between two position sets.

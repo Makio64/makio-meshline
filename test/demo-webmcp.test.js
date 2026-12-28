@@ -45,6 +45,7 @@ function fakeSite( { start = 'basic', controls = CONTROLS, failure = null, hint 
 			state.sources.push( path )
 			return read( `demo/src/${path}` ).catch( () => null )
 		},
+		loadReference: () => read( 'src/llms-full.txt' ),
 		getBackend: async () => 'webgpu',
 		getTitle: () => state.title,
 		sleep: async () => { state.sleeps ++ },
@@ -73,14 +74,14 @@ test( 'demo WebMCP: every docs link and source file exists', async () => {
 
 test( 'demo WebMCP: tool definitions follow the WebMCP draft', () => {
 	const { tools } = fakeSite()
-	assert.deepEqual( tools.map( tool => tool.name ), ['list_demos', 'get_current_demo', 'open_demo', 'use_demo_control', 'get_demo_source'] )
+	assert.deepEqual( tools.map( tool => tool.name ), ['list_demos', 'get_current_demo', 'open_demo', 'use_demo_control', 'get_demo_source', 'get_agent_reference'] )
 	for ( const tool of tools ) {
 		assert.match( tool.name, /^[A-Za-z0-9_.-]{1,128}$/ )
 		assert.ok( tool.description.length > 40 )
 		assert.equal( tool.inputSchema.type, 'object' )
 	}
 	const readOnly = tools.filter( tool => tool.annotations?.readOnlyHint ).map( tool => tool.name )
-	assert.deepEqual( readOnly, ['list_demos', 'get_current_demo', 'get_demo_source'], 'opening a demo and pressing controls change the page' )
+	assert.deepEqual( readOnly, ['list_demos', 'get_current_demo', 'get_demo_source', 'get_agent_reference'], 'opening a demo and pressing controls change the page' )
 } )
 
 test( 'demo WebMCP: list_demos follows the menu', async () => {
@@ -95,6 +96,7 @@ test( 'demo WebMCP: list_demos follows the menu', async () => {
 	assert.equal( road.source, 'https://github.com/Makio64/makio-meshline/blob/main/demo/src/demos/surfaceRoad.js' )
 	assert.equal( listed.find( demo => demo.id === 'compute-curves' ).requires, 'webgpu' )
 	assert.equal( all.current, 'basic' )
+	assert.equal( all.agentReference, 'https://meshline-demo.makio.io/llms-full.txt', 'the reference is served here, not across origins' )
 
 	const hidden = await byName.list_demos.execute( { includeHidden: true } )
 	assert.ok( hidden.sections.flatMap( group => group.demos ).some( demo => demo.id === 'follow' && demo.hidden ) )
@@ -115,6 +117,8 @@ test( 'demo WebMCP: get_current_demo reports the screen without DOM nodes', asyn
 	const failed = await fakeSite( { start: 'compute-curves', failure, controls: [] } ).byName.get_current_demo.execute( {} )
 	assert.deepEqual( failed.failed, failure )
 	assert.match( failed.note, /No on-screen controls/ )
+	const bare = await fakeSite( { start: 'basic', controls: [], hint: '' } ).byName.get_current_demo.execute( {} )
+	assert.match( bare.note, /no hint on screen/, 'a demo without a hint does not point at one' )
 	assert.ok( ( await fakeSite( { start: null } ).byName.get_current_demo.execute( {} ) ).error )
 } )
 
@@ -206,6 +210,36 @@ test( 'demo WebMCP: App.vue loads the tools only with a model context, outside d
 	const app = await read( 'demo/src/App.vue' )
 	assert.match( app, /window\.top === window && \( document\.modelContext \|\| navigator\.modelContext \)/ )
 	assert.match( app, /import\( '@\/webmcp\/index\.js' \)/ )
+	assert.match( app, /waitForToolsUntil/, 'the browser is told to wait for the tools' )
 	const controls = await read( 'demo/src/utils/demoControls.js' )
 	assert.equal( controls.match( /dataset\.controlId = item\.id/g )?.length, 2, 'buttons and sliders carry their control id' )
 } )
+
+test( 'demo WebMCP: get_agent_reference serves the reference of this site, whole or by section', async () => {
+	const { byName } = fakeSite()
+	const full = await byName.get_agent_reference.execute( {} )
+	assert.equal( full.url, 'https://meshline-demo.makio.io/llms-full.txt' )
+	assert.equal( full.text, await read( 'src/llms-full.txt' ) )
+	assert.ok( full.sections.includes( '2. Rules' ) )
+	const blank = await byName.get_agent_reference.execute( { section: '   ' } )
+	assert.equal( blank.section, undefined )
+	assert.equal( blank.text, full.text )
+	const recipes = await byName.get_agent_reference.execute( { section: 'recipes' } )
+	assert.equal( recipes.section, '7. Recipes' )
+	assert.match( recipes.text, /^## 7\. Recipes/ )
+	assert.ok( recipes.text.length < full.text.length )
+	const missing = await byName.get_agent_reference.execute( { section: 'nothing like this' } )
+	assert.match( missing.error, /No section/ )
+	assert.ok( missing.sections.includes( '  Picking' ), 'a miss lists the recipes as well as the parts' )
+} )
+
+test( 'demo WebMCP: reference.js is the docs site copy, and every tool is named where agents read', async () => {
+	assert.equal( await read( 'demo/src/webmcp/reference.js' ), await read( 'docs/.vitepress/theme/webmcp/reference.js' ), 'run: cp docs/.vitepress/theme/webmcp/reference.js demo/src/webmcp/reference.js' )
+	const { tools } = fakeSite()
+	for ( const file of ['demo/public/llms.txt', 'docs/public/llms.txt', 'docs/guide.md'] ) {
+		const text = await read( file )
+		for ( const tool of tools ) assert.ok( text.includes( tool.name ), `${file} must name ${tool.name}` )
+	}
+	assert.match( await read( 'demo/public/llms.txt' ), /https:\/\/meshline-demo\.makio\.io\/llms-full\.txt/, 'the demo index links the reference it serves' )
+} )
+

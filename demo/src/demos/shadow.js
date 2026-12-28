@@ -1,102 +1,111 @@
 /**
- * Shadows (Cast & Receive): three concentric dashed `MeshLine` rings that both
- * cast and receive shadows under orbiting RGB spotlights.
+ * Shadows: dashed `MeshLine` rings turn around a white ball, lit by a red, a green and a blue
+ * light that add up to white. A ring hides one light at a time, so its three shadows print on
+ * the paper in cyan, magenta and yellow, and mix where they cross.
  *
  * Key APIs:
- * - `.shadow( true, true )` for simultaneous shadow casting and receiving
- *   (with 3D cylindrical tube normal reconstruction on billboards)
- * - `.dash( { count, ratio } )` with animated `line.material.dashOffset.value`
+ * - `.shadow( true, true )` to cast and receive shadows, with the normals of a round tube
+ *   rebuilt on the flat billboard
+ * - `.dash( { count, ratio } )` with an animated `line.material.dashOffset.value`
  */
 import { circlePositions, MeshLine } from 'makio-meshline'
-import { AmbientLight, BackSide, MathUtils, Mesh, MeshStandardNodeMaterial, SphereGeometry, SpotLight } from 'three/webgpu'
+import { CircleGeometry, Color, DirectionalLight, HemisphereLight, MathUtils, Mesh, MeshLambertNodeMaterial, SphereGeometry } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { isMobile, reducedMotion } from '@/makio/utils/detect'
 import { softShadowFilter } from '@/utils/softShadowFilter'
 
-// Pure red, green and blue lights on white surfaces: where one ring blocks a
-// light, the other two mix, so every shadow comes out cyan, magenta or yellow.
-const LIGHTS = [
-	{ color: 0xff3b3b, radius: 10, phiSpeed: 0.2, thetaSpeed: 0.3, phiOffset: 0, thetaOffset: 0, phiAmp: 0.3 },
-	{ color: 0x3bff5e, radius: 9, phiSpeed: 0.35, thetaSpeed: 0.5, phiOffset: Math.PI * 0.5, thetaOffset: Math.PI * 2 / 3, phiAmp: 0.4 },
-	{ color: 0x3b6bff, radius: 8, phiSpeed: 0.5, thetaSpeed: 0.7, phiOffset: Math.PI, thetaOffset: Math.PI * 4 / 3, phiAmp: 0.5 },
-]
+const PAPER = 0xF4F1EA
+// Linear red, green and blue of each light. The three add up to 1, 1, 1: together they light the
+// paper in plain white, and the shadow of one is what the two others leave.
+const LIGHTS = [[0.97, 0.2, 0.03], [0.01, 0.74, 0.23], [0.02, 0.06, 0.74]]
+const INK = 0x14151B
+// Brighter than white, because the shading of the tube takes some of it back.
+const ENAMEL = new Color( 2.1, 2.05, 1.95 )
 const RINGS = [
-	{ radius: 2.3, width: 0.14, color: 0x15161C, dash: { count: 24, ratio: 0.55 } },
-	{ radius: 3.0, width: 0.11, color: 0x1C1E26, dash: { count: 36, ratio: 0.45 } },
-	{ radius: 3.7, width: 0.09, color: 0x23252F, dash: { count: 52, ratio: 0.38 } },
+	{ radius: 2.05, width: 0.17, color: ENAMEL },
+	{ radius: 2.6, width: 0.15, color: INK, dash: { count: 24, ratio: 0.55 } },
+	{ radius: 3.2, width: 0.12, color: INK, dash: { count: 36, ratio: 0.45 } },
+	{ radius: 3.8, width: 0.09, color: INK, dash: { count: 56, ratio: 0.4 } },
 ]
-const SCULPTURE_RADIUS = 4.1
-const CAMERA_RADIUS = 10
+const SCULPTURE_RADIUS = 3.9
+const FLOOR = -4.1
+// As far as the shadows ever reach. The background goes on from there.
+const PAPER_RADIUS = 7.5
+const CAMERA_RADIUS = 15
 
-const addWhiteSphere = ( radius, options ) => {
-	const sphere = new Mesh( new SphereGeometry( radius, 64, 48 ), new MeshStandardNodeMaterial( options ) )
-	sphere.receiveShadow = true
-	stage3d.add( sphere )
+const addWhite = ( geometry, { castShadow = false } = {} ) => {
+	const mesh = new Mesh( geometry, new MeshLambertNodeMaterial( { color: PAPER } ) )
+	mesh.receiveShadow = true
+	mesh.castShadow = castShadow
+	stage3d.add( mesh )
+	return mesh
 }
 
 export default class ShadowExample {
 	time = 0
 
 	async init() {
-		await stage3d.initRender( { background: 0xF4F1EA } )
+		// The paper has the colour of the background, so its edge never shows.
+		await stage3d.initRender( { background: PAPER, fov: 42 } )
 		stage3d.renderer.shadowMap.enabled = true
-		stage3d.renderer.shadowMap.transmitted = true
-		stage3d.orbit( CAMERA_RADIUS, { phi: 1.12, theta: 0.78, minRadius: 6, maxRadius: 26 } )
+		stage3d.orbit( CAMERA_RADIUS, { target: [0, -1.4, 0], phi: 0.92, theta: 0.78, minPhi: 0.1, maxPhi: 1.45, minRadius: 8, maxRadius: 40 } )
 		this.onResize()
 
-		// A white room: the colored lights paint it and the rings print on it.
-		addWhiteSphere( 8, { roughness: 0.92, side: BackSide } )
-		addWhiteSphere( 1.4, { roughness: 0.45 } )
+		addWhite( new CircleGeometry( PAPER_RADIUS, 64 ).rotateX( -Math.PI / 2 ) ).position.y = FLOOR
+		addWhite( new SphereGeometry( 1.35, 64, 48 ), { castShadow: true } )
 		this.createLights()
 		this.createRings()
+		this.update( 0 )
 	}
 
 	createLights() {
-		this.lights = LIGHTS.map( ( { color } ) => {
-			const light = new SpotLight( color, 30 )
-			light.angle = Math.PI / 4.5
-			light.penumbra = 0.55
-			light.decay = 1.4
+		this.lights = LIGHTS.map( rgb => {
+			const light = new DirectionalLight( new Color( ...rgb ) )
+			const { shadow } = light
 			light.castShadow = true
-			light.shadow.camera.far = 40
-			light.shadow.bias = -0.0003
-			light.shadow.filterNode = softShadowFilter()
+			shadow.filterNode = softShadowFilter( isMobile ? 2 : 3 )
+			shadow.bias = -0.0006
+			shadow.normalBias = 0.02
+			Object.assign( shadow.camera, { left: -SCULPTURE_RADIUS, right: SCULPTURE_RADIUS, top: SCULPTURE_RADIUS, bottom: -SCULPTURE_RADIUS, near: 1, far: 24 } )
 			return light
 		} )
-
-		stage3d.add( new AmbientLight( 0xFFFFFF, 0.18 ), ...this.lights )
+		// The light that the paper sends back up, which only what looks down receives.
+		stage3d.add( new HemisphereLight( 0x000000, PAPER, 1.6 ), ...this.lights )
 	}
 
 	createRings() {
-		this.lines = RINGS.map( ring => new MeshLine()
-			.lines( circlePositions( 200, ring.radius ), true )
-			.color( ring.color )
-			.lineWidth( ring.width )
-			.dash( ring.dash )
-			.shadow( true, true )
-			.autoResize()
+		this.lines = RINGS.map( ( { radius, width, color, dash } ) => {
+			const line = new MeshLine()
+				.lines( circlePositions( 200, radius ), true )
+				.color( color )
+				.lineWidth( width )
+				.shadow( true, true )
+				.needsUV( false )
+				.autoResize()
+			if ( dash ) line.dash( dash )
 			// update() writes the dashOffset uniform, which build() creates.
-			.build() )
-
+			return line.build()
+		} )
 		stage3d.add( ...this.lines )
 	}
 
 	update = dt => {
-		this.time += dt * 0.001
+		if ( !reducedMotion.matches ) this.time += dt * 0.001
 
-		for ( let i = 0; i < RINGS.length; i++ ) {
-			const line = this.lines[i]
-			line.rotation.x = this.time * ( 0.15 + i * 0.1 )
-			line.rotation.y = this.time * ( 0.1 + i * 0.05 )
-			line.material.dashOffset.value = -this.time * ( 1 + i * 0.5 )
-		}
+		this.lines.forEach( ( line, i ) => {
+			line.rotation.x = this.time * ( 0.1 + i * 0.07 ) + i * 0.9
+			line.rotation.y = this.time * ( 0.08 + i * 0.04 )
+			if ( line.material.dashOffset ) line.material.dashOffset.value = -this.time * ( 0.5 + i * 0.25 )
+		} )
 
-		for ( let i = 0; i < LIGHTS.length; i++ ) {
-			const { radius, phiSpeed, thetaSpeed, phiOffset, thetaOffset, phiAmp } = LIGHTS[i]
-			const phi = Math.PI * 0.3 + Math.sin( this.time * phiSpeed + phiOffset ) * phiAmp
-			const theta = Math.PI / 2 - this.time * thetaSpeed - thetaOffset
-			this.lights[i].position.setFromSphericalCoords( radius, phi, theta )
-		}
+		// The lights turn together. As they rise, the three prints of a shadow slide over each other
+		// into black; at the same height, they always add up to the same white.
+		const height = 1.16 + Math.sin( this.time * 0.35 ) * 0.14
+		this.lights.forEach( ( light, i ) => {
+			light.position.setFromSphericalCoords( 12, Math.PI / 2 - height, this.time * 0.12 + i * Math.PI * 2 / 3 )
+			light.intensity = Math.PI / Math.sin( height )
+		} )
 	}
 
 	// Narrow screens back the camera away so the whole sculpture still fits the width.

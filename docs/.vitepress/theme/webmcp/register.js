@@ -3,7 +3,8 @@
 // The current draft (webmachinelearning.github.io/webmcp) exposes
 // `document.modelContext.registerTool( tool, { signal } )`: it returns a
 // promise, unregisters when the signal aborts, calls `execute( input, { signal } )`
-// and serialises whatever it returns to JSON.
+// and serialises whatever it returns to JSON. `waitForToolsUntil( promise )` tells
+// consumers to wait for tools that register late, before they read the tool list.
 // Chrome's early preview and the MCP-B polyfill expose `navigator.modelContext`
 // instead, unregister with `unregisterTool( name )` or the returned handle, and
 // expect an MCP result `{ content: [{ type: 'text', text }] }`.
@@ -54,6 +55,14 @@ export function registerTools( tools, { scope = globalThis, onError = () => {} }
 		} catch ( error ) {
 			onError( tool.name, error )
 		}
+	}
+
+	// Registration is asynchronous: consumers reading the tools now should wait for it.
+	try {
+		Promise.resolve( context.waitForToolsUntil?.( Promise.all( handles.map( ( { handle } ) => handle.catch( () => {} ) ) ) ) )
+			.catch( error => onError( 'waitForToolsUntil', error ) )
+	} catch ( error ) {
+		onError( 'waitForToolsUntil', error )
 	}
 
 	return () => {

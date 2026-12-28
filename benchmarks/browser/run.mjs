@@ -189,6 +189,45 @@ const TABLES = {
 			'upload / frame': row => kb( row.uploadKB ),
 		},
 	},
+	gradient: {
+		title: 'Gradient line, every point moved each frame',
+		columns: {
+			'points': row => row.points.toLocaleString( 'en-US' ),
+			'mode': row => row.mode === row.path ? row.mode : `${ row.mode } → ${ row.path }`,
+			'setPositions': row => ms( row.setPositionsMs ),
+			'frame': row => ms( row.frameMs ),
+			'upload / frame': row => kb( row.uploadKB ),
+			'drawn px': row => row.covered,
+			'vs other path': row => row.maxDiff === 0 ? 'identical' : `max diff ${ row.maxDiff }`,
+			'vs plain line': row => `max diff ${ row.plainDiff }`,
+		},
+	},
+	textured: {
+		title: 'Textured line, every point moved each frame',
+		columns: {
+			'points': row => row.points.toLocaleString( 'en-US' ),
+			'mode': row => row.mode === row.path ? row.mode : `${ row.mode } → ${ row.path }`,
+			'setPositions': row => ms( row.setPositionsMs ),
+			'frame': row => ms( row.frameMs ),
+			'upload / frame': row => kb( row.uploadKB ),
+			'drawn px': row => row.covered,
+			'vs other path': row => row.maxDiff === 0 ? 'identical' : `max diff ${ row.maxDiff }`,
+			'vs plain line': row => `max diff ${ row.plainDiff }`,
+		},
+	},
+	width: {
+		title: 'Width-callback line, every point moved each frame',
+		columns: {
+			'points': row => row.points.toLocaleString( 'en-US' ),
+			'mode': row => row.mode === row.path ? row.mode : `${ row.mode } → ${ row.path }`,
+			'setPositions': row => ms( row.setPositionsMs ),
+			'frame': row => ms( row.frameMs ),
+			'upload / frame': row => kb( row.uploadKB ),
+			'drawn px': row => row.covered,
+			'vs other path': row => row.maxDiff === 0 ? 'identical' : `max diff ${ row.maxDiff }`,
+			'vs plain line': row => `max diff ${ row.plainDiff }`,
+		},
+	},
 	growing: {
 		title: 'One point appended each frame',
 		columns: {

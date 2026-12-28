@@ -7,6 +7,7 @@ import { dot, float, Fn, log2, max, mx_noise_float, orthographicDepthToViewZ, pa
 import { LinearMipmapLinearFilter, OrthographicCamera, Vector2, Vector3 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { isMobile } from '@/makio/utils/detect'
 import { SUN } from '@/utils/willowScenery'
 import { MOUND } from '@/utils/willowTree'
 
@@ -21,8 +22,6 @@ const SHADE_WIDTH = 8.6
 /** The shade is looked for from this far in front of the tree to this far behind it. */
 export const SHADE_FRONT = 9
 export const SHADE_BACK = 34
-// The sun's view has little to resolve but leaves: it is drawn at this share of the resolution.
-const SHADE_SCALE = 0.35
 // A shadow takes this long, in world units, to settle in behind what casts it, and its edges
 // blur as it gets farther behind the tree: the sun is a disc, not a point.
 const SHADE_SOFT = 0.7
@@ -43,7 +42,7 @@ export const castsShade = object => {
 /**
  * Returns the shade and how to read it. A `spot` is a point as the sun sees it: across, up,
  * and how far down its light. `map` is the picture of the shade to read: `cast`, which
- * redraws the shade for the frame when it is read, or `drawn`, the picture as it stands,
+ * keeps the shade up to date when it is read, or `drawn`, the picture as it stands,
  * which is what the scene's own materials read while the scene is being drawn.
  */
 export function createShade() {
@@ -72,9 +71,11 @@ export function createShade() {
 	} )
 
 	// Only the depth of the sun's view is read: how far the light gets before a leaf.
+	// The sun's view has little to resolve but leaves: it is drawn at this share of the resolution.
+	const shadeScale = isMobile ? ( stage3d.isWebGPU ? 0.22 : 0.16 ) : 0.35
 	const view = pass( stage3d.scene, sun, { samples: 0 } )
 	view.name = 'Willow shade'
-	view.setResolutionScale( SHADE_SCALE )
+	view.setResolutionScale( shadeScale )
 	const depth = view.getTextureNode( 'depth' )
 
 	// The sun's view, softened into something a shader can read: around each of the sun's rays,
@@ -99,15 +100,36 @@ export function createShade() {
 		}
 		return vec4( stopped.mul( kept ).div( 5 ), where.mul( kept ).div( 5 ), 0, 1 )
 	} )()
-	const cast = rtt( softened, null, null, { resolutionScale: SHADE_SCALE, depthBuffer: false, generateMipmaps: true, minFilter: LinearMipmapLinearFilter } )
+	const castOptions = isMobile
+		? { resolutionScale: shadeScale, depthBuffer: false, generateMipmaps: false }
+		: { resolutionScale: shadeScale, depthBuffer: false, generateMipmaps: true, minFilter: LinearMipmapLinearFilter }
+	const cast = rtt( softened, null, null, castOptions )
+	// The wind is slow: the sun looks at the tree every other frame.
+	const redraw = cast.updateBefore.bind( cast )
+	let evenFrame = false
+	cast.updateBefore = frame => {
+		evenFrame = !evenFrame
+		if ( evenFrame ) redraw( frame )
+	}
+	const crown = isMobile ? rtt( Fn( () => {
+		const texel = vec2( 1 ).div( screenSize )
+		let sum = float( 0 )
+		for ( const corner of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]] ) {
+			sum = sum.add( cast.sample( screenUV.add( texel.mul( vec2( ...corner ) ) ) ).r )
+		}
+		return vec4( vec3( sum.div( 5 ) ), 1 )
+	} )(), null, null, { resolutionScale: shadeScale * 0.125, depthBuffer: false, generateMipmaps: false } ) : null
 	const drawn = texture( cast.renderTarget.texture )
 
 	/** Where the sun's view shows a spot, as the place to read in a picture of the shade. */
 	const seenAt = spot => vec2( spot.x.div( spread.x ).mul( 0.5 ).add( 0.5 ), spot.y.div( spread.y ).mul( -0.5 ).add( 0.5 ) )
 	/** How much of the sun's light the tree keeps from a spot, 0 to 1. */
 	const shadedAt = ( map, spot ) => {
-		const blur = log2( max( spot.z.sub( SUN_STANDOFF ), 0 ).mul( SHADE_BLUR ).add( 1 ) )
-		const tree = map.sample( seenAt( spot ) ).level( blur ).toVar()
+		const sampled = map.sample( seenAt( spot ) )
+		const tree = ( isMobile
+			? sampled
+			: sampled.level( log2( max( spot.z.sub( SUN_STANDOFF ), 0 ).mul( SHADE_BLUR ).add( 1 ) ) )
+		).toVar()
 		const blocked = tree.g.div( max( tree.r, 0.001 ) ).mul( sun.far )
 		return tree.r.mul( smoothstep( 0, SHADE_SOFT, spot.z.sub( blocked ) ) )
 	}
@@ -123,10 +145,12 @@ export function createShade() {
 		upward,
 		spread,
 		cast,
+		crown,
 		seenAt,
 		shadedAt,
 		litAt,
 		dispose() {
+			crown?.dispose()
 			cast.dispose()
 			view.dispose()
 		},

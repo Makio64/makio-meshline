@@ -210,8 +210,9 @@ class Strokes {
 	colors = []
 
 	/** With `sway`, every stroke moves in the wind: a batch of plants. */
-	constructor( { sway = false } = {} ) {
+	constructor( { sway = false, mirrored = true } = {} ) {
 		this.sway = sway
+		this.mirrored = mirrored
 	}
 
 	/**
@@ -267,6 +268,7 @@ class Strokes {
 		if ( this.sway ) line.positionFn( swaying )
 		// Near the camera a stroke fades out through the samples of each pixel, not in dots.
 		line.build().material.alphaToCoverage = true
+		if ( !this.mirrored ) line.layers.set( VIEW_ONLY )
 		return line
 	}
 }
@@ -901,9 +903,11 @@ function persimmon( site, x, z ) {
 		for ( let shoot = depth > 2 ? randomInt( 2, 3 ) : 2; shoot > 0; shoot-- ) {
 			const angle = random( 0, TAU )
 			const spread = random( 0.55, 0.95 )
-			const direction = [dx * 0.6 + Math.cos( angle ) * spread, dy * 0.6 + random( 0.2, 0.55 ), dz * 0.6 + Math.sin( angle ) * spread]
-			const norm = Math.hypot( ...direction )
-			grow( end, direction.map( value => value / norm ), length * random( 0.62, 0.8 ), width * 0.62, depth - 1 )
+			const dirX = dx * 0.6 + Math.cos( angle ) * spread
+			const dirY = dy * 0.6 + random( 0.2, 0.55 )
+			const dirZ = dz * 0.6 + Math.sin( angle ) * spread
+			const invNorm = 1 / Math.sqrt( dirX * dirX + dirY * dirY + dirZ * dirZ )
+			grow( end, [dirX * invNorm, dirY * invNorm, dirZ * invNorm], length * random( 0.62, 0.8 ), width * 0.62, depth - 1 )
 		}
 	}
 	grow( [x, 0, z], [random( -0.12, 0.12 ), 1, random( -0.12, 0.12 )], random( 1.5, 2 ), 0.28, 4 )
@@ -919,7 +923,7 @@ const TREES = { persimmon, pine, maple }
  */
 function stoneLantern( site, x, z, lit, size = 1, y = 0 ) {
 	const [wx, wz] = site.spot( x, z )
-	if ( Math.hypot( wx, wz ) < GRASS_DETAIL ) {
+	if ( wx * wx + wz * wz < GRASS_DETAIL * GRASS_DETAIL ) {
 		// Each one stands turned its own way.
 		const stand = new Site( site.village, wx, wz, site.yaw + dice( wx, wz ) * 1.4, site.y + y * M )
 		const box = half => rect( half * size, half * size )
@@ -1094,11 +1098,18 @@ function shoreOf( { cx, cz, half, radius } ) {
 	const outline = ( out = 0 ) => around.map( ( [x, z], i ) => {
 		const [ax, az] = around[( i + SHORE_STEPS - 1 ) % SHORE_STEPS]
 		const [bx, bz] = around[( i + 1 ) % SHORE_STEPS]
-		const length = Math.hypot( bx - ax, bz - az )
+		const dx = bx - ax
+		const dz = bz - az
+		const length = Math.sqrt( dx * dx + dz * dz )
 		// The outline turns with the angle, so the water is on the right of its way.
-		return [x + ( bz - az ) / length * out, z - ( bx - ax ) / length * out]
+		return [x + dz / length * out, z - dx / length * out]
 	} )
-	const holds = ( x, z, inset = 0 ) => Math.hypot( x - cx, z - cz ) < reach( Math.atan2( z - cz, x - cx ) ) - inset
+	const holds = ( x, z, inset = 0 ) => {
+		const dx = x - cx
+		const dz = z - cz
+		const r = reach( Math.atan2( dz, dx ) ) - inset
+		return dx * dx + dz * dz < r * r
+	}
 	const rim = inset => {
 		const angle = random( 0, TAU )
 		return [cx + Math.cos( angle ) * ( reach( angle ) - inset ), cz + Math.sin( angle ) * ( reach( angle ) - inset )]
@@ -1127,7 +1138,7 @@ function shoreOf( { cx, cz, half, radius } ) {
 function mound( site, shore, height = PLOT_HEIGHT ) {
 	const island = site.child( shore.cx, shore.cz, 0 )
 	const ring = shore.outline( -TURF_RING / 2 )
-	const radii = ring.map( ( [x, z] ) => Math.hypot( x, z ) )
+	const radii = ring.map( ( [x, z] ) => Math.sqrt( x * x + z * z ) )
 	// Each ring laps the one outside it. They lie in one plane and wear one paint, so the lap never shows.
 	const step = TURF_RING * 0.8 / Math.max( ...radii )
 	let scale = 1
@@ -1160,7 +1171,9 @@ function blades( site, shore, clear, density ) {
 	const edge = shore.outline( -0.15 )
 	edge.forEach( ( [x0, z0], i ) => {
 		const [x1, z1] = edge[( i + 1 ) % edge.length]
-		const length = Math.hypot( x1 - x0, z1 - z0 )
+		const dx = x1 - x0
+		const dz = z1 - z0
+		const length = Math.sqrt( dx * dx + dz * dz )
 		for ( let d = random( 0, 0.3 ); d < length; d += random( 0.12, 0.3 ) / density ) {
 			grass( site, shore.cx + x0 + ( x1 - x0 ) * d / length + random( -0.4, 0.4 ), 0, shore.cz + z0 + ( z1 - z0 ) * d / length + random( -0.4, 0.4 ), random( 0.35, 0.95 ) )
 		}
@@ -1339,7 +1352,7 @@ function buildFarmstead( plan, site ) {
 		return roofs.some( ( [bx, bz, hx, hz] ) => Math.abs( x - bx ) < hx && Math.abs( z - bz ) < hz )
 	}
 	// Level of detail: far from the middle no camera comes near enough to tell the tufts apart.
-	const density = Math.hypot( site.x, site.z ) < GRASS_DETAIL ? 1 : 0.4
+	const density = site.x * site.x + site.z * site.z < GRASS_DETAIL * GRASS_DETAIL ? 1 : 0.4
 	blades( site, shore, clear, density )
 	flowers( site, shore, clear )
 	// Boulders lie where the turf meets the water.
@@ -1410,9 +1423,11 @@ function wandering( points, keep ) {
 			continue
 		}
 		const [from, to] = [corners[i - 1], corners[i + 1]].map( ( [ox, oz] ) => {
-			const length = Math.hypot( ox - x, oz - z )
+			const dx = ox - x
+			const dz = oz - z
+			const length = Math.sqrt( dx * dx + dz * dz )
 			const along = Math.min( LANE_BEND, length * 0.45 ) / length
-			return [x + ( ox - x ) * along, z + ( oz - z ) * along]
+			return [x + dx * along, z + dz * along]
 		} )
 		for ( let step = 0; step <= 4; step++ ) {
 			const t = step / 4
@@ -1426,8 +1441,10 @@ function wandering( points, keep ) {
 	for ( let i = 1; i < rounded.length; i++ ) {
 		const [ax, az] = rounded[i - 1]
 		const [bx, bz] = rounded[i]
-		const pieces = Math.max( 1, Math.round( Math.hypot( bx - ax, bz - az ) / 5 ) )
-		for ( let piece = 1; piece < pieces; piece++ ) stepped.push( [ax + ( bx - ax ) * piece / pieces, az + ( bz - az ) * piece / pieces] )
+		const dx = bx - ax
+		const dz = bz - az
+		const pieces = Math.max( 1, Math.round( Math.sqrt( dx * dx + dz * dz ) / 5 ) )
+		for ( let piece = 1; piece < pieces; piece++ ) stepped.push( [ax + dx * piece / pieces, az + dz * piece / pieces] )
 		stepped.push( rounded[i] )
 	}
 	const phase = random( 0, TAU )
@@ -1437,12 +1454,16 @@ function wandering( points, keep ) {
 		if ( fixed[i] ) return [x, z]
 		const [ax, az] = stepped[i - 1]
 		const [bx, bz] = stepped[i + 1]
-		walked += Math.hypot( x - ax, z - az )
+		const dax = x - ax
+		const daz = z - az
+		walked += Math.sqrt( dax * dax + daz * daz )
 		// No wandering right next to an end or a joint: the lane has to arrive there.
 		const free = Math.min( 1, ...[-2, -1, 1, 2].map( step => fixed[i + step] ?? true ? Math.abs( step ) / 3 : 1 ) )
 		const stray = ( Math.sin( walked * 0.13 + phase ) * 0.7 + Math.sin( walked * 0.047 + phase * 2 ) * 0.75 ) * free
-		const length = Math.hypot( bx - ax, bz - az ) || 1
-		return [x + ( bz - az ) / length * stray, z - ( bx - ax ) / length * stray]
+		const dbx = bx - ax
+		const dbz = bz - az
+		const length = Math.sqrt( dbx * dbx + dbz * dbz ) || 1
+		return [x + dbz / length * stray, z - dbx / length * stray]
 	} )
 }
 
@@ -1481,8 +1502,9 @@ function layLanes( village, canals, steads, islands, onMound ) {
 		joints.add( canals.at( way.at( -1 ) ).join() )
 		ways.push( [...lead, ...way.map( canals.at )] )
 	}
+	const distSq2 = ( [x, z] ) => x * x + z * z
 	// The farmsteads nearest the middle are joined first, each to the lanes already laid.
-	const nearestFirst = [...steads].sort( ( a, b ) => Math.hypot( ...a.gate ) - Math.hypot( ...b.gate ) )
+	const nearestFirst = [...steads].sort( ( a, b ) => distSq2( a.gate ) - distSq2( b.gate ) )
 	nearestFirst.forEach( ( stead, i ) => {
 		const start = canals.nearest( ...stead.gate, open )
 		if ( start < 0 ) return
@@ -1501,8 +1523,9 @@ function layLanes( village, canals, steads, islands, onMound ) {
 		walk( way, [site.spot( shore.cx + Math.cos( angle ) * landing, shore.cz + Math.sin( angle ) * landing )] )
 	}
 	// And one way out, to wherever the plain goes.
-	const away = [...joined].sort( ( a, b ) => Math.hypot( ...canals.at( b ) ) - Math.hypot( ...canals.at( a ) ) )[0]
-	const out = away === undefined ? null : canals.route( away, node => Math.hypot( ...canals.at( node ) ) > LAND_REACH * 0.8, cost )
+	const away = [...joined].sort( ( a, b ) => distSq2( canals.at( b ) ) - distSq2( canals.at( a ) ) )[0]
+	const outReachSq = ( LAND_REACH * 0.8 ) ** 2
+	const out = away === undefined ? null : canals.route( away, node => distSq2( canals.at( node ) ) > outReachSq, cost )
 	// A lane that already reaches that far needs no way out: one corner is no lane.
 	if ( out?.length > 1 ) walk( out.reverse() )
 
@@ -1515,13 +1538,15 @@ function layLanes( village, canals, steads, islands, onMound ) {
 		lane.forEach( ( [x, z], i ) => {
 			if ( !i ) return
 			const [ax, az] = lane[i - 1]
-			const length = Math.hypot( x - ax, z - az ) || 1
-			const [nx, nz] = [( z - az ) / length, ( ax - x ) / length]
-			const density = Math.hypot( x, z ) < GRASS_DETAIL ? 1 : 0.4
+			const dx = x - ax
+			const dz = z - az
+			const length = Math.sqrt( dx * dx + dz * dz ) || 1
+			const [nx, nz] = [dz / length, -dx / length]
+			const density = x * x + z * z < GRASS_DETAIL * GRASS_DETAIL ? 1 : 0.4
 			// Grass edges the lane on both sides.
 			for ( let d = random( 0, 0.6 ); d < length; d += random( 0.55, 1.2 ) * M / density ) {
 				const off = pickInArray( [-1, 1] ) * random( 0.42, 0.7 ) * M
-				grass( plain, ( ax + ( x - ax ) * d / length + nx * off ) / M, LANE_HEIGHT, ( az + ( z - az ) * d / length + nz * off ) / M, random( 0.14, 0.36 ) )
+				grass( plain, ( ax + dx * d / length + nx * off ) / M, LANE_HEIGHT, ( az + dz * d / length + nz * off ) / M, random( 0.14, 0.36 ) )
 			}
 		} )
 	}
@@ -1530,9 +1555,11 @@ function layLanes( village, canals, steads, islands, onMound ) {
 	const beside = ( lane, i, off ) => {
 		const [x, z] = lane[i]
 		const [ax, az] = lane[i - 1]
-		const length = Math.hypot( x - ax, z - az ) || 1
+		const dx = x - ax
+		const dz = z - az
+		const length = Math.sqrt( dx * dx + dz * dz ) || 1
 		// `yaw` turns a site so that its x runs along the lane.
-		return { x: ( x + ( z - az ) / length * off * M ) / M, z: ( z - ( x - ax ) / length * off * M ) / M, yaw: Math.atan2( z - az, x - ax ) }
+		return { x: ( x + dz / length * off * M ) / M, z: ( z - dx / length * off * M ) / M, yaw: Math.atan2( dz, dx ) }
 	}
 	const shrines = []
 	const claims = lanes.map( path => ( { path, radius: LANE_CLAIM } ) )
@@ -1557,7 +1584,7 @@ function layLanes( village, canals, steads, islands, onMound ) {
 				// small torii, a lantern and a cedar or two at its back.
 				const at = beside( lane, i, side * 2.9 )
 				const spot = [at.x * M, at.z * M]
-				if ( onMound( spot, 6 ) || shrines.some( ( [sx, sz] ) => Math.hypot( sx - spot[0], sz - spot[1] ) < 45 ) ) continue
+				if ( onMound( spot, 6 ) || shrines.some( ( [sx, sz] ) => ( sx - spot[0] ) ** 2 + ( sz - spot[1] ) ** 2 < 2025 ) ) continue
 				shrines.push( spot )
 				// The shrine stands to one side of the lane and its z, its front, points back at it.
 				const hump = new Site( village, spot[0], spot[1], at.yaw + ( side > 0 ? 0 : Math.PI ), PLOT_HEIGHT * M )
@@ -1575,9 +1602,11 @@ function layLanes( village, canals, steads, islands, onMound ) {
 	// A lantern lights the gate of a farmstead whose lamps are lit.
 	for ( const { gate, door, lit } of steads ) {
 		if ( !lit || random() < 0.35 ) continue
-		const length = Math.hypot( gate[0] - door[0], gate[1] - door[1] ) || 1
+		const dx = gate[0] - door[0]
+		const dz = gate[1] - door[1]
+		const length = Math.sqrt( dx * dx + dz * dz ) || 1
 		const side = pickInArray( [-1, 1] ) * 0.62 * M
-		stoneLantern( plain, ( gate[0] + ( gate[1] - door[1] ) / length * side ) / M, ( gate[1] - ( gate[0] - door[0] ) / length * side ) / M, true, 0.85, LANE_HEIGHT )
+		stoneLantern( plain, ( gate[0] + dz / length * side ) / M, ( gate[1] - dx / length * side ) / M, true, 0.85, LANE_HEIGHT )
 	}
 	return { lanes, claims }
 }
@@ -1590,7 +1619,9 @@ function meadowGrass( site, shore, taken, density ) {
 	const edge = shore.outline( -0.15 )
 	edge.forEach( ( [x0, z0], i ) => {
 		const [x1, z1] = edge[( i + 1 ) % edge.length]
-		const length = Math.hypot( x1 - x0, z1 - z0 )
+		const dx = x1 - x0
+		const dz = z1 - z0
+		const length = Math.sqrt( dx * dx + dz * dz )
 		for ( let d = random( 0, 0.8 ); d < length; d += random( 0.45, 0.9 ) / density ) {
 			const x = shore.cx + x0 + ( x1 - x0 ) * d / length + random( -0.4, 0.4 )
 			const z = shore.cz + z0 + ( z1 - z0 ) * d / length + random( -0.4, 0.4 )
@@ -1678,7 +1709,7 @@ function planLands( village, steads, clearAzimuth, onMound ) {
 		const shore = shoreOf( { cx: 0, cz: 0, half, radius } )
 		mound( site, shore, LAND_HEIGHT )
 		claims.push( { area: shore.outline( SHORE_CLAIM ).map( point => site.spot( ...point ) ) } )
-		lands.push( { x, z, site, shore, near: Math.hypot( x, z ) < GRASS_DETAIL, ...more } )
+		lands.push( { x, z, site, shore, near: x * x + z * z < GRASS_DETAIL * GRASS_DETAIL, ...more } )
 	}
 
 	// The grounds of a house: a little land all around its mound, more behind it than in front.
@@ -1691,7 +1722,7 @@ function planLands( village, steads, clearAzimuth, onMound ) {
 		land( x, z, stead.site.yaw, half, radius, { grounds: true } )
 	}
 
-	const wet = ( x, z, reach ) => steads.some( ( { water } ) => water && Math.hypot( water[0] - x, water[1] - z ) < reach + 8 )
+	const wet = ( x, z, reach ) => steads.some( ( { water } ) => water && ( water[0] - x ) ** 2 + ( water[1] - z ) ** 2 < ( reach + 8 ) ** 2 )
 	const spots = []
 	// Settle `wanted` islands between two distances from the middle, each apart from the
 	// others, off the mounds and off the view the opening camera has within `open`.
@@ -1705,7 +1736,7 @@ function planLands( village, steads, clearAzimuth, onMound ) {
 			if ( Math.abs( x ) < FIELD_HALF + reach && Math.abs( z ) < FIELD_HALF + reach ) continue
 			if ( offView( x, z ) < 0.6 && distance < open ) continue
 			if ( wet( x, z, reach ) || onMound( [x, z], reach / M + 3 ) ) continue
-			if ( spots.some( ( [sx, sz, taken] ) => Math.hypot( sx - x, sz - z ) < taken + reach + 10 ) ) continue
+			if ( spots.some( ( [sx, sz, taken] ) => ( sx - x ) ** 2 + ( sz - z ) ** 2 < ( taken + reach + 10 ) ** 2 ) ) continue
 			spots.push( [x, z, reach] )
 			land( x, z, random( 0, TAU ), planned.half, planned.radius, { island: true, place: planned.place } )
 			settled++
@@ -1725,15 +1756,27 @@ function dressLands( lands, steads, lanes ) {
 	const stretches = lanes.flatMap( lane => lane.slice( 1 ).map( ( to, i ) => [...lane[i], ...to] ) )
 	for ( const { x, z, site, shore, near, grounds, place } of lands ) {
 		// Only the mounds and the lanes that come near this land can be in its way.
-		const reach = ( Math.hypot( ...shore.span ) + 2 ) * M
-		const mounds = steads.filter( stead => Math.hypot( stead.site.x - x, stead.site.z - z ) < reach + 40 )
-		const ways = stretches.filter( ( [ax, az, bx, bz] ) => Math.hypot( ( ax + bx ) / 2 - x, ( az + bz ) / 2 - z ) < reach + Math.hypot( bx - ax, bz - az ) )
+		const reach = ( Math.sqrt( shore.span[0] ** 2 + shore.span[1] ** 2 ) + 2 ) * M
+		const mounds = steads.filter( stead => ( stead.site.x - x ) ** 2 + ( stead.site.z - z ) ** 2 < ( reach + 40 ) ** 2 )
+		const ways = stretches.filter( ( [ax, az, bx, bz] ) => {
+			const dx = ( ax + bx ) * 0.5 - x
+			const dz = ( az + bz ) * 0.5 - z
+			const segX = bx - ax
+			const segZ = bz - az
+			const limit = reach + Math.sqrt( segX * segX + segZ * segZ )
+			return dx * dx + dz * dz < limit * limit
+		} )
+		const laneHalfSq = ( LANE_WIDTH * M * 0.6 ) ** 2
 		const taken = ( px, pz ) => {
 			const [wx, wz] = site.spot( px, pz )
 			if ( mounds.some( stead => stead.shore.holds( ...stead.site.local( wx, wz ), -0.6 ) ) ) return true
 			return ways.some( ( [ax, az, bx, bz] ) => {
-				const along = Math.min( 1, Math.max( 0, ( ( wx - ax ) * ( bx - ax ) + ( wz - az ) * ( bz - az ) ) / ( ( bx - ax ) ** 2 + ( bz - az ) ** 2 || 1 ) ) )
-				return Math.hypot( wx - ax - ( bx - ax ) * along, wz - az - ( bz - az ) * along ) < LANE_WIDTH * M * 0.6
+				const segX = bx - ax
+				const segZ = bz - az
+				const along = Math.min( 1, Math.max( 0, ( ( wx - ax ) * segX + ( wz - az ) * segZ ) / ( segX * segX + segZ * segZ || 1 ) ) )
+				const dx = wx - ax - segX * along
+				const dz = wz - az - segZ * along
+				return dx * dx + dz * dz < laneHalfSq
 			} )
 		}
 		place?.build( site, shore, taken, near )
@@ -1870,9 +1913,12 @@ function createSmoke( paint ) {
 	return smoke
 }
 
+// Trim, recessed openings and flat ground do not read in rippled canal reflections.
+const UNMIRRORED = new Set( ['blade', 'thatchEdge', 'char', 'deck', 'window', 'pane', 'door', 'noren', 'granite', 'earth'] )
+
 // Like MeshLine, dispose() leaves the scene and frees everything it holds.
 class Village extends Group {
-	batches = { strokes: new Strokes(), foliage: new Strokes( { sway: true } ) }
+	batches = { strokes: new Strokes(), foliage: new Strokes( { sway: true, mirrored: !isMobile } ) }
 	// The ground the village takes from the rice, in world units: `{ area }` for a closed
 	// outline of [x, z] points, `{ path, radius }` for the ground along a line.
 	claims = []
@@ -1892,8 +1938,8 @@ class Village extends Group {
 				// What lies flat on the ground would only shadow itself, in stripes, under so low a sun.
 				castShadow: !['grass', 'earth', 'blade'].includes( name ),
 				overlay: Boolean( look.shade || look.glow ),
-				// Blades of grass and washes of shade or lamplight are lost in the ripples.
-				mirrored: name !== 'blade' && !look.shade && !look.glow,
+				// Tiny trim, flat surfaces and washes of shade or lamplight are lost in the ripples.
+				mirrored: !UNMIRRORED.has( name ) && !look.shade && !look.glow,
 			} )
 		}
 
@@ -1905,7 +1951,7 @@ class Village extends Group {
 		this.sun.castShadow = true
 		const { shadow } = this.sun
 		// A coarse map and a wide filter: shadows here are soft shapes, not outlines.
-		shadow.mapSize.setScalar( isMobile ? 1024 : 2048 )
+		shadow.mapSize.setScalar( 1024 )
 		Object.assign( shadow, { bias: -0.0008, normalBias: 0.16, autoUpdate: false, filterNode: softShadow( this.textures.paint ) } )
 		Object.assign( shadow.camera, { left: -SHADOW_REACH, right: SHADOW_REACH, bottom: SHADOW_RISE[0], top: SHADOW_RISE[1], near: 20, far: 380 } )
 		useOpaqueShadowPass( this.sun )

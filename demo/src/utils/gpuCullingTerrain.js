@@ -1,6 +1,7 @@
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js'
 import { Group, MathUtils, Mesh, MeshBasicNodeMaterial, PlaneGeometry, Vector3 } from 'three/webgpu'
 
+import { isMobile } from '@/makio/utils/detect'
 import { linePoints, times } from '@/utils/points'
 
 /**
@@ -41,7 +42,7 @@ export const terrainHeight = ( x, z ) => {
 	for ( let octave = 0, frequency = 0.011, gain = 1; octave < 4; octave++, frequency *= 2.1, gain *= 0.5 ) {
 		ridges += ( 1 - Math.abs( perlin.noise( x * frequency, octave * 9.1, z * frequency ) ) ) ** 2 * gain
 	}
-	const fromPass = Math.abs( Math.hypot( x, z ) - passRadius( Math.atan2( z, x ) ) )
+	const fromPass = Math.abs( Math.sqrt( x * x + z * z ) - passRadius( Math.atan2( z, x ) ) )
 	const valley = MathUtils.smoothstep( fromPass, TUNNEL_HALF_WIDTH + 2, 44 )
 	const rim = 1 - MathUtils.smoothstep( Math.max( Math.abs( x ), Math.abs( z ) ), HALF - 22, HALF )
 	return Math.max( 0, ridges - 0.7 ) ** 1.3 * PEAK * valley * rim
@@ -89,7 +90,8 @@ export const buildTunnel = ( arches, pointsPerArch, pointsPerLap ) => [
  * in the `background` colour that hides whatever dips below the range.
  */
 export const buildGround = ( color, background ) => {
-	const geometry = new PlaneGeometry( TERRAIN_SIZE, TERRAIN_SIZE, TERRAIN_SIZE, TERRAIN_SIZE ).rotateX( -Math.PI * 0.5 )
+	const segments = isMobile ? 128 : 192
+	const geometry = new PlaneGeometry( TERRAIN_SIZE, TERRAIN_SIZE, segments, segments ).rotateX( -Math.PI * 0.5 )
 	const position = geometry.getAttribute( 'position' )
 	for ( let i = 0; i < position.count; i++ ) {
 		position.setY( i, terrainHeight( position.getX( i ), position.getZ( i ) ) - 0.3 )

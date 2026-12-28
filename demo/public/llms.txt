@@ -1,0 +1,30 @@
+# Makio MeshLine demos
+
+> Live, interactive examples of makio-meshline, the thick-line and world-space surface library for Three.js r186+ with `WebGPURenderer` (WebGPU, or its WebGL2 fallback): gradients, dashes, textures, shadows, instancing, TSL shader hooks, GPU storage-buffer positions, GPU picking and chunk culling. Every demo is a small program to read and copy from.
+
+Before writing makio-meshline code, read [llms-full.txt](https://meshline-demo.makio.io/llms-full.txt): setup, rules, the full API, TSL hooks, tested recipes and a troubleshooting table in one file. The npm package ships the same file as `node_modules/makio-meshline/llms-full.txt`.
+
+In a browser with WebMCP, this site registers tools for the agent in the tab: `list_demos` (the catalogue, by menu section), `get_current_demo` (what is on screen and its controls), `open_demo` (puts a demo on screen), `use_demo_control` (presses its buttons and sets its sliders), `get_demo_source` (the deployed source of a demo and the helpers it imports) and `get_agent_reference` (llms-full.txt, or one section).
+
+## Demos
+
+- [All demos](https://meshline-demo.makio.io/): the menu, one page per demo at `/examples/<id>`, each linking its docs page and its source
+- [Sitemap](https://meshline-demo.makio.io/sitemap.xml): every demo page
+
+## Docs
+
+- [Agent reference](https://meshline-demo.makio.io/llms-full.txt): the full library reference, served here as well as on the docs site
+- [Documentation](https://meshline.makio.io/): guides, API reference, TSL hooks, surfaces and GPU entry points
+- [Getting Started](https://meshline.makio.io/guide): installation, `WebGPURenderer` setup and a first line
+- [MeshLine API](https://meshline.makio.io/meshline): every fluent method and option
+- [TSL Hooks](https://meshline.makio.io/hooks): shader hooks and their arguments
+- [World-Space Surfaces](https://meshline.makio.io/surface): lit roads and ribbons, frames, banking, joins and caps
+
+## Optional
+
+- [GPU Picking](https://meshline.makio.io/picking): `MeshLinePicker` and `MeshLinePickerHelper`
+- [GPU Culling](https://meshline.makio.io/gpu-culling): chunk frustum culling into one indirect draw
+- [Experimental GPU Path](https://meshline.makio.io/gpu-path): point-centric WebGPU path with simplification
+- [MeshLineCompute](https://meshline.makio.io/meshline-compute): curves simulated in WebGPU compute
+- [React Three Fiber](https://meshline.makio.io/react-three-fiber): a declarative `<MeshLine>` wrapper to copy
+- [Vue](https://meshline.makio.io/vue): a declarative `<MeshLine>` wrapper for Vue 3 and TresJS

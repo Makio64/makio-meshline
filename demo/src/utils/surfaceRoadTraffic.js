@@ -281,6 +281,7 @@ export class RoadTraffic {
 	} ) )
 	active = 0
 	pace = 1
+	lampsDirty = true
 	// Counts the routes driven, for whatever draws the road again when it changes.
 	route = 0
 	closed = false
@@ -365,6 +366,7 @@ export class RoadTraffic {
 			for ( const car of this.cars ) car.phase *= this.circuit / previousCircuit
 		}
 		for ( const mesh of this.meshes ) mesh.count = mesh === this.wheels ? active * 4 : active
+		this.lampsDirty = true
 		this.update( 0 )
 	}
 
@@ -407,7 +409,7 @@ export class RoadTraffic {
 			// A row lies across the bisector of its two segments, level, then rolled by its bank:
 			// the yaw, climb, bank recipe the surface and the bridge piers share.
 			_forward.addVectors( _rear, _front ).normalize()
-			_euler.set( -Math.atan2( _forward.y, Math.hypot( _forward.x, _forward.z ) ), Math.atan2( _forward.x, _forward.z ), bank[row], 'YXZ' )
+			_euler.set( -Math.atan2( _forward.y, Math.sqrt( _forward.x * _forward.x + _forward.z * _forward.z ) ), Math.atan2( _forward.x, _forward.z ), bank[row], 'YXZ' )
 			_frame.setFromEuler( _euler )
 			_left.set( 1, 0, 0 ).applyQuaternion( _frame ).toArray( left, offset )
 			_up.set( 0, 1, 0 ).applyQuaternion( _frame ).toArray( up, offset )
@@ -550,6 +552,7 @@ export class RoadTraffic {
 		const acceleration = pace ** 2
 		const topSpeed = TOP_SPEED * pace
 		const foresight = FORESIGHT / pace
+		let lampsDirty = this.lampsDirty
 
 		for ( let index = 0; index < active; index++ ) {
 			const car = cars[index]
@@ -575,11 +578,18 @@ export class RoadTraffic {
 			car.spin = ( car.spin + travelled / WHEEL_RADIUS ) % ( Math.PI * 2 )
 			this.placeCar( car, index, seconds )
 			// The lamps come on with the brakes and stay on until the car has let them go.
-			car.braking = car.accel < ( car.braking ? -0.5 : -1.8 )
-			this.lamps.setColorAt( index, car.braking ? BRAKE : TAIL )
+			const braking = car.accel < ( car.braking ? -0.5 : -1.8 )
+			if ( braking !== car.braking || this.lampsDirty ) {
+				car.braking = braking
+				this.lamps.setColorAt( index, braking ? BRAKE : TAIL )
+				lampsDirty = true
+			}
 		}
 		for ( const mesh of this.meshes ) mesh.instanceMatrix.needsUpdate = true
-		this.lamps.instanceColor.needsUpdate = true
+		if ( lampsDirty ) {
+			this.lamps.instanceColor.needsUpdate = true
+			this.lampsDirty = false
+		}
 	}
 
 	/** Stand the car on its two axles, which gives it the heading, pitch and roll of the deck under it. */

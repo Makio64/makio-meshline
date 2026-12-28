@@ -7,13 +7,14 @@ import { MeshLine } from 'makio-meshline'
 import { DirectionalLight, DoubleSide, HemisphereLight, PointLight } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { createBloomPipeline } from '@/utils/bloomPipeline'
 import { createDemoControls } from '@/utils/demoControls'
 import { linePoints } from '@/utils/points'
 import { createStudio, createTextures, FLOOR_Y, SKY_TOP } from '@/utils/surfaceStudio'
 
 const POINT_COUNT = 96
-const BASE_CAMERA_RADIUS = 12.5
-const PORTRAIT_FIT_ASPECT = 0.66
+const BASE_CAMERA_RADIUS = 11
+const PORTRAIT_FIT_ASPECT = 1.18
 const ROUTE_HALF_LENGTH = 6.2
 const ROUTE_SWING = 1.55
 const ACCENT = '#73e2ff'
@@ -42,7 +43,7 @@ export default class SurfaceExample {
 			minPhi: 0.55,
 			maxPhi: 1.42,
 			minRadius: 8,
-			maxRadius: 24,
+			maxRadius: 28,
 			autoRotate: 0.00002,
 		} )
 		this.onResize()
@@ -50,6 +51,7 @@ export default class SurfaceExample {
 		createStudio()
 		this.createSurfaces()
 		this.createLights()
+		createBloomPipeline( { strength: 0.18, radius: 0.4, threshold: 0.8, resolutionScale: 0.25, opaque: true } )
 
 		this.controls = createDemoControls(
 			[{ id: 'wireframe', label: 'Wireframe', key: 'W', pressed: false, onClick: this.toggleWireframe }],
@@ -103,7 +105,7 @@ export default class SurfaceExample {
 		const key = new DirectionalLight( 0xffe7c2, 3.2 )
 		key.position.set( -4, 8, 7 )
 		this.accent = new PointLight( 0x7d6cff, 34, 18, 2 )
-		stage3d.add( new HemisphereLight( 0xbadfff, 0x170c2b, 1.2 ), key, this.accent )
+		stage3d.add( new HemisphereLight( 0xbadfff, 0x8580c8, 1.2 ), key, this.accent )
 	}
 
 	toggleWireframe = () => {

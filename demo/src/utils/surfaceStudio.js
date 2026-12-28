@@ -2,7 +2,7 @@
  * Staging of the Surface Studio demo: the backdrop, the baked soft-box environment,
  * the reflective floor and the canvas-painted textures its ribbons map.
  */
-import { color, float, Fn, fract, fwidth, min, mix, positionLocal, positionWorldDirection, reflector, smoothstep, uv, vec4 } from 'three/tsl'
+import { color, exp, fract, fwidth, min, mix, positionLocal, smoothstep, vec4 } from 'three/tsl'
 import {
 	BackSide,
 	BoxGeometry,
@@ -12,7 +12,6 @@ import {
 	DoubleSide,
 	Mesh,
 	MeshBasicMaterial,
-	MeshBasicNodeMaterial,
 	NoColorSpace,
 	PlaneGeometry,
 	PMREMGenerator,
@@ -22,12 +21,14 @@ import {
 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
-import { isMobile } from '@/makio/utils/detect'
+import { createMirrorFloor, mirroredBackdrop } from '@/utils/mirrorFloor'
 
 export const FLOOR_Y = -1.7
 export const SKY_TOP = 0x03060C
 const SKY_HORIZON = 0x10213A
 const FLOOR_BASE = 0x060B14
+// How much brighter its middle is lit, and darker the rest.
+const FLOOR_POOL = 0.4
 
 // The room around the ribbons: backdrop, baked reflections and reflective floor.
 export function createStudio() {
@@ -38,11 +39,8 @@ export function createStudio() {
 
 // A studio cyclorama: a soft glow on the horizon fading to near black above.
 function createBackdrop() {
-	stage3d.scene.backgroundNode = Fn( () => {
-		const elevation = positionWorldDirection.y
-		const glow = smoothstep( -0.05, 0.42, elevation ).oneMinus()
-		return vec4( mix( color( SKY_TOP ), color( SKY_HORIZON ), glow.mul( glow ) ), 1 )
-	} )()
+	const wall = height => mix( color( SKY_TOP ), color( SKY_HORIZON ), exp( height.mul( -5 ) ) )
+	stage3d.scene.backgroundNode = mirroredBackdrop( wall, color( FLOOR_BASE ).mul( 1 - FLOOR_POOL ) )
 }
 
 // Three soft boxes in a dark room, baked once into a PMREM: the metallic
@@ -71,37 +69,15 @@ function createEnvironment() {
 	} )
 }
 
-// A glossy studio floor: a softly blurred reflection of both ribbons, a
-// faint one-unit grid for scale, and a radial fade into the backdrop.
+// A glossy studio floor: it mirrors both ribbons, softer the higher they fly, and carries a faint one-unit grid for scale.
 function createFloor() {
-	const reflection = stage3d.own( reflector( {
-		resolutionScale: isMobile ? 0.35 : 0.5,
-		generateMipmaps: true,
-		bounces: false,
-		samples: 0,
-	} ) )
-	reflection.levelNode = float( 2.4 )
-
 	const coordinate = positionLocal.xy
 	const gridDistance = fract( coordinate.sub( 0.5 ) ).sub( 0.5 ).abs().div( fwidth( coordinate ) )
 	const gridLine = min( gridDistance.x, gridDistance.y, 1 ).oneMinus()
-	const radial = uv().sub( 0.5 ).length()
-	const reach = smoothstep( 0.08, 0.44, radial ).oneMinus()
-	const gridReach = smoothstep( 0.04, 0.3, radial ).oneMinus()
+	const grid = vec4( color( 0x5D8BC0 ), gridLine.mul( smoothstep( 13, 2, coordinate.length() ) ).mul( 0.1 ) )
 
-	const material = new MeshBasicNodeMaterial( { transparent: true, depthWrite: false } )
-	material.colorNode = Fn( () => {
-		const mirrored = mix( color( FLOOR_BASE ), reflection.rgb, 0.3 )
-		const grid = color( 0x5D8BC0 ).mul( gridLine.mul( gridReach ).mul( 0.07 ) )
-		return vec4( mirrored.add( grid ), 1 )
-	} )()
-	material.opacityNode = reach
-
-	const floor = new Mesh( new PlaneGeometry( 44, 44 ), material )
-	floor.renderOrder = -1
-	floor.rotation.x = -Math.PI * 0.5
+	const floor = createMirrorFloor( { radius: 40, color: color( FLOOR_BASE ), pool: FLOOR_POOL, poolRadius: 9, fade: 9, blur: 3.5, strength: 0.85, paint: grid, edge: false, resolutionScale: 0.35, dither: false } )
 	floor.position.y = FLOOR_Y
-	floor.add( reflection.target )
 	stage3d.add( floor )
 }
 

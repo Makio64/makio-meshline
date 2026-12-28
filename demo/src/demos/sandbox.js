@@ -169,6 +169,7 @@ export default class SandboxExample {
 			.dpr( stage.devicePixelRatio )
 			.autoResize()
 
+		this.lastMiterLimit = config.miterLimit
 		this.updateMaterial()
 		stage3d.add( this.line.build() )
 	}
@@ -180,7 +181,10 @@ export default class SandboxExample {
 			.lineWidth( config.lineWidth )
 			.opacity( config.opacity )
 			.wireframe( config.wireframe )
-			.miterLimit( config.miterLimit )
+		if ( config.miterLimit !== this.lastMiterLimit ) {
+			this.lastMiterLimit = config.miterLimit
+			line.miterLimit( config.miterLimit )
+		}
 
 		if ( config.useGradient ) line.gradientColor( config.gradientColor )
 		if ( config.useDashes ) line.dash( { count: config.dashCount, ratio: config.dashRatio, offset: config.dashOffset } )

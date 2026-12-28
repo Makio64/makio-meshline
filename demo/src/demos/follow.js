@@ -27,8 +27,11 @@ const force = new Vector3()
 
 function writePointsToArray( points, positions ) {
 	for ( let i = 0; i < NUM_POINTS; i++ ) {
-		points[i].toArray( positions, i * 3 )
-		positions[i * 3] -= i * TOPOLOGY_EPSILON
+		const point = points[i]
+		const offset = i * 3
+		positions[offset] = point.x - i * TOPOLOGY_EPSILON
+		positions[offset + 1] = point.y
+		positions[offset + 2] = point.z
 	}
 }
 
@@ -64,6 +67,7 @@ export default class FollowExample {
 	mouseSpeed = 0
 	currentLineWidth = 0.05
 	pointerActiveUntil = 0
+	hintHidden = false
 	time = 0
 
 	async init() {
@@ -133,7 +137,7 @@ export default class FollowExample {
 		this.meshline.setPositions( this.lineArrays )
 
 		const speed = pointerActive
-			? Math.hypot( mouse.moveX, mouse.moveY ) / ( dt / 16 || 1 ) * 0.003
+			? Math.sqrt( mouse.moveX * mouse.moveX + mouse.moveY * mouse.moveY ) / ( dt / 16 || 1 ) * 0.003
 			: 0.045 + Math.sin( this.time * 0.9 ) ** 2 * 0.04
 		const smoothing = 1 - Math.pow( 1 - 0.15, frameScale )
 		this.mouseSpeed = MathUtils.lerp( this.mouseSpeed, speed, smoothing )
@@ -161,7 +165,10 @@ export default class FollowExample {
 
 	onMouseMove = () => {
 		this.pointerActiveUntil = performance.now() + 1800
-		this.hint.hide()
+		if ( !this.hintHidden ) {
+			this.hintHidden = true
+			this.hint.hide()
+		}
 		this.target.set( mouse.normalizedX * this.halfWidth, -mouse.normalizedY * this.halfHeight, 0 )
 	}
 

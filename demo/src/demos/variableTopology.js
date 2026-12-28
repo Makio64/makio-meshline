@@ -184,6 +184,18 @@ const createWire = ( points, config ) => {
 
 const CAP_COST = { butt: 'compact', square: '+2 quads', round: `2×${FAN_SEGMENTS} fan` }
 
+// Copies 16 matrix elements and reports whether any changed (no early return so the cache stays current).
+const copyMatrixIfChanged = ( target, source ) => {
+	let changed = false
+	for ( let i = 0; i < 16; i++ ) {
+		if ( target[i] !== source[i] ) {
+			target[i] = source[i]
+			changed = true
+		}
+	}
+	return changed
+}
+
 const specimenCost = metrics => {
 	if ( metrics.kind === 'reversal' ) return 'split cusp'
 	if ( metrics.kind === 'cap' ) return CAP_COST[metrics.cap]
@@ -222,6 +234,12 @@ export default class VariableTopologyExample {
 	animatedJoins = []
 	isCompactGui = false
 	joinAnglePhase = nearestJoinPhase( JOIN_ANGLE_DEFAULT, 0 )
+	labelsDirty = true
+	lastCameraWorld = new Float32Array( 16 )
+	lastCameraProjection = new Float32Array( 16 )
+	lastTelemetryOpening = -1
+	lastTelemetryTurn = -1
+	lastTelemetryScale = -1
 	params = reactive( {
 		open: true,
 		animateAngles: false,
@@ -382,12 +400,22 @@ export default class VariableTopologyExample {
 		surface.turnAngle = turnAngle
 		surface.miterScale = roundedScale
 		surface.miterLimit = miterLimit
-		this.params.miterScale = roundedScale
-		this.params.telemetry = `Joins, caps + reversals · Opening ${opening}° · Turn ${turn}° · Miter ×${miterScale.toFixed( 2 )}`
+		if ( this.params.miterScale !== roundedScale ) this.params.miterScale = roundedScale
+		if (
+			opening !== this.lastTelemetryOpening ||
+			turn !== this.lastTelemetryTurn ||
+			roundedScale !== this.lastTelemetryScale
+		) {
+			this.lastTelemetryOpening = opening
+			this.lastTelemetryTurn = turn
+			this.lastTelemetryScale = roundedScale
+			this.params.telemetry = `Joins, caps + reversals · Opening ${opening}° · Turn ${turn}° · Miter ×${miterScale.toFixed( 2 )}`
+		}
 	}
 
 	onResize = () => {
 		this.syncGuiLayout()
+		this.labelsDirty = true
 		this.screenPath.resize( stage.width, stage.height )
 		this.labelRenderer.setSize( stage.width, stage.height )
 	}
@@ -399,6 +427,12 @@ export default class VariableTopologyExample {
 			this.setJoinPose( angle )
 		}
 		this.screenPath.update( stage3d.camera )
-		this.labelRenderer.render( stage3d.scene, stage3d.camera )
+		stage3d.camera.updateMatrixWorld()
+		const viewChanged = copyMatrixIfChanged( this.lastCameraWorld, stage3d.camera.matrixWorld.elements )
+		const projChanged = copyMatrixIfChanged( this.lastCameraProjection, stage3d.camera.projectionMatrix.elements )
+		if ( this.labelsDirty || viewChanged || projChanged ) {
+			this.labelsDirty = false
+			this.labelRenderer.render( stage3d.scene, stage3d.camera )
+		}
 	}
 }

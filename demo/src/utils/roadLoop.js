@@ -52,11 +52,11 @@ export function planRoadLoop( controls, planPath ) {
 
 	let length = 0
 	for ( let row = 2; row <= rows; row++ ) {
-		length += Math.hypot(
-			points[row * 3] - points[row * 3 - 3],
-			points[row * 3 + 1] - points[row * 3 - 2],
-			points[row * 3 + 2] - points[row * 3 - 1]
-		)
+		const offset = row * 3
+		const dx = points[offset] - points[offset - 3]
+		const dy = points[offset + 1] - points[offset - 2]
+		const dz = points[offset + 2] - points[offset - 1]
+		length += Math.sqrt( dx * dx + dy * dy + dz * dz )
 	}
 	const corners = plan.corners
 		.filter( corner => corner.knotIndex >= LAP_OVERLAP && corner.knotIndex < LAP_OVERLAP + count )

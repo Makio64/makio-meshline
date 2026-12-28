@@ -11,7 +11,12 @@ export const smoothstep = ( a, b, x ) => {
 	return t * t * ( 3 - 2 * t )
 }
 export const mix = ( a, b, t ) => a + ( b - a ) * t
-export const distance = ( x, y, z, point ) => Math.hypot( x - point[0], y - point[1], z - point[2] )
+export const distance = ( x, y, z, point ) => {
+	const dx = x - point[0]
+	const dy = y - point[1]
+	const dz = z - point[2]
+	return Math.sqrt( dx * dx + dy * dy + dz * dz )
+}
 
 export const BODY_CENTER = [0, 0.8, 0]
 export const BODY_RADII = [1, 0.86, 0.94]
@@ -110,7 +115,7 @@ export function normalAt( part, x, y, z, target = [0, 0, 0] ) {
 	const nx = inside( part, x + e, y, z ) - inside( part, x - e, y, z )
 	const ny = inside( part, x, y + e, z ) - inside( part, x, y - e, z )
 	const nz = inside( part, x, y, z + e ) - inside( part, x, y, z - e )
-	const scale = 1 / ( Math.hypot( nx, ny, nz ) || 1 )
+	const scale = 1 / ( Math.sqrt( nx * nx + ny * ny + nz * nz ) || 1 )
 	target[0] = nx * scale
 	target[1] = ny * scale
 	target[2] = nz * scale
@@ -135,7 +140,7 @@ export function innerEar( part, u, v, target = [0, 0, 0] ) {
 }
 
 const onBody = ( x, y, z ) => {
-	const scale = 1 / Math.hypot( x, y, z )
+	const scale = 1 / Math.sqrt( x * x + y * y + z * z )
 	return surface( BODY, x * scale, y * scale, z * scale )
 }
 
@@ -161,7 +166,7 @@ const EYE_DEPTH = 0.012
  */
 export const EYE_FRAMES = FACE.eyes.map( point => {
 	const z = normalAt( BODY, ...point )
-	const flat = Math.hypot( z[0], z[2] ) || 1
+	const flat = Math.sqrt( z[0] * z[0] + z[2] * z[2] ) || 1
 	const x = [z[2] / flat, 0, -z[0] / flat]
 	const y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]]
 	return { center: point.map( ( value, axis ) => value - z[axis] * EYE_DEPTH ), x, y, z }
@@ -187,7 +192,7 @@ function eyeNormal( { x, y, z }, u, v, target ) {
 	const across = u / EYE_SHAPE[0]
 	const up = v / EYE_SHAPE[1]
 	const out = Math.sqrt( Math.max( 0, 1 - u * u - v * v ) ) / EYE_SHAPE[2]
-	const scale = 1 / Math.hypot( across, up, out )
+	const scale = 1 / Math.sqrt( across * across + up * up + out * out )
 	for ( let axis = 0; axis < 3; axis++ ) target[axis] = ( x[axis] * across + y[axis] * up + z[axis] * out ) * scale
 	return target
 }
@@ -291,9 +296,10 @@ function styleLidHair( fur, hair, points, style, lengthScale, homes, hairs ) {
 	const dz = rz - frame.center[2]
 	const u = ( dx * frame.x[0] + dy * frame.x[1] + dz * frame.x[2] ) / ( EYE_RADIUS * EYE_SHAPE[0] )
 	const v = ( dx * frame.y[0] + dy * frame.y[1] + dz * frame.y[2] ) / ( EYE_RADIUS * EYE_SHAPE[1] )
-	const away = Math.hypot( u, v - LIDS_MEET )
+	const vm = v - LIDS_MEET
+	const away = Math.sqrt( u * u + vm * vm )
 	const su = away > 0.1 ? u / away : 0
-	const sv = away > 0.1 ? ( v - LIDS_MEET ) / away : -1
+	const sv = away > 0.1 ? vm / away : -1
 	let gx = frame.x[0] * su + frame.y[0] * sv
 	let gy = frame.x[1] * su + frame.y[1] * sv
 	let gz = frame.x[2] * su + frame.y[2] * sv
@@ -301,7 +307,7 @@ function styleLidHair( fur, hair, points, style, lengthScale, homes, hairs ) {
 	gx -= nx * outward
 	gy -= ny * outward
 	gz -= nz * outward
-	const combed = 1 / ( Math.hypot( gx, gy, gz ) || 1 )
+	const combed = 1 / ( Math.sqrt( gx * gx + gy * gy + gz * gz ) || 1 )
 
 	const length = Math.min( 0.05, Math.max( 0.022, style.length * lengthScale * 0.16 ) ) * ( 0.8 + 0.4 * fur.rolls[hair * 4] )
 	const steps = points - 1
@@ -309,7 +315,9 @@ function styleLidHair( fur, hair, points, style, lengthScale, homes, hairs ) {
 	let y = ry
 	let z = rz
 	let offset = hair * points * 3
-	homes.set( [x, y, z], offset )
+	homes[offset] = x
+	homes[offset + 1] = y
+	homes[offset + 2] = z
 	for ( let i = 1; i < points; i++ ) {
 		// It stands up a little from the lid, and lies down on it toward the tip.
 		const lift = mix( 0.5, 0.05, i / steps )
@@ -318,9 +326,14 @@ function styleLidHair( fur, hair, points, style, lengthScale, homes, hairs ) {
 		y += ( ny * lift + gy * combed * ( 1 - lift ) ) * step
 		z += ( nz * lift + gz * combed * ( 1 - lift ) ) * step
 		offset += 3
-		homes.set( [x, y, z], offset )
+		homes[offset] = x
+		homes[offset + 1] = y
+		homes[offset + 2] = z
 	}
-	hairs.set( [nx, ny, nz, length], hair * 4 )
+	hairs[hair * 4] = nx
+	hairs[hair * 4 + 1] = ny
+	hairs[hair * 4 + 2] = nz
+	hairs[hair * 4 + 3] = length
 }
 
 /**
@@ -342,7 +355,7 @@ export const STYLES = {
 function punkSpikes( kind, scale ) {
 	const spikes = []
 	const add = ( dx, dy, dz, length, reach, sway = 0 ) => {
-		const unit = 1 / Math.hypot( dx, dy, dz )
+		const unit = 1 / Math.sqrt( dx * dx + dy * dy + dz * dz )
 		const foot = surface( BODY, dx * unit, dy * unit, dz * unit )
 		const normal = normalAt( BODY, ...foot )
 		spikes.push( { foot, reach, tip: [foot[0] + normal[0] * length + sway, foot[1] + normal[1] * length, foot[2] + normal[2] * length] } )
@@ -421,7 +434,7 @@ export function styleFur( fur, points, style, lengthScale, homes, hairs ) {
 		gx -= nx * outward
 		gy -= ny * outward
 		gz -= nz * outward
-		const combed = 1 / ( Math.hypot( gx, gy, gz ) || 1 )
+		const combed = 1 / ( Math.sqrt( gx * gx + gy * gy + gz * gz ) || 1 )
 		gx *= combed
 		gy *= combed
 		gz *= combed
@@ -446,7 +459,7 @@ export function styleFur( fur, points, style, lengthScale, homes, hairs ) {
 				dx = spike.tip[0] - rx
 				dy = spike.tip[1] - ry
 				dz = spike.tip[2] - rz
-				length = Math.hypot( dx, dy, dz ) * ( 0.9 + 0.1 * rollA )
+				length = Math.sqrt( dx * dx + dy * dy + dz * dz ) * ( 0.9 + 0.1 * rollA )
 				lay = droop = curl = 0
 			}
 		}
@@ -458,8 +471,8 @@ export function styleFur( fur, points, style, lengthScale, homes, hairs ) {
 		const bx = dy * az - dz * ay
 		const by = dz * ax - dx * az
 		const bz = dx * ay - dy * ax
-		const across = 1 / ( Math.hypot( ax, ay, az ) || 1 )
-		const beside = 1 / ( Math.hypot( bx, by, bz ) || 1 )
+		const across = 1 / ( Math.sqrt( ax * ax + ay * ay + az * az ) || 1 )
+		const beside = 1 / ( Math.sqrt( bx * bx + by * by + bz * bz ) || 1 )
 		const phase = rollD * TAU
 
 		const segment = length / steps
@@ -478,7 +491,7 @@ export function styleFur( fur, points, style, lengthScale, homes, hairs ) {
 			dx += ( gx * lay ) / steps + ax * curlA + bx * curlB
 			dy += ( gy * lay - droop ) / steps + ay * curlA + by * curlB
 			dz += ( gz * lay ) / steps + az * curlA + bz * curlB
-			const unit = segment / ( Math.hypot( dx, dy, dz ) || 1 )
+			const unit = segment / ( Math.sqrt( dx * dx + dy * dy + dz * dz ) || 1 )
 			x += dx * unit
 			y += dy * unit
 			z += dz * unit

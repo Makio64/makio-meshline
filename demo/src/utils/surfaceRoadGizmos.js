@@ -46,8 +46,9 @@ const _bankPointA = new Vector3()
 const _bankPointB = new Vector3()
 const _toCamera = new Vector3()
 
-/** Editing overlays draw over the road they edit, and keep their colours where the haze takes the road. */
-export const overlayMaterial = color => new MeshBasicNodeMaterial( { color, depthTest: false, depthWrite: false, fog: false } )
+/** Editing overlays draw over the road they edit, and keep their colours where the haze takes the road.
+ *  `transparent: true` keeps them out of the opaque occlusion prepass (they are alpha 1, so draw solid). */
+export const overlayMaterial = color => new MeshBasicNodeMaterial( { color, transparent: true, depthTest: false, depthWrite: false, fog: false } )
 
 // One colour node for every handle, so they all draw with one shader: the fill is the
 // material's own colour and the outline is read from the handle being drawn.

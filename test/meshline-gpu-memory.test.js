@@ -103,7 +103,7 @@ test( 'GPU path variable topology releases its primitive buffers on dispose', as
 test( 'MeshLineCompute resize, rebuild and dispose release storage and compute nodes', () => {
 	const renderer = { compute() {} }
 	const released = trackReleases( renderer )
-	const buffers = line => [line.positionBuffer, line.velocityBuffer, line.baseBuffer, line.seedBuffer, line.distanceBuffer]
+	const buffers = line => [line.positionBuffer, line.velocityBuffer, line.baseBuffer, line.seedBuffer, line.distanceBuffer, line._restLengthBuffer]
 	const line = new MeshLineCompute( { curveCount: 3, pointsPerCurve: 4 } ).build()
 	assert.equal( line.step( renderer ), true )
 
@@ -135,7 +135,7 @@ test( 'MeshLineCompute remembers the renderer that drew it without a compute ste
 	const released = trackReleases( renderer )
 	const line = new MeshLineCompute( { curveCount: 2, pointsPerCurve: 3 } ).build()
 	line.onBeforeRender( renderer, new Scene(), new PerspectiveCamera(), line.geometry, line.material, null )
-	const storage = [line.positionBuffer, line.velocityBuffer, line.baseBuffer, line.seedBuffer, line.distanceBuffer]
+	const storage = [line.positionBuffer, line.velocityBuffer, line.baseBuffer, line.seedBuffer, line.distanceBuffer, line._restLengthBuffer]
 	line.dispose()
 	assert.deepEqual( released, storage )
 } )

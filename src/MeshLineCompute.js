@@ -1,4 +1,4 @@
-import { clamp, cos, dot, float, floor, Fn, If, instanceIndex, inverseSqrt, length, Loop, max, min, mix, Return, sin, smoothstep, storage, uint, uniform, vec3 } from 'three/tsl'
+import { clamp, cos, dot, float, floor, Fn, If, instanceIndex, inverseSqrt, length, Loop, max, min, mix, Return, sin, smoothstep, storage, uint, uniform, vec3, vec4 } from 'three/tsl'
 import { StorageBufferAttribute, Vector3 } from 'three/webgpu'
 
 import MeshLine from './MeshLine.js'
@@ -130,6 +130,7 @@ export default class MeshLineCompute extends MeshLine {
 		this._computeNode = null
 		this._distanceComputeNode = null
 		this._distanceSampleNode = null
+		this._needsArcLength = false
 		this._warnedNoCompute = false
 		this._storageCount = 0
 		this._bufferCurveCount = 0
@@ -139,6 +140,7 @@ export default class MeshLineCompute extends MeshLine {
 		this._baseBuffer = null
 		this._seedBuffer = null
 		this._distanceBuffer = null
+		this._restLengthBuffer = null
 		this._storageRenderer = null
 		this._homes = null
 		this._forceFn = null
@@ -162,6 +164,21 @@ export default class MeshLineCompute extends MeshLine {
 		this._uMode = uniform( this._computeOptions.mode )
 		this._uStiffness = uniform( this._computeOptions.stiffness )
 		this._uPinRoots = uniform( 0 )
+
+		// Precomputed per-dispatch uniforms to keep per-thread compute ALU lean.
+		this._uFlowTime = uniform( 0 )
+		this._uInverseDelta = uniform( 60 )
+		this._uMaxSpeed = uniform( Math.max( 0.2, this._computeOptions.bounds * 0.5 ) )
+		this._uSmoothFactor = uniform( this._computeOptions.stiffness * BEND_SMOOTHING )
+		this._uSwirlYScale = uniform( this._computeOptions.bounds * 0.08 )
+		this._uBreathYScale = uniform( this._computeOptions.bounds * 0.12 )
+		this._uMouseRadiusSq = uniform( this._computeOptions.mouseRadius * this._computeOptions.mouseRadius )
+		this._uMouseOrbitMin = uniform( this._computeOptions.mouseRadius * 0.12 )
+		this._uMouseOrbitMax = uniform( this._computeOptions.mouseRadius * 0.42 )
+		this._uModeWeights = uniform( new Vector3( 1, 0, 0 ) )
+		this._uSwirlScale = uniform( 0.22 )
+		this._uFlowBaseScale = uniform( this._computeOptions.curlStrength )
+		this._uMouseScale = uniform( this._computeOptions.mouseStrength * 1.15 )
 
 		this._options.frustumCulled = false
 		this.configure( options )
@@ -239,7 +256,11 @@ export default class MeshLineCompute extends MeshLine {
 
 	bounds( value ) {
 		this._computeOptions.bounds = Number.isFinite( value ) ? Math.max( 0.001, value ) : this._computeOptions.bounds
-		this._uBounds.value = this._computeOptions.bounds
+		const bounds = this._computeOptions.bounds
+		this._uBounds.value = bounds
+		this._uMaxSpeed.value = Math.max( 0.2, bounds * 0.5 )
+		this._uSwirlYScale.value = bounds * 0.08
+		this._uBreathYScale.value = bounds * 0.12
 		this._built = false
 		this._computeBuilt = false
 		return this
@@ -254,12 +275,14 @@ export default class MeshLineCompute extends MeshLine {
 	curlStrength( value ) {
 		this._computeOptions.curlStrength = Number.isFinite( value ) ? value : this._computeOptions.curlStrength
 		this._uCurlStrength.value = this._computeOptions.curlStrength
+		this._syncDerivedUniforms()
 		return this
 	}
 
 	flowSpeed( value ) {
 		this._computeOptions.flowSpeed = Number.isFinite( value ) ? value : this._computeOptions.flowSpeed
 		this._uFlowSpeed.value = this._computeOptions.flowSpeed
+		this._uFlowTime.value = this._time * this._computeOptions.flowSpeed
 		return this
 	}
 
@@ -272,18 +295,24 @@ export default class MeshLineCompute extends MeshLine {
 	mouseStrength( value ) {
 		this._computeOptions.mouseStrength = Number.isFinite( value ) ? value : this._computeOptions.mouseStrength
 		this._uMouseStrength.value = this._computeOptions.mouseStrength
+		this._syncDerivedUniforms()
 		return this
 	}
 
 	mouseRadius( value ) {
 		this._computeOptions.mouseRadius = Number.isFinite( value ) ? Math.max( 0.001, value ) : this._computeOptions.mouseRadius
-		this._uMouseRadius.value = this._computeOptions.mouseRadius
+		const radius = this._computeOptions.mouseRadius
+		this._uMouseRadius.value = radius
+		this._uMouseRadiusSq.value = radius * radius
+		this._uMouseOrbitMin.value = radius * 0.12
+		this._uMouseOrbitMax.value = radius * 0.42
 		return this
 	}
 
 	audioLevel( value ) {
 		this._computeOptions.audioLevel = Number.isFinite( value ) ? Math.max( 0, value ) : this._computeOptions.audioLevel
 		this._uAudioLevel.value = this._computeOptions.audioLevel
+		this._syncDerivedUniforms()
 		return this
 	}
 
@@ -303,6 +332,7 @@ export default class MeshLineCompute extends MeshLine {
 		const next = typeof value === 'string' ? MODE_VALUES[value] ?? 0 : value
 		this._computeOptions.mode = Number.isFinite( next ) ? next : 0
 		this._uMode.value = this._computeOptions.mode
+		this._syncDerivedUniforms()
 		return this
 	}
 
@@ -316,7 +346,22 @@ export default class MeshLineCompute extends MeshLine {
 	stiffness( value ) {
 		this._computeOptions.stiffness = Number.isFinite( value ) ? Math.max( 0, Math.min( value, 1 ) ) : this._computeOptions.stiffness
 		this._uStiffness.value = this._computeOptions.stiffness
+		this._uSmoothFactor.value = this._computeOptions.stiffness * BEND_SMOOTHING
 		return this
+	}
+
+	_syncDerivedUniforms() {
+		const mode = this._computeOptions.mode
+		const autonomousWeight = 1 - Math.min( 1, Math.abs( mode ) )
+		const followWeight = 1 - Math.min( 1, Math.abs( mode - 1 ) )
+		const fieldWeight = 1 - Math.min( 1, Math.abs( mode - 2 ) )
+		this._uModeWeights.value.set( autonomousWeight, followWeight, fieldWeight )
+		this._uSwirlScale.value = fieldWeight * 2.1 + autonomousWeight * 0.22
+		const flowAmount = autonomousWeight + fieldWeight * 1.65 + followWeight * 0.55
+		const audioBoost = this._computeOptions.audioLevel * 1.5 + 1
+		this._uFlowBaseScale.value = this._computeOptions.curlStrength * flowAmount * audioBoost
+		const mouseAmount = followWeight * 1.8 + autonomousWeight * 1.15 + fieldWeight * 0.9
+		this._uMouseScale.value = this._computeOptions.mouseStrength * mouseAmount
 	}
 
 	/**
@@ -442,15 +487,19 @@ export default class MeshLineCompute extends MeshLine {
 		return this
 	}
 
-	step( renderer, delta = 1 / 60 ) {
+	_prepareStepNodes( renderer, delta = 1 / 60 ) {
 		this.ensureBuilt()
 
-		if ( !renderer || typeof renderer.compute !== 'function' ) {
+		if (
+			!renderer ||
+			renderer.backend?.isWebGPUBackend === false ||
+			( typeof renderer.compute !== 'function' && typeof renderer.computeAsync !== 'function' )
+		) {
 			if ( !this._warnedNoCompute ) {
 				console.warn( 'MeshLineCompute.step: WebGPURenderer.compute() is required. This class is WebGPU-only.' )
 				this._warnedNoCompute = true
 			}
-			return false
+			return null
 		}
 
 		this._storageRenderer = renderer
@@ -458,20 +507,36 @@ export default class MeshLineCompute extends MeshLine {
 		this._time += safeDelta
 		this._uTime.value = this._time
 		this._uDelta.value = safeDelta
+		this._uFlowTime.value = this._time * this._computeOptions.flowSpeed
+		this._uInverseDelta.value = 1 / safeDelta
 
-		renderer.compute( this._computeNode )
-		renderer.compute( this._distanceComputeNode )
+		return [this._computeNode, this._distanceComputeNode]
+	}
+
+	step( renderer, delta = 1 / 60 ) {
+		if ( !renderer || typeof renderer.compute !== 'function' ) {
+			this.ensureBuilt()
+			if ( !this._warnedNoCompute ) {
+				console.warn( 'MeshLineCompute.step: WebGPURenderer.compute() is required. This class is WebGPU-only.' )
+				this._warnedNoCompute = true
+			}
+			return false
+		}
+
+		const nodes = this._prepareStepNodes( renderer, delta )
+		if ( !nodes ) return false
+		renderer.compute( nodes )
 		return true
 	}
 
 	async stepAsync( renderer, delta = 1 / 60 ) {
-		this.ensureBuilt()
-
 		if ( renderer?._initialized === false && typeof renderer.init === 'function' ) {
+			this.ensureBuilt()
 			await renderer.init()
 		}
 
 		if ( !renderer || ( typeof renderer.computeAsync !== 'function' && typeof renderer.compute !== 'function' ) ) {
+			this.ensureBuilt()
 			if ( !this._warnedNoCompute ) {
 				console.warn( 'MeshLineCompute.stepAsync: WebGPURenderer.computeAsync() or compute() is required. This class is WebGPU-only.' )
 				this._warnedNoCompute = true
@@ -483,13 +548,9 @@ export default class MeshLineCompute extends MeshLine {
 			return this.step( renderer, delta )
 		}
 
-		this._storageRenderer = renderer
-		const safeDelta = Math.max( 0.0001, Math.min( Number( delta ) || 1 / 60, 1 / 15 ) )
-		this._time += safeDelta
-		this._uTime.value = this._time
-		this._uDelta.value = safeDelta
-
-		await renderer.computeAsync( [this._computeNode, this._distanceComputeNode] )
+		const nodes = this._prepareStepNodes( renderer, delta )
+		if ( !nodes ) return false
+		await renderer.computeAsync( nodes )
 		return true
 	}
 
@@ -502,6 +563,13 @@ export default class MeshLineCompute extends MeshLine {
 	}
 
 	arcLengthNode( progress ) {
+		if ( !this._needsArcLength ) {
+			this._needsArcLength = true
+			if ( this._computeBuilt ) {
+				this._distanceComputeNode?.dispose()
+				this._distanceComputeNode = this._createDistanceComputeNode()
+			}
+		}
 		this._ensureComputeStorage()
 		return this._distanceSampleNode( progress )
 	}
@@ -545,6 +613,7 @@ export default class MeshLineCompute extends MeshLine {
 			this._baseBuffer = new StorageBufferAttribute( totalPoints, 4 )
 			this._seedBuffer = new StorageBufferAttribute( totalPoints, 4 )
 			this._distanceBuffer = new StorageBufferAttribute( totalPoints, 1 )
+			this._restLengthBuffer = new StorageBufferAttribute( totalPoints, 1 )
 			this._storageCount = totalPoints
 			this._bufferCurveCount = curveCount
 			this._bufferPointsPerCurve = pointsPerCurve
@@ -582,6 +651,7 @@ export default class MeshLineCompute extends MeshLine {
 		const base = this._baseBuffer.array
 		const seed = this._seedBuffer.array
 		const distance = this._distanceBuffer.array
+		const restLength = this._restLengthBuffer.array
 		let reach = 0
 
 		for ( let curveIndex = 0; curveIndex < curveCount; curveIndex++ ) {
@@ -607,6 +677,15 @@ export default class MeshLineCompute extends MeshLine {
 				seed[p4 + 2] = hash01( pointIndex + 73.2 )
 				seed[p4 + 3] = curveRatio
 				reach = Math.max( reach, Math.abs( x ), Math.abs( y ), Math.abs( z ) )
+
+				let segLen = 0
+				if ( i > 0 ) {
+					const dx = x - homes[p3 - 3]
+					const dy = y - homes[p3 - 2]
+					const dz = z - homes[p3 - 1]
+					segLen = Math.sqrt( dx * dx + dy * dy + dz * dz )
+				}
+				restLength[pointIndex] = segLen
 				if ( keepState ) continue
 
 				position[p3] = x
@@ -615,18 +694,14 @@ export default class MeshLineCompute extends MeshLine {
 				velocity[p3] = 0
 				velocity[p3 + 1] = 0
 				velocity[p3 + 2] = 0
-				if ( i > 0 ) {
-					const dx = x - homes[p3 - 3]
-					const dy = y - homes[p3 - 2]
-					const dz = z - homes[p3 - 1]
-					accumulatedDistance += Math.sqrt( dx * dx + dy * dy + dz * dz )
-				}
+				accumulatedDistance += segLen
 				distance[pointIndex] = accumulatedDistance
 			}
 		}
 
 		this._baseBuffer.needsUpdate = true
 		this._seedBuffer.needsUpdate = true
+		this._restLengthBuffer.needsUpdate = true
 		if ( !keepState ) {
 			this._positionBuffer.needsUpdate = true
 			this._velocityBuffer.needsUpdate = true
@@ -654,6 +729,7 @@ export default class MeshLineCompute extends MeshLine {
 		const base = this._baseBuffer.array
 		const seed = this._seedBuffer.array
 		const distance = this._distanceBuffer.array
+		const restLength = this._restLengthBuffer.array
 
 		const pointRatios = new Float32Array( pointsPerCurve )
 		const breathings = new Float32Array( pointsPerCurve )
@@ -723,12 +799,15 @@ export default class MeshLineCompute extends MeshLine {
 				seed[p4 + 2] = hash01( pointIndex + 73.2 )
 				seed[p4 + 3] = curveRatio
 
+				let segLen = 0
 				if ( i > 0 ) {
 					const dx = x - lastX
 					const dy = y - lastY
 					const dz = z - lastZ
-					accumulatedDistance += Math.sqrt( dx * dx + dy * dy + dz * dz )
+					segLen = Math.sqrt( dx * dx + dy * dy + dz * dz )
+					accumulatedDistance += segLen
 				}
+				restLength[pointIndex] = segLen
 				distance[pointIndex] = accumulatedDistance
 				lastX = x
 				lastY = y
@@ -741,6 +820,7 @@ export default class MeshLineCompute extends MeshLine {
 		this._baseBuffer.needsUpdate = true
 		this._seedBuffer.needsUpdate = true
 		this._distanceBuffer.needsUpdate = true
+		this._restLengthBuffer.needsUpdate = true
 	}
 
 	_createPositionNode() {
@@ -779,29 +859,39 @@ export default class MeshLineCompute extends MeshLine {
 		const pointsPerCurve = this._computeOptions.pointsPerCurve
 		const positions = storage( this._positionBuffer, 'vec3', count )
 		const velocities = storage( this._velocityBuffer, 'vec3', count )
-		const bases = storage( this._baseBuffer, 'vec4', count ).toReadOnly()
-		const distances = storage( this._distanceBuffer, 'float', count )
+		const hasCollide = !!this._collideFn
+		const bases = hasCollide ? storage( this._baseBuffer, 'vec4', count ).toReadOnly() : null
+		const restLengths = hasCollide ? null : storage( this._restLengthBuffer, 'float', count ).toReadOnly()
+		const trackDistances = this._needsArcLength || hasCollide
+		const distances = trackDistances ? storage( this._distanceBuffer, 'float', count ) : null
 		const lastLocalIndex = uint( pointsPerCurve - 1 )
 
 		return Fn( () => {
 			const firstIndex = instanceIndex.toUint().mul( uint( pointsPerCurve ) ).toConst( 'firstDistanceIndex' )
-			const accumulatedDistance = float( 0 ).toVar( 'accumulatedDistance' )
-			const maxSpeed = max( 0.2, this._uBounds.mul( 0.5 ) ).toConst( 'constraintMaxSpeed' )
-			const inverseDelta = float( 1 ).div( this._uDelta ).toConst( 'constraintInverseDelta' )
-			const smoothFactor = this._uStiffness.mul( BEND_SMOOTHING ).toConst( 'constraintSmoothFactor' )
-			distances.element( firstIndex ).assign( accumulatedDistance )
+			const maxSpeed = this._uMaxSpeed
+			const inverseDelta = this._uInverseDelta
+			const smoothFactor = this._uSmoothFactor
+			const accumulatedDistance = trackDistances ? float( 0 ).toVar( 'accumulatedDistance' ) : null
+			if ( trackDistances ) distances.element( firstIndex ).assign( accumulatedDistance )
 			const point0 = positions.element( firstIndex ).toVar( 'distancePoint0' )
 			const point1 = positions.element( firstIndex.add( uint( 1 ) ) ).toVar( 'distancePoint1' )
-			const base0 = bases.element( firstIndex ).xyz.toVar( 'distanceBase0' )
+			const base0 = hasCollide ? bases.element( firstIndex ).xyz.toVar( 'distanceBase0' ) : null
 
 			Loop( pointsPerCurve - 1, ( { i } ) => {
 				const stepIndex = i.toUint()
 				const index1 = firstIndex.add( stepIndex ).add( uint( 1 ) ).toConst( 'distanceIndex1' )
 				const index2 = firstIndex.add( min( stepIndex.add( uint( 2 ) ), lastLocalIndex ) )
 				const point2 = positions.element( index2 ).toConst( 'distancePoint2' )
-				const base1Entry = bases.element( index1 ).toConst( 'distanceBase1Entry' )
-				const base1 = base1Entry.xyz
-				const restLength = length( base1.sub( base0 ) )
+				let base1Entry = null
+				let base1 = null
+				let restLength
+				if ( hasCollide ) {
+					base1Entry = bases.element( index1 ).toConst( 'distanceBase1Entry' )
+					base1 = base1Entry.xyz
+					restLength = length( base1.sub( base0 ) )
+				} else {
+					restLength = restLengths.element( index1 )
+				}
 				const midpoint = point0.add( point2 ).mul( 0.5 )
 				const smoothed = mix( point1, midpoint, smoothFactor )
 				const offset = smoothed.sub( point0 ).toConst( 'constraintOffset' )
@@ -814,7 +904,7 @@ export default class MeshLineCompute extends MeshLine {
 				).toVar( 'constraintPoint' )
 				// A collision may move the point: the segment is then as long as it ends up.
 				let segmentLength = correctedLength
-				if ( this._collideFn ) {
+				if ( hasCollide ) {
 					corrected.assign( this._collideFn( corrected, base1, base1Entry.w ) )
 					segmentLength = length( corrected.sub( point0 ) ).toConst( 'constraintSegmentLength' )
 				}
@@ -825,11 +915,13 @@ export default class MeshLineCompute extends MeshLine {
 					vec3( maxSpeed )
 				) )
 				positions.element( index1 ).assign( corrected )
-				accumulatedDistance.addAssign( segmentLength )
-				distances.element( index1 ).assign( accumulatedDistance )
+				if ( trackDistances ) {
+					accumulatedDistance.addAssign( segmentLength )
+					distances.element( index1 ).assign( accumulatedDistance )
+				}
 				point0.assign( corrected )
 				point1.assign( point2 )
-				base0.assign( base1 )
+				if ( hasCollide ) base0.assign( base1 )
 			} )
 		} )().compute( curveCount )
 	}
@@ -839,51 +931,63 @@ export default class MeshLineCompute extends MeshLine {
 		const positions = storage( this._positionBuffer, 'vec3', count )
 		const velocities = storage( this._velocityBuffer, 'vec3', count )
 		const bases = storage( this._baseBuffer, 'vec4', count ).toReadOnly()
-		const seeds = storage( this._seedBuffer, 'vec4', count ).toReadOnly()
+
+		const isPlainForceFn = Boolean( this._forceFn && !this._forceFn.shaderNode )
+		const usesDefaultForce = !isPlainForceFn || hookReadsParam( this._forceFn, 0 )
+		const readsSeedParam = isPlainForceFn && hookReadsParam( this._forceFn, 5 )
+		const needsSeed = !isPlainForceFn || usesDefaultForce || readsSeedParam
+		const seeds = needsSeed ? storage( this._seedBuffer, 'vec4', count ).toReadOnly() : null
 
 		const position = positions.element( instanceIndex )
 		const velocity = velocities.element( instanceIndex )
 		const base = bases.element( instanceIndex )
-		const seed = seeds.element( instanceIndex )
+		const seed = seeds ? seeds.element( instanceIndex ) : null
 
 		return Fn( () => {
-			const pointProgress = base.w.toConst( 'pointProgress' )
+			const baseVal = base.toConst( 'computeBase' )
+			const pointProgress = baseVal.w.toConst( 'pointProgress' )
 			// A pinned root goes back on its home before computing forces, so a curve grown from a surface stays planted.
 			If( this._uPinRoots.greaterThan( 0.5 ).and( pointProgress.lessThanEqual( 0 ) ), () => {
-				position.assign( base.xyz )
+				position.assign( baseVal.xyz )
 				velocity.assign( vec3( 0 ) )
 				Return()
 			} )
 
+			const pos = position.toVar( 'computePos' )
+			const vel = velocity.toVar( 'computeVel' )
+			const seedVal = !needsSeed
+				? vec4( 0 )
+				: ( this._forceFn?.shaderNode || readsSeedParam ? seed : seed.toConst( 'computeSeed' ) )
+
 			const defaultForce = Fn( () => {
-				const mode = this._uMode.toConst( 'mode' )
-				const autonomousWeight = float( 1 ).sub( clamp( mode.abs(), 0, 1 ) ).toConst( 'autonomousWeight' )
-				const followWeight = float( 1 ).sub( clamp( mode.sub( 1 ).abs(), 0, 1 ) ).toConst( 'followWeight' )
-				const fieldWeight = float( 1 ).sub( clamp( mode.sub( 2 ).abs(), 0, 1 ) ).toConst( 'fieldWeight' )
+				const autonomousWeight = this._uModeWeights.x
+				const followWeight = this._uModeWeights.y
+				const fieldWeight = this._uModeWeights.z
 
 				// Wave phase propagates outward from root (pointProgress = 0) to tip (pointProgress = 1).
-				const phase = seed.x.mul( TAU ).add( this._uTime.mul( this._uFlowSpeed ).mul( 1.65 ) ).sub( pointProgress.mul( 3.2 ) ).toConst( 'phase' )
-				const curveOffset = vec3( seed.y, seed.x, seed.w ).mul( 4.1 ).toConst( 'curveOffset' )
-				const local = position.mul( 0.11 ).add( curveOffset ).toConst( 'local' )
+				const phase = seedVal.x.mul( TAU ).add( this._uFlowTime.mul( 1.65 ) ).sub( pointProgress.mul( 3.2 ) ).toConst( 'phase' )
+				const curveOffset = vec3( seedVal.y, seedVal.x, seedVal.w ).mul( 4.1 ).toConst( 'curveOffset' )
+				const local = pos.mul( 0.11 ).add( curveOffset ).toConst( 'local' )
 				const curl = vec3(
 					sin( local.y.add( phase ) ).add( cos( local.z.mul( 1.5 ).sub( phase.mul( 0.75 ) ) ) ),
 					sin( local.z.add( phase.mul( 1.13 ) ) ).sub( cos( local.x.mul( 1.35 ).add( phase.mul( 0.45 ) ) ) ).mul( 0.75 ),
 					sin( local.x.sub( phase.mul( 0.85 ) ) ).add( cos( local.y.mul( 1.7 ).add( phase ) ) )
 				).toConst( 'curl' )
-				const swirlTangent = vec3( position.z.negate(), sin( phase ).mul( this._uBounds ).mul( 0.08 ), position.x ).toConst( 'swirlTangent' )
+				const swirlTangent = vec3( pos.z.negate(), sin( phase ).mul( this._uSwirlYScale ), pos.x ).toConst( 'swirlTangent' )
 				const swirlDir = swirlTangent.mul( inverseSqrt( max( dot( swirlTangent, swirlTangent ), 1e-6 ) ) ).toConst( 'swirlDir' )
-				const flow = curl.add( swirlDir.mul( fieldWeight.mul( 2.1 ).add( autonomousWeight.mul( 0.22 ) ) ) ).toConst( 'flow' )
+				const flow = curl.add( swirlDir.mul( this._uSwirlScale ) ).toConst( 'flow' )
 
 				// Root-anchored breathing posture in autonomous/field modes; free-swimming in follow mode.
-				const breathPhase = this._uTime.mul( this._uFlowSpeed ).mul( 1.25 ).sub( seed.w.mul( 2.4 ) ).add( seed.y.mul( TAU ) ).toConst( 'breathPhase' )
+				const breathPhase = this._uFlowTime.mul( 1.25 ).sub( seedVal.w.mul( 2.4 ) ).add( seedVal.y.mul( TAU ) ).toConst( 'breathPhase' )
 				const breath = sin( breathPhase ).mul( pointProgress ).mul( 0.08 ).toConst( 'breath' )
+				const breathXZ = float( 1 ).add( breath )
 				const homeTarget = vec3(
-					base.x.mul( float( 1 ).add( breath ) ),
-					base.y.add( breath.mul( this._uBounds ).mul( 0.12 ) ),
-					base.z.mul( float( 1 ).add( breath ) )
+					baseVal.x.mul( breathXZ ),
+					baseVal.y.add( breath.mul( this._uBreathYScale ) ),
+					baseVal.z.mul( breathXZ )
 				).toConst( 'homeTarget' )
 				const rootAnchor = float( 1 ).sub( smoothstep( 0, 0.22, pointProgress ) ).toConst( 'rootAnchor' )
-				const postureProfile = rootAnchor.mul( 3.2 ).add( float( 1 ).sub( pointProgress.mul( 0.65 ) ).mul( 0.42 ) ).toConst( 'postureProfile' )
+				const postureProfile = rootAnchor.mul( 3.2 ).add( float( 1 ).sub( pointProgress.mul( 0.65 ) ).mul( 0.42 ) )
 				const homeAmount = autonomousWeight.mul( postureProfile )
 					.add( fieldWeight.mul( rootAnchor.mul( 2.4 ).add( 0.16 ) ) )
 					.add( followWeight.mul( 0.08 ) )
@@ -893,15 +997,13 @@ export default class MeshLineCompute extends MeshLine {
 				const tipMobility = smoothstep( 0, 0.18, pointProgress ).mul( pointProgress.mul( 0.65 ).add( 0.8 ) ).add( 0.06 ).toConst( 'tipMobility' )
 				const flowMobility = mix( tipMobility, float( 1 ), followWeight ).toConst( 'flowMobility' )
 				const headBias = float( 1 ).sub( pointProgress ).mul( 0.85 ).add( 0.15 ).toConst( 'headBias' )
-				const audioBoost = this._uAudioLevel.mul( 1.5 ).add( 1 ).toConst( 'audioBoost' )
-				const textureBoost = this._uTextureStrength.mul( seed.z.sub( 0.5 ) ).toConst( 'textureBoost' )
+				const textureBoost = this._uTextureStrength.mul( seedVal.z.sub( 0.5 ) ).toConst( 'textureBoost' )
 				const depthLift = vec3( 0, this._uDepthStrength.mul( pointProgress.sub( 0.5 ) ), 0 ).toConst( 'depthLift' )
 
 				const mouseForce = vec3( 0 ).toVar( 'mouseForce' )
-				const toMouse = this._uMouse.sub( position ).toConst( 'toMouse' )
+				const toMouse = this._uMouse.sub( pos ).toConst( 'toMouse' )
 				const mouseDistSq = dot( toMouse, toMouse ).toConst( 'mouseDistSq' )
-				const mouseRadiusSq = this._uMouseRadius.mul( this._uMouseRadius )
-				If( mouseDistSq.lessThan( mouseRadiusSq ).and( this._uMouseStrength.notEqual( 0 ) ), () => {
+				If( mouseDistSq.lessThan( this._uMouseRadiusSq ).and( this._uMouseStrength.notEqual( 0 ) ), () => {
 					const invMouseDist = inverseSqrt( max( mouseDistSq, 1e-12 ) ).toConst( 'invMouseDist' )
 					const mouseDistance = mouseDistSq.mul( invMouseDist ).toConst( 'mouseDistance' )
 					const mouseFalloff = float( 1 ).sub( smoothstep( 0, this._uMouseRadius, mouseDistance ) ).toConst( 'mouseFalloff' )
@@ -910,17 +1012,14 @@ export default class MeshLineCompute extends MeshLine {
 					const mouseSwirl = mouseSwirlRaw.mul( inverseSqrt( max( dot( mouseSwirlRaw, mouseSwirlRaw ), 1e-6 ) ) ).toConst( 'mouseSwirl' )
 					// Rooted modes part and swirl around the cursor; follow mode attracts and orbits the head.
 					const partVector = mouseDir.negate().mul( 0.85 ).add( mouseSwirl.mul( 0.65 ) ).mul( tipMobility ).toConst( 'partVector' )
-					const orbitPull = smoothstep( this._uMouseRadius.mul( 0.12 ), this._uMouseRadius.mul( 0.42 ), mouseDistance ).mul( 1.25 ).sub( 0.25 )
+					const orbitPull = smoothstep( this._uMouseOrbitMin, this._uMouseOrbitMax, mouseDistance ).mul( 1.25 ).sub( 0.25 )
 					const followVector = mouseDir.mul( orbitPull ).add( mouseSwirl.mul( 0.78 ) ).mul( headBias ).toConst( 'followVector' )
 					const mouseDirection = mix( partVector, followVector, followWeight ).toConst( 'mouseDirection' )
-					const mouseAmount = followWeight.mul( 1.8 ).add( autonomousWeight.mul( 1.15 ) ).add( fieldWeight.mul( 0.9 ) )
-					const mouseScale = mouseFalloff.mul( this._uMouseStrength ).mul( mouseAmount )
-					mouseForce.assign( mouseDirection.mul( mouseScale ) )
+					mouseForce.assign( mouseDirection.mul( mouseFalloff.mul( this._uMouseScale ) ) )
 				} )
 
-				const flowAmount = autonomousWeight.add( fieldWeight.mul( 1.65 ) ).add( followWeight.mul( 0.55 ) ).toConst( 'flowAmount' )
-				const homeForce = homeTarget.sub( position ).mul( this._uHomeStrength.mul( homeAmount ) ).toConst( 'homeForce' )
-				const flowScale = this._uCurlStrength.mul( flowAmount ).mul( flowMobility ).mul( audioBoost ).add( textureBoost )
+				const homeForce = homeTarget.sub( pos ).mul( this._uHomeStrength.mul( homeAmount ) ).toConst( 'homeForce' )
+				const flowScale = this._uFlowBaseScale.mul( flowMobility ).add( textureBoost )
 					.mul( inverseSqrt( max( dot( flow, flow ), 1e-12 ) ) )
 				const flowForce = flow.mul( flowScale ).toConst( 'flowForce' )
 				return homeForce.add( flowForce ).add( mouseForce ).add( depthLift )
@@ -932,27 +1031,31 @@ export default class MeshLineCompute extends MeshLine {
 			} else if ( this._forceFn.shaderNode ) {
 				// TSL Fn: pass lazy defaultForce() directly so TSL dead-code eliminates it if unused.
 				force = vec3( 0 ).toVar( 'force' )
-				force.assign( this._forceFn( defaultForce(), position, velocity, base.xyz, pointProgress, seed ) )
-			} else if ( hookReadsParam( this._forceFn, 0 ) ) {
+				force.assign( this._forceFn( defaultForce(), pos, vel, baseVal.xyz, pointProgress, seedVal ) )
+			} else if ( usesDefaultForce ) {
 				force = defaultForce().toVar( 'force' )
-				force.assign( this._forceFn( force, position, velocity, base.xyz, pointProgress, seed ) )
+				force.assign( this._forceFn( force, pos, vel, baseVal.xyz, pointProgress, seedVal ) )
 			} else {
 				force = vec3( 0 ).toVar( 'force' )
-				force.assign( this._forceFn( vec3( 0 ), position, velocity, base.xyz, pointProgress, seed ) )
+				force.assign( this._forceFn( vec3( 0 ), pos, vel, baseVal.xyz, pointProgress, seedVal ) )
 			}
 
-			velocity.addAssign( force.mul( this._uDelta ) )
-			velocity.mulAssign( this._uDamping )
-			const maxSpeed = max( 0.2, this._uBounds.mul( 0.5 ) )
-			velocity.assign( clamp( velocity, vec3( maxSpeed.negate() ), vec3( maxSpeed ) ) )
-			position.addAssign( velocity.mul( this._uDelta ) )
-			position.assign( clamp( position, vec3( this._uBounds.negate() ), vec3( this._uBounds ) ) )
+			const maxSpeed = this._uMaxSpeed
+			vel.addAssign( force.mul( this._uDelta ) )
+			vel.mulAssign( this._uDamping )
+			vel.assign( clamp( vel, vec3( maxSpeed.negate() ), vec3( maxSpeed ) ) )
+			pos.addAssign( vel.mul( this._uDelta ) )
+			pos.assign( clamp( pos, vec3( this._uBounds.negate() ), vec3( this._uBounds ) ) )
 			// A point moved out of what it went into keeps the move as velocity, as in position-based dynamics.
 			if ( this._collideFn ) {
-				const collided = this._collideFn( position, base.xyz, pointProgress ).toConst( 'collidedPosition' )
-				velocity.assign( clamp( velocity.add( collided.sub( position ).div( this._uDelta ) ), vec3( maxSpeed.negate() ), vec3( maxSpeed ) ) )
+				position.assign( pos )
+				const collided = this._collideFn( position, baseVal.xyz, pointProgress ).toConst( 'collidedPosition' )
+				vel.assign( clamp( vel.add( collided.sub( position ).div( this._uDelta ) ), vec3( maxSpeed.negate() ), vec3( maxSpeed ) ) )
 				position.assign( collided )
+			} else {
+				position.assign( pos )
 			}
+			velocity.assign( vel )
 		} )().compute( count )
 	}
 
@@ -970,7 +1073,7 @@ export default class MeshLineCompute extends MeshLine {
 	}
 
 	_releaseStorage() {
-		for ( const attribute of [this._positionBuffer, this._velocityBuffer, this._baseBuffer, this._seedBuffer, this._distanceBuffer] ) {
+		for ( const attribute of [this._positionBuffer, this._velocityBuffer, this._baseBuffer, this._seedBuffer, this._distanceBuffer, this._restLengthBuffer] ) {
 			if ( attribute ) releaseStorageAttribute( this._storageRenderer, attribute )
 		}
 		this._positionBuffer = null
@@ -978,6 +1081,7 @@ export default class MeshLineCompute extends MeshLine {
 		this._baseBuffer = null
 		this._seedBuffer = null
 		this._distanceBuffer = null
+		this._restLengthBuffer = null
 	}
 
 	_disposeCompute = () => {

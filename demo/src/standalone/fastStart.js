@@ -13,12 +13,14 @@
  * - Parallel compiles: until the first complete frame, three creates render pipelines with the
  *   asynchronous API, which compiles them side by side instead of one after another on the GPU
  *   process. A draw waits for its pipeline, so the canvas stays hidden until a frame has every one.
+ *   What is drawn only once, a static shadow or a reflection map, is drawn again by then. A compute
+ *   pass may set something up for good, so it is never skipped unless it says it runs `everyFrame`.
  *
  * Call `installFastStart()` before the renderer exists, then `await firstCompleteFrame( renderer )`
  * once the app has built its scene: it resolves when a complete frame is on the GPU, and the app
  * reveals the canvas then. `onProgress` follows the way there, for the page's loader.
  */
-import { WebGPUBackend } from 'three/webgpu'
+import { PMREMGenerator, WebGPUBackend, WebGPURenderer } from 'three/webgpu'
 
 import { pipelineFingerprint, precompileRecording, recordingForDevice, sharePipelineCompiles } from './pipelineRecording.js'
 import { installFreshShaderModules, shouldUploadWithoutMapping, startCompileLanes, uploadWithoutMapping, yieldByTasks, yieldStartup } from './webkitStartup.js'
@@ -37,6 +39,7 @@ const state = {
 	installed: false,
 	finished: false,
 	capturing: false,
+	hasRecording: false,
 	recording: null,
 	scope: null,
 	shaderCache: null,
@@ -47,6 +50,9 @@ const state = {
 	pending: [],
 	requested: 0,
 	created: new Set(),
+	// The reflection maps drawn before their pipelines were compiled, and whether they are being drawn again.
+	bakes: [],
+	baking: false,
 	// Puts three's synchronous render pipelines back.
 	restore: null,
 	// Progress: the device, the scene, and the pipelines compiled, recorded and the app's own.
@@ -83,7 +89,8 @@ export function installFastStart( { recording, onProgress } = {} ) {
 	state.installed = true
 	state.onProgress = onProgress ?? null
 	state.capturing = globalThis.__pipelineCapture !== undefined
-	state.recording = recording && !state.capturing && navigator.gpu
+	state.hasRecording = Boolean( recording && !state.capturing && navigator.gpu )
+	state.recording = state.hasRecording
 		? fetch( recording ).then( response => response.ok ? response.json() : null ).catch( () => null )
 		: Promise.resolve( null )
 
@@ -113,20 +120,87 @@ export function installFastStart( { recording, onProgress } = {} ) {
 	const prototype = WebGPUBackend.prototype
 	const createRenderPipeline = prototype.createRenderPipeline
 	prototype.createRenderPipeline = function ( renderObject, promises ) {
-		if ( promises ) return createRenderPipeline.call( this, renderObject, promises )
+		if ( promises || state.baking ) return createRenderPipeline.call( this, renderObject, promises )
 		const started = []
 		createRenderPipeline.call( this, renderObject, started )
-		state.pending.push( ...started )
-		state.requested++
-		for ( const compiled of started ) {
-			compiled.then( () => {
-				state.appDone++
-				report()
-			} )
-		}
+		started.forEach( waitFor )
 		state.created.add( renderObject.pipeline )
 	}
-	state.restore = () => { prototype.createRenderPipeline = createRenderPipeline }
+	const restoreBakes = repeatBakes()
+	deferCompute()
+	state.restore = () => {
+		prototype.createRenderPipeline = createRenderPipeline
+		restoreBakes()
+	}
+}
+
+// The first complete frame waits for `compiled`, and the loader follows it.
+function waitFor( compiled ) {
+	state.pending.push( compiled )
+	state.requested++
+	compiled.then( () => {
+		state.appDone++
+		report()
+	} )
+}
+
+// A reflection map is drawn once, and black while its pipelines compile: note how to draw it again.
+function repeatBakes() {
+	const generator = PMREMGenerator.prototype
+	const { fromScene, fromEquirectangular, fromCubemap } = generator
+	const repeat = ( { _renderer: renderer }, target, draw ) => {
+		if ( !state.baking && renderer.backend?.isWebGPUBackend ) state.bakes.push( { renderer, draw } )
+		return target
+	}
+	generator.fromScene = function ( scene, sigma, near, far, options ) {
+		const target = fromScene.call( this, scene, sigma, near, far, options )
+		return repeat( this, target, again => {
+			again.fromScene( scene, sigma, near, far, { ...options, renderTarget: target } )
+			// The app is done with this scene: free once more what drawing it takes.
+			scene.traverse( object => {
+				object.geometry?.dispose()
+				for ( const material of [object.material].flat() ) material?.dispose()
+			} )
+		} )
+	}
+	generator.fromEquirectangular = function ( source, renderTarget ) {
+		const target = fromEquirectangular.call( this, source, renderTarget )
+		return repeat( this, target, again => again.fromEquirectangular( source, target ) )
+	}
+	generator.fromCubemap = function ( source, renderTarget ) {
+		const target = fromCubemap.call( this, source, renderTarget )
+		return repeat( this, target, again => again.fromCubemap( source, target ) )
+	}
+	return () => Object.assign( generator, { fromScene, fromEquirectangular, fromCubemap } )
+}
+
+// Their pipelines exist by now, so three gets them on the spot.
+function drawBakesAgain() {
+	state.baking = true
+	try {
+		for ( const { renderer, draw } of state.bakes.splice( 0 ) ) {
+			const generator = new PMREMGenerator( renderer )
+			draw( generator )
+			generator.dispose()
+		}
+	} finally {
+		state.baking = false
+	}
+}
+
+// Passes that run `everyFrame` are skipped, like draws, until their pipelines are compiled. Kept for good:
+// some may still be compiling when the start is cut short.
+function deferCompute() {
+	const { compute } = WebGPURenderer.prototype
+	const compiled = new WeakMap()
+	WebGPURenderer.prototype.compute = function ( passes, ...size ) {
+		if ( passes.everyFrame && !state.finished && !compiled.has( passes ) ) {
+			compiled.set( passes, false )
+			waitFor( this.compileComputeAsync( passes ).then( () => compiled.set( passes, true ) ) )
+		}
+		if ( compiled.get( passes ) === false ) return
+		return compute.call( this, passes, ...size )
+	}
 }
 
 function onDevice( device ) {
@@ -139,8 +213,12 @@ function onDevice( device ) {
 		// `?freshmodules=on`: under every other wrapper of the device, so that they see its stand-ins.
 		installFreshShaderModules( device )
 		state.shaderCache = cacheShaderModules( device )
-		// Install compile lanes inside sharePipelineCompiles so deduplicated unique requests mirror once.
-		state.lanes = startCompileLanes( device )
+		// Install compile lanes inside sharePipelineCompiles so preloaded recordings compile from the tail.
+		// Without a recording (or explicit ?lanes=), mirroring live compiles only duplicates main-thread work.
+		const search = globalThis.location?.search ?? ''
+		if ( state.hasRecording || new URLSearchParams( search ).has( 'lanes' ) ) {
+			state.lanes = startCompileLanes( device )
+		}
 		state.unmappedUpload = uploadWithoutMapping( device, shouldUploadWithoutMapping() )
 	}
 	state.scope = sharePipelineCompiles( device, { limit: concurrency.share } )
@@ -194,14 +272,14 @@ export async function firstCompleteFrame( renderer, options = {} ) {
 			if ( renderer._transferWarmPromise ) {
 				await renderer._transferWarmPromise
 			}
-			if ( renderFrame && state.requested === 0 ) {
-				renderFrame()
-			}
+			// Ask for this frame's pipelines now, beside those asked for while the scene was built.
+			if ( renderFrame ) renderFrame()
 			for ( ;; ) {
 				const requested = state.requested
 				if ( state.pending.length ) {
 					await Promise.all( state.pending.splice( 0 ) )
 					refreshStaticShadows( scene )
+					drawBakesAgain()
 				}
 				if ( renderFrame ) {
 					renderFrame()
@@ -235,7 +313,7 @@ export function finishFastStart() {
 	state.shaderWarm?.cancel()
 	state.shaderWarm = null
 	const usage = state.scope?.usage( 'recording' )
-	if ( import.meta.env.DEV && usage && usage.recording > usage.both ) {
+	if ( usage && usage.recording > usage.both && import.meta.env.DEV ) {
 		console.warn( `[fast start] ${usage.recording - usage.both} of ${usage.recording} recorded pipelines went unused: record them again (scripts/capture-pipelines.mjs)` )
 	}
 	globalThis.__fastStart = { pipelines: state.requested, ...usage }
@@ -248,5 +326,6 @@ export function finishFastStart() {
 	state.unmappedUpload = null
 	state.lanes?.dispose()
 	state.lanes = null
+	state.bakes.length = 0
 	state.created.clear()
 }

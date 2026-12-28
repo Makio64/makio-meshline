@@ -53,6 +53,27 @@ const interactionPlane = new Plane( new Vector3( 0, 0, 1 ), 0 )
 const pointerNDC = new Vector2()
 const raycaster = new Raycaster()
 
+// Precomputed once: point 0 leads with a short rounded head, then a brush-like taper to the tail.
+const WIDTH_PROFILE = Float32Array.from( { length: NUM_POINTS }, ( _, i ) => getWidthFactor( i / ( NUM_POINTS - 1 ) ) )
+
+const isPointerTrailSettled = ( line, mouseSpeed ) => {
+	if ( mouseSpeed >= 0.0005 || line.speed >= 0.0005 || line.velocity.lengthSq() >= 1e-10 ) {
+		line.settled = false
+		return false
+	}
+	const { target, points } = line
+	if ( line.settled ) {
+		if ( points[0].distanceToSquared( target ) < 1e-8 && points[NUM_POINTS - 1].distanceToSquared( target ) < 1e-8 ) return true
+		line.settled = false
+		return false
+	}
+	for ( let k = 0; k < NUM_POINTS; k++ ) {
+		if ( points[k].distanceToSquared( target ) >= 1e-8 ) return false
+	}
+	line.settled = true
+	return false
+}
+
 export default class DrawLinesExample {
 	lines = times( NUM_LINES, createLineState )
 	paths = [createPreviewPath()]
@@ -62,6 +83,7 @@ export default class DrawLinesExample {
 	target = new Vector3()
 	mouseSpeed = 0
 	hasInteracted = false
+	widthDirty = true
 
 	async init() {
 		await stage3d.initRender( { background: 0x03040B } )
@@ -113,7 +135,7 @@ export default class DrawLinesExample {
 	}
 
 	update = ( dt ) => {
-		const nextMouseSpeed = Math.hypot( mouse.moveX, mouse.moveY ) / ( dt / 16 || 1 ) * 0.01
+		const nextMouseSpeed = Math.sqrt( mouse.moveX * mouse.moveX + mouse.moveY * mouse.moveY ) / ( dt / 16 || 1 ) * 0.01
 		this.mouseSpeed = MathUtils.lerp( this.mouseSpeed, nextMouseSpeed, 0.15 )
 
 		// The mouse trails have no width until the first press: skip moving them and uploading their points.
@@ -128,15 +150,21 @@ export default class DrawLinesExample {
 			updateLineOnPath( this.lines[i], path, dt )
 		}
 
+		let dirty = this.widthDirty
 		for ( let i = firstLine; i < this.activeLineCount; i++ ) {
 			const line = this.lines[i]
+			if ( i < LINES_FOLLOWING_MOUSE && isPointerTrailSettled( line, this.mouseSpeed ) ) continue
 			advanceTrail( line )
 			this.updateWidthArray( i, line )
 			writePointsToArray( line.points, line.positions )
 			this.meshline.setPositionRange( line.positions, 0, line.positionRangeOptions )
+			dirty = true
 		}
 
-		this.meshline.setVertexValues( 'width', this.activeWidthValues, 0 )
+		if ( dirty ) {
+			this.meshline.setVertexValues( 'width', this.activeWidthValues, 0 )
+			this.widthDirty = false
+		}
 	}
 
 	updateWidthArray( lineIndex, line ) {
@@ -147,8 +175,10 @@ export default class DrawLinesExample {
 		for ( let pointIndex = 0; pointIndex < NUM_POINTS; pointIndex++ ) {
 			const prevPoint = line.points[Math.max( 0, pointIndex - 1 )]
 			const nextPoint = line.points[Math.min( NUM_POINTS - 1, pointIndex + 1 )]
-			const spacingFade = smoothstep( 0.0008, 0.015, prevPoint.distanceTo( nextPoint ) )
-			const width = getWidthFactor( pointIndex / ( NUM_POINTS - 1 ) ) * brush * envelope * spacingFade
+			const dx = nextPoint.x - prevPoint.x
+			const dy = nextPoint.y - prevPoint.y
+			const spacingFade = smoothstep( 0.0008, 0.015, Math.sqrt( dx * dx + dy * dy ) )
+			const width = WIDTH_PROFILE[pointIndex] * brush * envelope * spacingFade
 
 			const attributeIndex = ( lineIndex * NUM_POINTS + pointIndex ) * BILLBOARD_VERTICES_PER_POINT
 			for ( let copy = 0; copy < BILLBOARD_VERTICES_PER_POINT; copy++ ) this.widthArray[attributeIndex + copy] = width
@@ -186,6 +216,7 @@ export default class DrawLinesExample {
 
 	applyActiveLineCount() {
 		this.activeWidthValues = this.widthArray.subarray( 0, this.activeLineCount * VERTICES_PER_LINE )
+		this.widthDirty = true
 		const { geometry } = this.meshline
 		// Every line has the same point count, so each owns an equal slice of the
 		// index buffer; billboard joins make that more than six indices per segment.

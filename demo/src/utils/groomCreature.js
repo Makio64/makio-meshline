@@ -4,6 +4,7 @@
  * rolling, shaking itself out. The fur itself is in the demo.
  */
 import { MeshLine } from 'makio-meshline'
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { attribute, cameraPosition, dot, float, Fn, fwidth, length, max, mix, normalWorld, positionLocal, positionWorld, smoothstep, uniform, uv, vec2, vec3, vec4 } from 'three/tsl'
 import { BufferAttribute, CircleGeometry, Color, ExtrudeGeometry, Group, Mesh, MeshBasicNodeMaterial, Quaternion, Shape, SphereGeometry, Vector2, Vector3 } from 'three/webgpu'
 
@@ -117,9 +118,12 @@ function skinOf( part ) {
 	const point = [0, 0, 0]
 	const normal = [0, 0, 0]
 	for ( let i = 0; i < position.count; i++ ) {
-		const scale = 1 / ( Math.hypot( position.getX( i ), position.getY( i ), position.getZ( i ) ) || 1 )
-		const up = position.getY( i ) * scale
-		const [x, y, z] = surface( part, position.getX( i ) * scale, up, position.getZ( i ) * scale, point )
+		const px = position.getX( i )
+		const py = position.getY( i )
+		const pz = position.getZ( i )
+		const scale = 1 / ( Math.sqrt( px * px + py * py + pz * pz ) || 1 )
+		const up = py * scale
+		const [x, y, z] = surface( part, px * scale, up, pz * scale, point )
 		normalAt( part, x, y, z, normal )
 		position.setXYZ( i, x - normal[0] * 0.014, y - normal[1] * 0.014, z - normal[2] * 0.014 )
 		along[i] = part.name === 'tail' ? ( part.center[2] - z ) / part.radii[2] : up
@@ -130,8 +134,8 @@ function skinOf( part ) {
 }
 
 // The skin takes the coat's colours, so nothing else shows between two hairs.
-function paintSkin( geometry, part, coat ) {
-	const { position, tint } = geometry.attributes
+function paintSkin( geometry, part, coat, targetTint = geometry.attributes.tint, vertexOffset = 0 ) {
+	const { position } = geometry.attributes
 	const normal = [0, 0, 0]
 	const color = [0, 0, 0]
 	for ( let i = 0; i < position.count; i++ ) {
@@ -140,9 +144,9 @@ function paintSkin( geometry, part, coat ) {
 		const z = position.getZ( i )
 		normalAt( part, x, y, z, normal )
 		coatColor( coat, part, x, y, z, normal[1], geometry.userData.along[i], color )
-		tint.setXYZ( i, color[0], color[1], color[2] )
+		targetTint.setXYZ( vertexOffset + i, color[0], color[1], color[2] )
 	}
-	tint.needsUpdate = true
+	targetTint.needsUpdate = true
 }
 
 // The bare inside of an ear: a disc laid on its front face.
@@ -237,6 +241,7 @@ function createHearts( look ) {
 		.positionFn( position => position.mul( attribute( 'heartPlace', 'vec4' ).w ).add( attribute( 'heartPlace', 'vec4' ).xyz ) )
 		.colorFn( () => vec4( look.blush, attribute( 'heartFade', 'float' ) ) )
 		.transparent( true )
+		.needsProgress( false )
 		.setFrustumCulled( false )
 		.autoResize()
 	line.addInstanceAttributes( { heartPlace: 4, heartFade: 1 } )
@@ -300,9 +305,15 @@ export function createCreature( look, camera ) {
 
 	const skinMaterial = new MeshBasicNodeMaterial()
 	skinMaterial.colorNode = attribute( 'tint', 'vec3' ).mul( mix( look.shade, vec3( 1 ), 0.45 ) ).mul( 0.86 )
-	const skins = PARTS.map( part => new Mesh( skinOf( part ), skinMaterial ) )
-	const innerEars = [PARTS[1], PARTS[2]].map( part => new Mesh( innerEarOf( part ), toonMaterial( look, look.earInner ) ) )
-	body.add( ...skins, ...innerEars )
+	const bodyParts = [skinOf( PARTS[0] ), skinOf( PARTS[3] )]
+	const bodySkin = new Mesh( mergeGeometries( bodyParts ), skinMaterial )
+	let earParts = [skinOf( PARTS[1] ), skinOf( PARTS[2] )]
+	const earSkin = new Mesh( mergeGeometries( earParts ), skinMaterial )
+	const innerEarMaterial = toonMaterial( look, look.earInner )
+	const mergeInnerEars = () => mergeGeometries( [innerEarOf( PARTS[1] ), innerEarOf( PARTS[2] )] )
+	const innerEars = new Mesh( mergeInnerEars(), innerEarMaterial )
+	const skins = [bodySkin, earSkin]
+	body.add( bodySkin, earSkin, innerEars )
 
 	// How much higher the body has to be, rolled by an angle, for nothing of it to go through
 	// the floor: it rolls up over its ears and its tail the way a plush toy would.
@@ -407,10 +418,11 @@ export function createCreature( look, camera ) {
 	}
 	const fromCenter = length( uv().sub( 0.5 ) ).mul( 2 )
 	// A glazed floor in the coat's colour that mirrors the mascot, softly.
-	const glaze = createMirrorFloor( { color: look.floor, pool: 0.12, poolRadius: 5, fade: 1.4, blur: 4, strength: 0.75 } )
+	const glaze = createMirrorFloor( { color: look.floor, pool: 0.12, poolRadius: 5, fade: 1.4, blur: 4, strength: 0.75, layers: [0] } )
 	const shadow = disc( 1.75, look.floor.mul( look.shade ).mul( 0.8 ), smoothstep( 1, 0.25, fromCenter ).pow( 1.4 ).mul( 0.7 ) )
 	shadow.position.y = 0.004
 	shadow.renderOrder = 1
+	shadow.layers.set( 1 )
 	floor.add( glaze, shadow )
 
 	const hearts = createHearts( look )
@@ -497,7 +509,7 @@ export function createCreature( look, camera ) {
 		/** Sends it to a spot on the floor: on foot when near, rolling when far. */
 		goTo( x, z, how = 'auto' ) {
 			if ( shake < SHAKE_TIME || gait === 'roll' ) return
-			const reach = Math.hypot( x, z )
+			const reach = Math.sqrt( x * x + z * z )
 			const kept = reach > ROAM ? ROAM / reach : 1
 			goal.set( x * kept, 0, z * kept )
 			const far = goal.distanceTo( place )
@@ -529,19 +541,24 @@ export function createCreature( look, camera ) {
 			const angle = random( 0, TAU )
 			const x = Math.cos( angle ) * ROLL_REACH
 			const z = Math.sin( angle ) * ROLL_REACH
-			const near = Math.hypot( x - place.x, z - place.z ) < 2.2
+			const dx = x - place.x
+			const dz = z - place.z
+			const near = Math.sqrt( dx * dx + dz * dz ) < 2.2
 			this.goTo( near ? -x : x, near ? -z : z, 'roll' )
 		},
 
 		/** Another pair of ears: the fur has to be planted again after this. */
 		setEars( kind ) {
 			setEars( kind )
-			for ( const [index, part] of [PARTS[1], PARTS[2]].entries() ) {
-				skins[index + 1].geometry.dispose()
-				skins[index + 1].geometry = skinOf( part )
-				innerEars[index].geometry.dispose()
-				innerEars[index].geometry = innerEarOf( part )
-				if ( coat ) paintSkin( skins[index + 1].geometry, part, coat )
+			for ( const geo of earParts ) geo.dispose()
+			earParts = [skinOf( PARTS[1] ), skinOf( PARTS[2] )]
+			earSkin.geometry.dispose()
+			earSkin.geometry = mergeGeometries( earParts )
+			innerEars.geometry.dispose()
+			innerEars.geometry = mergeInnerEars()
+			if ( coat ) {
+				paintSkin( earParts[0], PARTS[1], coat, earSkin.geometry.attributes.tint, 0 )
+				paintSkin( earParts[1], PARTS[2], coat, earSkin.geometry.attributes.tint, earParts[0].attributes.position.count )
 			}
 			measureRoll()
 		},
@@ -549,7 +566,10 @@ export function createCreature( look, camera ) {
 		/** Paints the skin, the eyelids and the lines of the face for a coat. */
 		setCoat( next ) {
 			coat = next
-			skins.forEach( ( skin, index ) => paintSkin( skin.geometry, PARTS[index], coat ) )
+			paintSkin( bodyParts[0], PARTS[0], coat, bodySkin.geometry.attributes.tint, 0 )
+			paintSkin( bodyParts[1], PARTS[3], coat, bodySkin.geometry.attributes.tint, bodyParts[0].attributes.position.count )
+			paintSkin( earParts[0], PARTS[1], coat, earSkin.geometry.attributes.tint, 0 )
+			paintSkin( earParts[1], PARTS[2], coat, earSkin.geometry.attributes.tint, earParts[0].attributes.position.count )
 			const color = [0, 0, 0]
 			for ( const eye of eyes ) {
 				const normal = normalAt( PARTS[0], ...eye.point )
@@ -609,7 +629,7 @@ export function createCreature( look, camera ) {
 				} else if ( sent ) {
 					const dx = goal.x - place.x
 					const dz = goal.z - place.z
-					const far = Math.hypot( dx, dz )
+					const far = Math.sqrt( dx * dx + dz * dz )
 					if ( far < 0.06 ) {
 						sent = false
 						faceAt = clock
@@ -621,7 +641,7 @@ export function createCreature( look, camera ) {
 					}
 				}
 			}
-			const want = Math.min( 1, Math.hypot( wantX, wantZ ) )
+			const want = Math.min( 1, Math.sqrt( wantX * wantX + wantZ * wantZ ) )
 			if ( want ) faceAt = Infinity
 
 			let rolled = 0
@@ -651,7 +671,7 @@ export function createCreature( look, camera ) {
 				place.x += Math.sin( heading ) * speed * dt
 				place.z += Math.cos( heading ) * speed * dt
 				// The edge of the floor holds it back like a wall: it runs along it, or against it.
-				const reach = Math.hypot( place.x, place.z )
+				const reach = Math.sqrt( place.x * place.x + place.z * place.z )
 				if ( reach > ROAM ) {
 					place.x *= ROAM / reach
 					place.z *= ROAM / reach
@@ -698,7 +718,7 @@ export function createCreature( look, camera ) {
 			const side = rx * Math.cos( heading ) - rz * Math.sin( heading )
 			const front = rx * Math.sin( heading ) + rz * Math.cos( heading )
 			const yaw = Math.atan2( side, front )
-			const pitch = Math.atan2( _target.y - FACE.eyes[0][1] - height, Math.hypot( side, front ) )
+			const pitch = Math.atan2( _target.y - FACE.eyes[0][1] - height, Math.sqrt( side * side + front * front ) )
 			const free = ( 1 - ramp( 1.9, 2.7, Math.abs( yaw ) ) ) * ( 1 - walking ) * ( rolling ? 0 : 1 )
 			lookTurn = ease( lookTurn, clamp( yaw * 0.45, -0.75, 0.75 ) * free, 6, dt )
 			lookUp = ease( lookUp, clamp( pitch / 0.6, -1, 1 ) * free, 6, dt )
@@ -713,8 +733,11 @@ export function createCreature( look, camera ) {
 			shadow.position.set( place.x, 0.004, place.z )
 			shadow.scale.setScalar( 1 - ( height + stand ) * 0.9 )
 
-			// A trot: each leg swings with the one across from it.
+			// A trot: each leg swings with the one across from it (hidden when tucked inside the fur at idle).
+			const legsVisible = walking > 0.01
 			for ( let i = 0; i < 4; i++ ) {
+				legs[i].visible = legsVisible
+				if ( !legsVisible ) continue
 				const phase = stride + ( i === 0 || i === 3 ? 0 : Math.PI )
 				const lift = Math.max( 0, -Math.sin( phase ) ) * 0.075
 				legs[i].position.set( LEGS[i][0], 0.2 + ( LEG_HEIGHT - STAND + lift - 0.2 ) * walking, LEGS[i][1] + Math.cos( phase ) * 0.1 * walking )
@@ -722,7 +745,7 @@ export function createCreature( look, camera ) {
 
 			// What the fur feels of all this: how the body turned and where it went, in its own space.
 			body.getWorldQuaternion( motion.turn )
-			body.localToWorld( _center.set( ...BODY_CENTER ) )
+			body.localToWorld( _center.set( BODY_CENTER[0], BODY_CENTER[1], BODY_CENTER[2] ) )
 			if ( settled ) {
 				_change.copy( _before ).invert().multiply( motion.turn )
 				motion.spin.set( _change.x, _change.y, _change.z ).multiplyScalar( ( _change.w < 0 ? -2 : 2 ) / dt )
@@ -752,8 +775,9 @@ export function createCreature( look, camera ) {
 				const x = _local.x
 				const y = _local.y / 1.14
 				const z = _local.z / 0.55
-				const r = Math.hypot( x, y, z ) || 1
-				const across = Math.hypot( x, y ) / r
+				const flatSq = x * x + y * y
+				const r = Math.sqrt( flatSq + z * z ) || 1
+				const across = Math.sqrt( flatSq ) / r
 				// Past the side of the eye, it looks that way as far as it can.
 				const reach = z > 0 ? Math.min( across, IRIS_REACH ) : IRIS_REACH
 				const scale = across > 0.0001 ? reach / ( across * r ) : 0
@@ -762,7 +786,7 @@ export function createCreature( look, camera ) {
 
 				eye.glint.visible = closed < 0.3
 				eye.glint.position.lerpVectors( GLINT_OPEN, GLINT_SMILE, happy )
-				eye.glint.scale.set( ...GLINT_SIZE ).multiplyScalar( 1 - happy * 0.4 )
+				eye.glint.scale.set( GLINT_SIZE[0], GLINT_SIZE[1], GLINT_SIZE[2] ).multiplyScalar( 1 - happy * 0.4 )
 				eye.spark.visible = happy < 0.5 && closed < 0.3
 				eye.chevron.visible = tight
 			}

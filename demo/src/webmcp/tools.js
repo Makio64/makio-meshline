@@ -1,6 +1,8 @@
 // WebMCP tools for the demo site. Pure: the entry module passes in the catalog,
-// the router, the screen reader and the source loader; the Node tests pass fakes.
+// the router, the screen reader, the source loader and the reference loader; the
+// Node tests pass fakes.
 import { DEMO_DOCS } from '../demoCatalog.js'
+import { readReference } from './reference.js'
 
 export { DEMO_DOCS }
 
@@ -33,10 +35,12 @@ export function createDemoTools( {
 	navigate,
 	screen,
 	loadSource,
+	loadReference,
 	getBackend = async () => 'unknown',
 	getTitle = () => '',
 	sleep = ms => new Promise( resolve => setTimeout( resolve, ms ) ),
 	origin = 'https://meshline-demo.makio.io',
+	referencePath = '/llms-full.txt',
 	openTimeout = 6000
 } ) {
 	const resolveDemo = wanted => {
@@ -80,7 +84,9 @@ export function createDemoTools( {
 			...( view.instruction ? { instruction: view.instruction } : {} ),
 			...( view.hint ? { hint: view.hint } : {} ),
 			controls: view.controls.map( strip ),
-			...( view.controls.length ? {} : { note: 'No on-screen controls: interact with the canvas (see hint), or the demo is still loading.' } )
+			...( view.controls.length ? {} : { note: view.hint || view.instruction
+				? 'No on-screen controls: interact with the canvas (see hint).'
+				: 'No on-screen controls and no hint on screen: the demo may still be loading, or it only responds to the canvas.' } )
 		}
 	}
 
@@ -99,7 +105,7 @@ export function createDemoTools( {
 			site: 'Makio MeshLine live demos (Three.js WebGPU / WebGL2)',
 			current: getCurrentId() || null,
 			docs: DOCS_URL,
-			agentReference: `${DOCS_URL}/llms-full.txt`,
+			agentReference: new URL( referencePath, origin ).href,
 			sections: groups
 		}
 	}
@@ -163,6 +169,10 @@ export function createDemoTools( {
 			note: `Demo conventions: \`@/\` is demo/src; stage3d, createDemoControls and createDemoHint are demo helpers, everything from makio-meshline is the library.${helpers.length ? ' Pass one of helpers as file to read that module.' : ''}`,
 			source
 		}
+	}
+
+	async function getAgentReference( { section } = {}, { signal } = {} ) {
+		return readReference( await loadReference( { signal } ), { url: new URL( referencePath, origin ).href, section } )
 	}
 
 	return [
@@ -230,6 +240,20 @@ export function createDemoTools( {
 			},
 			annotations: readOnly,
 			execute: getDemoSource
+		},
+		{
+			name: 'get_agent_reference',
+			title: 'Get the coding-agent reference',
+			description: 'Get llms-full.txt, the makio-meshline reference for coding agents, as this site serves it: setup, rules, the full API, TSL hooks, tested recipes and troubleshooting, kept true to the source by tests. Read it before writing makio-meshline code. Pass section to get one part, e.g. "Rules", "Recipes", "Troubleshooting" or a recipe name.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					section: { type: 'string', description: 'Optional section or recipe heading (case-insensitive, partial match), e.g. "Setup", "MeshLine API", "Troubleshooting".' }
+				},
+				additionalProperties: false
+			},
+			annotations: readOnly,
+			execute: getAgentReference
 		}
 	]
 }

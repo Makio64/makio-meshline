@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 
-import { SpotLight } from 'three'
+import { DirectionalLight } from 'three'
 
 import Signal from '../demo/src/makio/core/Signal.js'
 import { describeDemoFailure, WebGPURequiredError } from '../demo/src/utils/demoFailure.js'
@@ -133,7 +133,7 @@ test( 'the shadow showcase keeps debug helpers out of the composition', async ()
 	assert.doesNotMatch( source, /SpotLightHelper/ )
 	// Three lights at 512: the demo leaves the map size at three's default.
 	assert.doesNotMatch( source, /shadow\.mapSize/ )
-	assert.deepEqual( new SpotLight().shadow.mapSize.toArray(), [512, 512] )
+	assert.deepEqual( new DirectionalLight().shadow.mapSize.toArray(), [512, 512] )
 	assert.doesNotMatch( source, /createDemoHint/ )
 	assert.match( hint, /const element = stage3d\.own\( document\.createElement\( 'div' \) \)/ )
 	assert.match( source, /SCULPTURE_RADIUS \/ \( Math\.tan\( halfFov \) \* stage3d\.camera\.aspect \)/ )

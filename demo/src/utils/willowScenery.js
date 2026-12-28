@@ -10,6 +10,7 @@ import { atan, cameraPosition, cameraViewMatrix, color, cos, distance, dot, exp,
 import { AdditiveBlending, AlwaysDepth, BackSide, BufferAttribute, BufferGeometry, CircleGeometry, DataTexture, DataUtils, HalfFloatType, LinearFilter, LinearMipmapLinearFilter, MathUtils, Mesh, MeshBasicNodeMaterial, RepeatWrapping, RGBAFormat, SphereGeometry, Vector3 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { isMobile } from '@/makio/utils/detect'
 import { random } from '@/makio/utils/random'
 import { times } from '@/utils/points'
 import { gustAt, WIND, windAt } from '@/utils/willowPhysics'
@@ -19,8 +20,8 @@ import { MOUND } from '@/utils/willowTree'
 export const SUN = new Vector3( -0.433, 0.215, -0.888 ).normalize()
 
 const ISLET_RADIUS = 8.4
-const BLADES = 24000
 const FLUFF = 420
+export const VIEW_ONLY = 1
 const FLUFF_BOX = [36, 13, 36]
 // Far shores: how far away, how tall, and how much of their colour the haze leaves.
 const SHORES = [[150, 9, 0.34], [105, 5.5, 0.5]]
@@ -110,8 +111,11 @@ function createGrass( sim, shade ) {
 	} )
 	const height = chance( 3 ).mul( 0.3 ).add( 0.14 )
 
+	const blades = isMobile ? ( stage3d.isWebGPU ? 16000 : 10000 ) : 24000
+	const bladeWidthScale = isMobile && !stage3d.isWebGPU ? 1.2 : 1
+
 	return new MeshLine()
-		.instances( BLADES )
+		.instances( blades )
 		.segments( 3 )
 		.gpuPositionNode( Fn( ( [progress] ) => {
 			const root = home().toVar()
@@ -120,7 +124,7 @@ function createGrass( sim, shade ) {
 			return root.add( vec3( 0, height.mul( progress ), 0 ) ).add( lean.mul( progress.mul( progress ) ).mul( height ) )
 		} ) )
 		.lineWidth( 1 )
-		.widthFn( Fn( ( [width, progress] ) => width.mul( progress.mul( 0.85 ).oneMinus() ).mul( chance( 6 ).mul( 0.016 ).add( 0.014 ) ) ) )
+		.widthFn( Fn( ( [width, progress] ) => width.mul( progress.mul( 0.85 ).oneMinus() ).mul( chance( 6 ).mul( 0.016 ).add( 0.014 ) ).mul( bladeWidthScale ) ) )
 		.colorFn( Fn( ( [, progress] ) => {
 			const root = home().toVar()
 			const tip = mix( color( 0x4f7426 ), color( 0x9aa548 ), chance( 7 ).mul( chance( 7 ) ) ).add( color( 0xffe08f ).mul( gustAt( root, sim.time ).mul( sim.wind ).mul( 0.1 ) ) )
@@ -169,7 +173,7 @@ function createRipples() {
 		const crests = random( 2, 13 )
 		const kx = Math.round( Math.cos( angle ) * crests )
 		const kz = Math.round( Math.sin( angle ) * crests )
-		const count = Math.hypot( kx, kz )
+		const count = Math.sqrt( kx * kx + kz * kz )
 		if ( count === 0 ) continue
 		// Long waves are tall, short ones low.
 		const tall = count ** -1.25
@@ -215,7 +219,7 @@ function createRipples() {
 // The lake: a mirror that swells, ripples where the wind touches it, laps at the islet, shows
 // its bed in the shallows and glitters along the path to the sun.
 function createWater( sim, shade ) {
-	const mirror = stage3d.own( reflector( { resolutionScale: 1, samples: 4, bounces: false } ) )
+	const mirror = stage3d.own( reflector( { resolutionScale: isMobile ? ( stage3d.isWebGPU ? 0.45 : 0.3 ) : 0.5, samples: 0, bounces: false } ) )
 	const water = new Mesh( new CircleGeometry( 330, 64 ), new MeshBasicNodeMaterial() )
 	water.rotation.x = -Math.PI / 2
 	water.add( mirror.target )
@@ -241,13 +245,14 @@ function createWater( sim, shade ) {
 		const gust = gustAt( positionWorld, sim.time ).mul( 0.7 ).add( 0.3 ).mul( patches ).mul( sim.wind ).toVar()
 		// Three sizes of ripple, each read from the same tile at its own scale and pace: a swell
 		// that is always there, and two finer ones that only rise under a gust.
-		const crossed = vec2( spot.y, spot.x.negate() )
 		const lapping = cos( offshore.mul( 7 ).sub( time.mul( 2 ) ) ).mul( exp( max( offshore, 0 ).mul( -0.8 ) ) ).mul( 0.03 )
-		const slope = rippled( spot, 43, 0.5 ).rg.mul( 0.035 )
+		let slope = rippled( spot, 43, 0.5 ).rg.mul( 0.035 )
 			.add( rippled( spot, 11.3, 0.8 ).rg.mul( gust.mul( 0.11 ).add( 0.012 ) ) )
-			.add( rippled( crossed, 4.7, 0.35 ).rg.mul( gust.mul( 0.07 ).add( 0.006 ) ) )
-			.add( outward.mul( lapping ) )
-			.toVar()
+		if ( !isMobile || stage3d.isWebGPU ) {
+			const crossed = vec2( spot.y, spot.x.negate() )
+			slope = slope.add( rippled( crossed, 4.7, 0.35 ).rg.mul( gust.mul( 0.07 ).add( 0.006 ) ) )
+		}
+		slope = slope.add( outward.mul( lapping ) ).toVar()
 		const normal = normalize( vec3( slope.x.negate(), 1, slope.y.negate() ) ).toVar()
 
 		// The reflection slides where the surface tilts, more down the screen than across it.
@@ -257,7 +262,8 @@ function createWater( sim, shade ) {
 		// Looking down we see into the water: dark over the deep, the bed showing in the shallows.
 		const shallows = exp( max( offshore, 0 ).mul( -0.75 ) )
 		const body = mix( color( 0x12302f ), color( 0x5a5230 ), shallows.mul( 0.85 ) )
-		const glance = pow( float( 1 ).sub( max( dot( toEye, normal ), 0 ) ), 3 ).mul( 0.96 ).add( 0.04 )
+		const fresnel = float( 1 ).sub( max( dot( toEye, normal ), 0 ) ).toVar()
+		const glance = fresnel.mul( fresnel ).mul( fresnel ).mul( 0.96 ).add( 0.04 )
 		// Ruffled water scatters the sky instead of mirroring it.
 		const bounced = reflect( toEye.negate(), normal ).toVar()
 		const scattered = mix( mirrored, skyAt( normalize( bounced.add( vec3( 0, 0.3, 0 ) ) ) ), gust.mul( 0.3 ) )
@@ -311,5 +317,13 @@ function createFluff( sim ) {
 
 /** Adds the sky, the lake, the islet and its grass, the far shores and the fluff. `shade` is the tree's. */
 export function createLake( sim, shade ) {
-	stage3d.add( createSky(), createWater( sim, shade ), createIslet( shade ), createGrass( sim, shade ), ...SHORES.map( createShore ), createFluff( sim ) )
+	const grass = createGrass( sim, shade )
+	const fluff = createFluff( sim )
+	if ( isMobile ) {
+		stage3d.camera.layers.enable( VIEW_ONLY )
+		stage3d.own( () => stage3d.camera.layers.disable( VIEW_ONLY ) )
+		grass.layers.set( VIEW_ONLY )
+		fluff.layers.set( VIEW_ONLY )
+	}
+	stage3d.add( createSky(), createWater( sim, shade ), createIslet( shade ), grass, ...SHORES.map( createShore ), fluff )
 }

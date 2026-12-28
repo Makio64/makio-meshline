@@ -17,8 +17,10 @@ export default {
 }
 ` )
 const { default: stage } = await import( stageUrl )
-const source = ( await readFile( new URL( '../demo/src/utils/roadPipeline.js', import.meta.url ), 'utf8' ) )
-	.replace( /from '([^']+)'/g, ( _, specifier ) => `from '${specifier.startsWith( '@/' ) ? stageUrl : import.meta.resolve( specifier )}'` )
+const utils = new URL( '../demo/src/utils/', import.meta.url )
+const modules = { '@/makio/three/stage3d': stageUrl, '@/utils/resolvedOnly': new URL( 'resolvedOnly.js', utils ).href }
+const source = ( await readFile( new URL( 'roadPipeline.js', utils ), 'utf8' ) )
+	.replace( /from '([^']+)'/g, ( _, specifier ) => `from '${modules[specifier] ?? import.meta.resolve( specifier )}'` )
 const { createRoadPipeline } = await import( moduleUrl( source ) )
 
 test( 'demo cleanup releases every GTAO pass and detaches the road pipeline', () => {

@@ -14,7 +14,7 @@ import { markRaw, reactive } from 'vue'
 import GpuCulling from '@/components/GpuCulling.vue'
 import stage from '@/makio/core/stage'
 import stage3d from '@/makio/three/stage3d'
-import { noUI } from '@/makio/utils/detect'
+import { isMobile, noUI } from '@/makio/utils/detect'
 import mouse from '@/makio/utils/input/mouse'
 import { createDemoControls } from '@/utils/demoControls'
 import { archReach, rangeAndTunnelColor, tunnelWidth } from '@/utils/gpuCullingShading'
@@ -135,8 +135,9 @@ export default class GpuCullingExample {
 
 	createLines() {
 		// A dim blueprint of the whole scene: against it, what culling keeps is obvious.
+		const ghostDiv = isMobile ? 5 : 4
 		this.ghost = new MeshLine()
-			.lines( [...buildRidgelines( ROWS / 4, POINTS_PER_ROW / 4 ), ...buildTunnel( ARCHES / 4, 12, POINTS_PER_LAP / 8 )] )
+			.lines( [...buildRidgelines( Math.round( ROWS / ghostDiv ), Math.round( POINTS_PER_ROW / ghostDiv ) ), ...buildTunnel( Math.round( ARCHES / ghostDiv ), isMobile ? 10 : 12, Math.round( POINTS_PER_LAP / ( isMobile ? 10 : 8 ) ) )] )
 			.sizeAttenuation( false )
 			.lineWidth( 1 )
 			.color( 0x1b2f55 )
@@ -281,12 +282,17 @@ export default class GpuCullingExample {
 
 		const compact = width < 720
 		const margin = compact ? 12 : 18
-		inset.width = Math.round( MathUtils.clamp( width * 0.3, 170, 460 ) )
-		inset.height = Math.round( inset.width * 0.62 )
-		inset.x = margin
-		inset.y = height - inset.height - margin - ( compact ? 116 : 0 )
+		const insetWidth = Math.round( MathUtils.clamp( width * 0.3, 170, 460 ) )
+		const insetHeight = Math.round( insetWidth * 0.62 )
+		const insetX = margin
+		const insetY = height - insetHeight - margin - ( compact ? 116 : 0 )
 		// A viewport may not leave the canvas: a window too small for the inset goes without it.
-		inset.shown = !noUI && inset.y >= 0 && inset.x + inset.width <= width
+		const insetShown = !noUI && insetY >= 0 && insetX + insetWidth <= width
+		if ( inset.width !== insetWidth ) inset.width = insetWidth
+		if ( inset.height !== insetHeight ) inset.height = insetHeight
+		if ( inset.x !== insetX ) inset.x = insetX
+		if ( inset.y !== insetY ) inset.y = insetY
+		if ( inset.shown !== insetShown ) inset.shown = insetShown
 
 		// Set both projections before the first draw: culling prepares the pass camera's.
 		const insetAspect = inset.width / inset.height
@@ -312,13 +318,20 @@ export default class GpuCullingExample {
 	renderView( viewCamera, x, y, width, height ) {
 		const { renderer, scene } = stage3d
 		const view = viewCamera === this.passCamera ? POV : OVERVIEW
+		const isInset = width < stage.width || height < stage.height
 
 		// The blueprint and the frustum only belong to the overview.
 		this.ghost.visible = this.frustum.visible = view === OVERVIEW
+		// On mobile fallback without GPU culling, the small overview inset already has the ghost blueprint.
+		this.line.visible = !( isInset && isMobile && !this.handle?.active )
 		this.fog.near = view.fogNear
 		this.fog.far = view.fogFar
 		archReach.value = view.archReach
-		for ( const line of [this.line, this.ghost, this.frustumLine] ) line.resize( width, height )
+		if ( this.line.visible ) this.line.resize( width, height )
+		if ( this.ghost.visible ) {
+			this.ghost.resize( width, height )
+			this.frustumLine.resize( width, height )
+		}
 
 		renderer.setViewport( x, y, width, height )
 		renderer.setScissor( x, y, width, height )
@@ -372,7 +385,7 @@ export default class GpuCullingExample {
 			indexCount,
 			visibleIndexCount,
 			measuring: requested && state !== 'fallback' && !this.snapshot,
-			gpuTime: renderer?.backend.trackTimestamp ? renderer.info.render.timestamp + renderer.info.compute.timestamp : null,
+			gpuTime: stage3d.gpuTime ?? ( renderer?.backend.trackTimestamp ? renderer.info.render.timestamp + renderer.info.compute.timestamp : null ),
 		} )
 	}
 

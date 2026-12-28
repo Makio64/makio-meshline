@@ -20,12 +20,13 @@ export const getFeatureGalleryLayout = ( {
 	const portrait = viewportWidth <= 600 && viewportHeight > viewportWidth * 1.15
 	const columns = portrait ? PORTRAIT_COLUMNS : DESKTOP_COLUMNS
 	const rows = Math.ceil( itemCount / columns )
-	const spacingX = portrait ? 3.4 : 4.5
-	const spacingY = portrait ? 2.2 : 4.5
-	const itemScale = portrait ? 0.88 : 1
-	const labelOffset = portrait ? 1.02 : 1.2
-	const labelDepth = portrait ? 0.3 : 0.36
-	const itemRadius = itemScale * 1.12
+	const spacingX = portrait ? 3.7 : 5.1
+	const spacingY = portrait ? 2.75 : 4.5
+	const itemScale = portrait ? 0.88 : 1.12
+	// To the outline of the widest rings, then to the middle of the label under them.
+	const itemRadius = itemScale * 1.25
+	const labelDepth = portrait ? 0.34 : 0.28
+	const labelOffset = itemRadius + labelDepth
 	const topPadding = itemRadius
 	const bottomPadding = labelOffset + labelDepth
 	const centerOffsetY = ( bottomPadding - topPadding ) * 0.5

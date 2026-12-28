@@ -20,7 +20,7 @@ export const demoCatalog = [
 	{ id: 'drawlines', section: 'lines', title: 'Draw & Trail', subtitle: 'live point + color updates', blurb: 'Lines trail your cursor. Drag to paint glowing strokes.', apis: ['setPositionRange()', 'setVertexValues()'], sourceFile: 'drawlines.js', aliases: ['v2-updates'] },
 	{ id: 'gpu-instance', section: 'lines', title: 'Ring Tunnel', subtitle: 'GPU positions, one draw', blurb: '150 rings in one draw call, placed and recolored on the GPU. Hold to warp.', apis: ['instances()', 'gpuPositionNode()', 'setInstanceValues()'], sourceFile: 'gpuInstance.js', aliases: ['gpu-circle'] },
 	{ id: 'metallic-tube', section: 'lines', title: 'Metallic Tube', subtitle: 'PBR tube illusion', blurb: 'A flat line shaded to read as a lit chrome tube.', apis: ['normalFn()', 'join()'], sourceFile: 'metallicTube.js' },
-	{ id: 'shadow', section: 'lines', title: 'Shadows', subtitle: 'cast and receive', blurb: 'Lines casting and receiving shadows under three moving spotlights.', apis: ['castShadow', 'receiveShadow'], sourceFile: 'shadow.js' },
+	{ id: 'shadow', section: 'lines', title: 'Shadows', subtitle: 'cast and receive', blurb: 'Lines casting and receiving shadows, each in the color its light leaves behind.', apis: ['castShadow', 'receiveShadow'], sourceFile: 'shadow.js' },
 	{ id: 'laser-heist', section: 'lines', title: 'Laser Heist', subtitle: 'raycast vs picker', blurb: 'Aim at the lasers to compare raycasting with GPU picking.', apis: ['MeshLinePicker', 'raycast()'], sourceFile: 'heist.js', aliases: ['bunker'] },
 
 	{ id: 'surface', section: 'ribbons', title: 'Surface Studio', subtitle: 'frames, banking + mapped PBR', blurb: 'One path as a lit ribbon: fixed-up or transport frames, banking and PBR maps.', apis: ['surface()', 'frame', 'uvMode'], sourceFile: 'surface.js' },
@@ -35,7 +35,7 @@ export const demoCatalog = [
 	{ id: 'willow', section: 'gpu', title: 'Willow', subtitle: 'verlet ropes in the wind', blurb: 'A weeping willow by a lake: every withe is a verlet rope in the wind. Brush through them, click for a gust.', apis: ['gpuPositionNode()', 'instances()', 'addInstanceAttributes()'], sourceFile: 'willow.js', aliases: ['verlet-ropes'], status: 'experimental' },
 
 	{ id: 'ricefield', section: 'scenes', title: 'Rice Field', subtitle: 'storage buffers', blurb: 'Wind through thousands of instanced blades. Click for a shockwave.', apis: ['instances()', 'positionFn()'], sourceFile: 'ricefield.js' },
-	{ id: 'bamboooo', section: 'scenes', title: 'Bamboooo', subtitle: 'instancing + shadows', blurb: 'An instanced bamboo grove casting and receiving soft shadows.', apis: ['instances()', 'castShadow', 'receiveShadow'], sourceFile: 'bambooGrove.js' },
+	{ id: 'bamboooo', section: 'scenes', title: 'Bamboooo', subtitle: 'instancing + shadows', blurb: 'An instanced bamboo forest in the morning mist, casting and receiving soft shadows.', apis: ['instances()', 'castShadow', 'receiveShadow'], sourceFile: 'bambooGrove.js' },
 	{ id: 'venus-and-david', section: 'scenes', title: 'Venus & David', subtitle: 'mesh paths', blurb: 'Two statues traced as stacks of glowing contour lines.', apis: ['instances()', 'gpuPositionNode()'], sourceFile: 'venus.js' },
 	{ id: 'baguettes', section: 'scenes', title: 'Flying Baguettes', subtitle: 'multi-line batch', blurb: 'Dozens of textured lines in one geometry and one draw call.', apis: ['lines([ … ])', 'map()'], sourceFile: 'baguettes.js' },
 

@@ -113,7 +113,7 @@ These controls are auto-detected from your configuration and rarely need manual 
 
 - `needsUV(enable: boolean)` - Stores a real `uv` vertex buffer. Billboard lines otherwise derive `uv` from progress and side with no buffer; surfaces store one for `map` or `alphaMap`
 - `needsWidth(enable: boolean)` - Auto-detected from `widthCallback`, `widthFn`
-- `needsProgress(enable: boolean)` - Force the progress attribute on; the facade otherwise allocates it only when an active feature consumes path progress
+- `needsProgress(enable: boolean)` - Force the progress attribute on, or pass `false` on a hook that ignores `progress` to skip the per-frame arc-length pass (keeping the plain xyz copy on `'storage'` lines); the facade otherwise allocates it only when an active feature consumes path progress
 - `needsSide(enable: boolean)` - Force a separate physical side attribute for a custom low-level consumer. The built-in material normally decodes both side and incoming/outgoing ownership from the packed `joinRole` attribute, including after `toNonIndexed()`.
 - `needsPrevious(enable: boolean)` - Auto-detected (disabled when using `gpuPositionNode`)
 - `needsNext(enable: boolean)` - Auto-detected (disabled when using `gpuPositionNode`)
@@ -364,7 +364,7 @@ line.material.dashOffset.value += 0.01
 
 - **`needsUV`** (`boolean`) — Stores a real `uv` vertex buffer. Billboard lines otherwise derive `uv` from progress and side with no buffer; surfaces store one for `map` or `alphaMap`. Default: `false`.
 
-- **`needsProgress`** (`boolean`) — Force a progress attribute for a custom low-level consumer. The facade otherwise enables it only for gradients, dashes, width callbacks, GPU positions, or hooks that consume progress.
+- **`needsProgress`** (`boolean`) — Force a progress attribute for a custom low-level consumer, or pass `false` on a hook that ignores `progress` to skip the per-frame arc-length pass (and keep the plain xyz copy on `'storage'` lines). The facade otherwise enables it only for gradients, dashes, width callbacks, GPU positions, or hooks that consume progress.
 
 - **`needsPrevious`** (`boolean`) — Whether the line needs previous point information. Default: `true`.
 
@@ -442,9 +442,9 @@ It applies when all of this holds, and otherwise behaves exactly as `.dynamic( t
 - the renderer uses the WebGPU backend (WebGL2 keeps the attribute path),
 - the points are one `Float32Array`, or an array of `Float32Array`s of equal length,
 - the line is open and not smoothed, instanced or placed by its own `gpuPositionNode`,
-- nothing reads arc-length progress or per-point data: no gradient, dashes, map, `widthCallback`, vertex colors or custom attributes. A hook that ignores `progress` qualifies once you call `.needsProgress( false )`.
+- no per-vertex data is read: no vertex colors, `needsUV( true )` or custom attributes. Gradient, dashes, maps, progress hooks and `widthCallback` are fine: arc-length progress rides in `vec4.w`; a `widthCallback` shares `vec4.w` when nothing on the GPU reads progress (still 16 B/point, 1 buffer), or uses a second float buffer (+4 B/point) when combined with gradient, dashes, textures, or progress hooks. Calling `.needsProgress( false )` on a hook that ignores `progress` skips the per-frame arc-length pass and keeps the plain xyz copy (or lets `widthCallback` share `vec4.w`).
 
-The line picks its path when a renderer first draws it, and moves between the two when an option above changes. `setPositionRange()`, `lines()`, raycasting and `MeshLinePicker` work on both. `line.positionStorage` is the `StorageBufferAttribute` while storage is active and `null` otherwise. A stored line is not frustum culled.
+The line picks its path when a renderer first draws it, and moves between the two when an option above changes. `setPositionRange()`, `lines()`, raycasting and `MeshLinePicker` work on both; on a stored line that carries progress or width, `setPositionRange()` rewrites only the affected line (uploading only that line's range on a batch, because arc length moves for later points on that line without touching the other lines). `line.positionStorage` is the `StorageBufferAttribute` while storage is active and `null` otherwise. A stored line is not frustum culled.
 
 Position and viewport updates are persistent facade state: data written through `setPositions()` or `setPositionRange()`, and CSS viewport dimensions written through `resize()`, remain the source for a later `rebuild()`. A rebuild does not silently restore the constructor's original points or viewport.
 
@@ -511,7 +511,7 @@ line.setPositions( points, true )
 
 **`setPositionRange(points: ArrayLike<number> | LinePoint[], startPoint: number, options?: MeshLinePositionRangeOptions): MeshLine`**
 
-Updates a fixed-size range of a CPU billboard line and returns the line for chaining. `options.lineIndex` selects a line in a batch and `options.updateBounding` controls bounds recomputation. The patched canonical lines become the facade's current data and survive later rebuilds. This method cannot change topology, introduce consecutive duplicate points, run with `smoothSharpBends`, or update surface geometry; use `setPositions()` in those cases.
+Updates a fixed-size range of a CPU billboard line and returns the line for chaining. `options.lineIndex` selects a line in a batch and `options.updateBounding` controls bounds recomputation. The patched canonical lines become the facade's current data and survive later rebuilds. On a `dynamic( 'storage' )` batch with stored progress or width, only the affected `lineIndex` is rewritten and uploaded. This method cannot change topology, introduce consecutive duplicate points, run with `smoothSharpBends`, or update surface geometry; use `setPositions()` in those cases.
 
 ```js
 line.setPositionRange( patch, 2048, {

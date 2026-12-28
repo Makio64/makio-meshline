@@ -62,7 +62,7 @@ export function createPaddies() {
 			for ( const cell of new QuadTree( x1 - x0, z1 - z0, { jitter: 0.4, total: 14 } ).compute() ) {
 				const x = x0 + cell.x + cell.width / 2
 				const z = z0 + cell.y + cell.height / 2
-				const distance = Math.hypot( x, z )
+				const distance = Math.sqrt( x * x + z * z )
 				if ( distance > LAND_REACH ) continue
 				paddies.push( {
 					x,
@@ -251,11 +251,18 @@ export function createGround() {
 	}
 	// Every texel within `radius` of the segment from a to b.
 	const stroke = ( [ax, ay], [bx, by], radius ) => {
-		const lengthSq = Math.max( ( bx - ax ) ** 2 + ( by - ay ) ** 2, 0.0001 )
+		const abx = bx - ax
+		const aby = by - ay
+		const lengthSq = Math.max( abx * abx + aby * aby, 0.0001 )
+		const radiusSq = radius * radius
 		for ( let row = Math.max( 0, Math.floor( Math.min( ay, by ) - radius ) ); row <= Math.min( size - 1, Math.max( ay, by ) + radius ); row++ ) {
+			const py = row + 0.5
 			for ( let column = Math.max( 0, Math.floor( Math.min( ax, bx ) - radius ) ); column <= Math.min( size - 1, Math.max( ax, bx ) + radius ); column++ ) {
-				const along = Math.min( 1, Math.max( 0, ( ( column + 0.5 - ax ) * ( bx - ax ) + ( row + 0.5 - ay ) * ( by - ay ) ) / lengthSq ) )
-				if ( Math.hypot( column + 0.5 - ax - ( bx - ax ) * along, row + 0.5 - ay - ( by - ay ) * along ) < radius ) taken[row * size + column] = 255
+				const px = column + 0.5
+				const along = Math.min( 1, Math.max( 0, ( ( px - ax ) * abx + ( py - ay ) * aby ) / lengthSq ) )
+				const dx = px - ax - abx * along
+				const dy = py - ay - aby * along
+				if ( dx * dx + dy * dy < radiusSq ) taken[row * size + column] = 255
 			}
 		}
 	}

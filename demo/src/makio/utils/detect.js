@@ -8,7 +8,7 @@
 var userAgent = navigator.userAgent || navigator.vendor || window.opera
 export const isWindowsPhone = /windows phone/i.test( userAgent )
 export const isAndroid = /android/i.test( userAgent )
-export const isIOS = /iPad|iPhone|iPod/.test( userAgent ) && !window.MSStream
+export const isIOS = ( /iPad|iPhone|iPod/.test( userAgent ) || ( /Macintosh/i.test( userAgent ) && navigator.maxTouchPoints > 1 ) ) && !window.MSStream
 export const isMac = navigator.platform.toUpperCase().indexOf( 'MAC' ) >= 0
 
 // isMobile & isDesktop

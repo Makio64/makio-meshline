@@ -121,7 +121,15 @@ export default {
 	async mounted() {
 		// WebMCP: in-browser AI agents can list, open, read and drive the demos (not in docs embeds)
 		if ( window.top === window && ( document.modelContext || navigator.modelContext ) ) {
-			import( '@/webmcp/index.js' ).then( ( { setupWebMcp } ) => setupWebMcp() )
+			const ready = import( '@/webmcp/index.js' ).then( ( { setupWebMcp } ) => setupWebMcp() )
+				.catch( error => console.warn( '[WebMCP] the demo tools did not load:', error ) )
+			// The tools register once that chunk has loaded: tell the browser to wait for them.
+			try {
+				Promise.resolve( document.modelContext?.waitForToolsUntil?.( ready ) )
+					.catch( error => console.warn( '[WebMCP] waitForToolsUntil failed:', error ) )
+			} catch ( error ) {
+				console.warn( '[WebMCP] waitForToolsUntil failed:', error )
+			}
 		}
 		try {
 			await ( translationsPromise ?? loadTranslations( '/translations/' + detectLang( ['en', 'fr'] ) + '.json' ) )

@@ -77,6 +77,10 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 		this._indexCount = 0
 		this._cachedRoundCosSegments = 0
 		this._cachedRoundCos1 = -2
+		this._singleInput = [null]
+		this._singlePrepared = [{ points: null, closed: false, isFloat32Input: true, maxCoordMagnitude: -1 }]
+		this._singleLinePoints = [null]
+		this._singleSurfaceLines = [null]
 
 		if ( options ) this.buildLine( options )
 	}
@@ -193,8 +197,15 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 	setLines( lines, closed = undefined ) {
 		if ( lines == null ) throw new Error( '[MeshLineSurfaceGeometry] Lines data required' )
 
-		const inputs = normalizeLinesInput( lines )
-		if ( inputs.length === 0 ) throw new Error( '[MeshLineSurfaceGeometry] At least one line is required' )
+		const isSingleTyped = lines instanceof Float32Array || lines instanceof Float64Array
+		let inputs
+		if ( isSingleTyped ) {
+			this._singleInput[0] = lines
+			inputs = this._singleInput
+		} else {
+			inputs = normalizeLinesInput( lines )
+			if ( inputs.length === 0 ) throw new Error( '[MeshLineSurfaceGeometry] At least one line is required' )
+		}
 
 		// `lines` and `closed` reach the options only once the build accepts them.
 		const closedOption = ( closed !== undefined ? closed : this.options?.closed ) ?? false
@@ -220,18 +231,28 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 				}
 			}
 		}
-		const prepared = new Array( inputs.length )
 
-		for ( let i = 0; i < inputs.length; i++ ) {
+		const lineCount = inputs.length
+		const prepared = singleLine ? this._singlePrepared : new Array( lineCount )
+
+		for ( let i = 0; i < lineCount; i++ ) {
 			const isClosed = Array.isArray( closedOption ) ? !!closedOption[i] : !!closedOption
 			const input = inputs[i]
 			const minLen = isClosed ? 9 : 6
 			if ( ( input instanceof Float32Array || input instanceof Float64Array ) && input.length >= minLen && input.length % 3 === 0 ) {
-				prepared[i] = {
-					points: input,
-					closed: isClosed,
-					isFloat32Input: input instanceof Float32Array,
-					maxCoordMagnitude: -1,
+				if ( singleLine ) {
+					const entry = prepared[0]
+					entry.points = input
+					entry.closed = isClosed
+					entry.isFloat32Input = input instanceof Float32Array
+					entry.maxCoordMagnitude = -1
+				} else {
+					prepared[i] = {
+						points: input,
+						closed: isClosed,
+						isFloat32Input: input instanceof Float32Array,
+						maxCoordMagnitude: -1,
+					}
 				}
 			} else {
 				prepared[i] = prepareLine( input, isClosed, i )
@@ -239,11 +260,11 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 		}
 
 		try {
-			const linePoints = new Array( prepared.length )
-			const surfaceLines = new Array( prepared.length )
-			for ( let lineIndex = 0; lineIndex < prepared.length; lineIndex++ ) {
+			const linePoints = singleLine ? this._singleLinePoints : new Array( lineCount )
+			const surfaceLines = singleLine ? this._singleSurfaceLines : new Array( lineCount )
+			const roundCos1 = this._getRoundJoinCos1( this.options.join )
+			for ( let lineIndex = 0; lineIndex < lineCount; lineIndex++ ) {
 				const line = prepared[lineIndex]
-				const roundCos1 = this._getRoundJoinCos1( this.options.join )
 				surfaceLines[lineIndex] = buildSurfaceLine(
 					line,
 					lineIndex,
@@ -352,8 +373,15 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 		const existing = this.getAttribute( name )
 		if ( existing && existing.itemSize === itemSize && existing.array.length === array.length && existing.array.constructor === array.constructor && existing.usage === usage ) {
 			if ( existing.array !== array ) existing.copyArray( array )
-			existing.clearUpdateRanges()
-			if ( usedLength < array.length ) existing.addUpdateRange( 0, usedLength )
+			if ( usedLength < array.length ) {
+				const range = existing._meshLineFullUpdateRange || ( existing._meshLineFullUpdateRange = { start: 0, count: 0 } )
+				range.start = 0
+				range.count = usedLength
+				existing.updateRanges[0] = range
+				existing.updateRanges.length = 1
+			} else if ( existing.updateRanges.length !== 0 ) {
+				existing.clearUpdateRanges()
+			}
 			existing.needsUpdate = true
 			return
 		}
@@ -387,8 +415,15 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 				changed = true
 			}
 			if ( changed ) {
-				existingIndex.clearUpdateRanges()
-				if ( dirtyCount < indices.length ) existingIndex.addUpdateRange( 0, dirtyCount )
+				if ( dirtyCount < indices.length ) {
+					const range = existingIndex._meshLineFullUpdateRange || ( existingIndex._meshLineFullUpdateRange = { start: 0, count: 0 } )
+					range.start = 0
+					range.count = dirtyCount
+					existingIndex.updateRanges[0] = range
+					existingIndex.updateRanges.length = 1
+				} else if ( existingIndex.updateRanges.length !== 0 ) {
+					existingIndex.clearUpdateRanges()
+				}
 				existingIndex.needsUpdate = true
 			}
 		} else {
@@ -738,11 +773,15 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 		const existingIndex = this.getIndex()
 
 		if ( join.type === 'miter' ) {
+			writeNormalizedUp( surface.up, 'surface.up', upVectorScratch )
+			const upX = upVectorScratch[0]
+			const upY = upVectorScratch[1]
+			const upZ = upVectorScratch[2]
 			const probePoints = pointCount < 3 ? pointCount : 3
 			const probeUvs = needsUV ? singlePassProbeUvs : null
 			const probeLen = emitSinglePassOpenMiterSurface(
 				points, probePoints, isFloat32Input, halfWidth, surface, join.limit,
-				singlePassProbePositions, singlePassProbeNormals, probeUvs
+				singlePassProbePositions, singlePassProbeNormals, probeUvs, upX, upY, upZ
 			)
 			if ( probeLen > 0 ) {
 				const capVertexCount = cap.type === 'butt' ? 0 : ( cap.type === 'square' ? 4 : cap.segments * 2 )
@@ -755,7 +794,7 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 				const normals = this.getReusableAttributeArray( 'normal', Float32Array, vertexCapacity * 3, 3, usage )
 				const uvs = needsUV ? this.getReusableAttributeArray( 'uv', Float32Array, vertexCapacity * 2, 2, usage ) : null
 				const totalLength = emitSinglePassOpenMiterSurface(
-					points, pointCount, isFloat32Input, halfWidth, surface, join.limit, positions, normals, uvs
+					points, pointCount, isFloat32Input, halfWidth, surface, join.limit, positions, normals, uvs, upX, upY, upZ
 				)
 				if ( totalLength > 0 ) {
 					const indexCapacity = this._resolveIndexCapacity( totalIndices, IndexArray, usage )
@@ -869,6 +908,10 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 			cap.type === 'butt' &&
 			pointCount >= 3
 		) {
+			writeNormalizedUp( surface.up, 'surface.up', upVectorScratch )
+			const upX = upVectorScratch[0]
+			const upY = upVectorScratch[1]
+			const upZ = upVectorScratch[2]
 			const totalVertices = segmentCount * 4
 			const totalIndices = segmentCount * 6 + ( pointCount - 2 ) * 3
 			const vertexCapacity = this._resolveVertexCapacity( totalVertices, usage )
@@ -877,7 +920,7 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 			const roundCos1 = this._getRoundJoinCos1( join )
 			const probeLen = emitSinglePassOpenVariableSurface(
 				points, 3, isFloat32Input, halfWidth, surface, join,
-				singlePassProbePositions, singlePassProbeNormals, probeIndices, true, false, roundCos1
+				singlePassProbePositions, singlePassProbeNormals, probeIndices, true, false, roundCos1, upX, upY, upZ
 			)
 			if ( probeLen > 0 ) {
 				const positions = this.getReusableAttributeArray( 'position', Float32Array, vertexCapacity * 3, 3, usage )
@@ -898,7 +941,7 @@ export class MeshLineSurfaceGeometry extends BufferGeometry {
 				indexWriteChanged = !trackIndexChanges
 				const totalLength = emitSinglePassOpenVariableSurface(
 					points, pointCount, isFloat32Input, halfWidth, surface, join,
-					positions, normals, indices, skipBaseQuads, trackIndexChanges, roundCos1
+					positions, normals, indices, skipBaseQuads, trackIndexChanges, roundCos1, upX, upY, upZ
 				)
 				if ( totalLength > 0 ) {
 					this._forceRewriteIndex = false
@@ -1558,12 +1601,12 @@ function emitDirectUnaliasedVariableLine(
 		const innerX = Math.fround( centerX + joinData[info + JOIN_MITER] * innerScale )
 		const innerY = Math.fround( centerY + joinData[info + JOIN_MITER + 1] * innerScale )
 		const innerZ = Math.fround( centerZ + joinData[info + JOIN_MITER + 2] * innerScale )
-		const inOuterX64 = centerX + segmentEndSides[inSide3] * outerWidth
-		const inOuterY64 = centerY + segmentEndSides[inSide3 + 1] * outerWidth
-		const inOuterZ64 = centerZ + segmentEndSides[inSide3 + 2] * outerWidth
-		const inOuterX = Math.fround( inOuterX64 )
-		const inOuterY = Math.fround( inOuterY64 )
-		const inOuterZ = Math.fround( inOuterZ64 )
+		const inEndSideX = segmentEndSides[inSide3]
+		const inEndSideY = segmentEndSides[inSide3 + 1]
+		const inEndSideZ = segmentEndSides[inSide3 + 2]
+		const inOuterX = Math.fround( centerX + inEndSideX * outerWidth )
+		const inOuterY = Math.fround( centerY + inEndSideY * outerWidth )
+		const inOuterZ = Math.fround( centerZ + inEndSideZ * outerWidth )
 		const outOuterX = Math.fround( centerX + segmentStartSides[pointOffset] * outerWidth )
 		const outOuterY = Math.fround( centerY + segmentStartSides[pointOffset + 1] * outerWidth )
 		const outOuterZ = Math.fround( centerZ + segmentStartSides[pointOffset + 2] * outerWidth )
@@ -1577,12 +1620,15 @@ function emitDirectUnaliasedVariableLine(
 		positions[outOutIdx] = outOuterX; positions[outOutIdx + 1] = outOuterY; positions[outOutIdx + 2] = outOuterZ
 		positions[outInIdx] = innerX; positions[outInIdx + 1] = innerY; positions[outInIdx + 2] = innerZ
 
-		minX = Math.min( minX, Math.min( innerX, Math.min( inOuterX, outOuterX ) ) )
-		maxX = Math.max( maxX, Math.max( innerX, Math.max( inOuterX, outOuterX ) ) )
-		minY = Math.min( minY, Math.min( innerY, Math.min( inOuterY, outOuterY ) ) )
-		maxY = Math.max( maxY, Math.max( innerY, Math.max( inOuterY, outOuterY ) ) )
-		minZ = Math.min( minZ, Math.min( innerZ, Math.min( inOuterZ, outOuterZ ) ) )
-		maxZ = Math.max( maxZ, Math.max( innerZ, Math.max( inOuterZ, outOuterZ ) ) )
+		if ( innerX < minX ) minX = innerX; if ( innerX > maxX ) maxX = innerX
+		if ( inOuterX < minX ) minX = inOuterX; if ( inOuterX > maxX ) maxX = inOuterX
+		if ( outOuterX < minX ) minX = outOuterX; if ( outOuterX > maxX ) maxX = outOuterX
+		if ( innerY < minY ) minY = innerY; if ( innerY > maxY ) maxY = innerY
+		if ( inOuterY < minY ) minY = inOuterY; if ( inOuterY > maxY ) maxY = inOuterY
+		if ( outOuterY < minY ) minY = outOuterY; if ( outOuterY > maxY ) maxY = outOuterY
+		if ( innerZ < minZ ) minZ = innerZ; if ( innerZ > maxZ ) maxZ = innerZ
+		if ( inOuterZ < minZ ) minZ = inOuterZ; if ( inOuterZ > maxZ ) maxZ = inOuterZ
+		if ( outOuterZ < minZ ) minZ = outOuterZ; if ( outOuterZ > maxZ ) maxZ = outOuterZ
 
 		const checkChanges = trackChanges && changed === 0
 		const roundSegs = hasMultiSegRound ? ( Math.ceil( Math.abs( angle ) * angleToSegments ) || 1 ) : 1
@@ -1601,9 +1647,9 @@ function emitDirectUnaliasedVariableLine(
 			const pivot = incomingEnd0 + turnBit
 			const outerStart = incomingEnd0 + 1 - turnBit
 			const outerEnd = incomingEnd0 + 3 - turnBit
-			const startRadialX = inOuterX64 - centerX
-			const startRadialY = inOuterY64 - centerY
-			const startRadialZ = inOuterZ64 - centerZ
+			const startRadialX = inEndSideX * outerWidth
+			const startRadialY = inEndSideY * outerWidth
+			const startRadialZ = inEndSideZ * outerWidth
 			const crossX = ny * startRadialZ - nz * startRadialY
 			const crossY = nz * startRadialX - nx * startRadialZ
 			const crossZ = nx * startRadialY - ny * startRadialX
@@ -2048,13 +2094,15 @@ const singlePassCapPath = {
 }
 const singlePassCapNeeds = { tangents: false, uvs: false, progress: false, sides: false }
 
-function emitSinglePassOpenMiterSurface( points, pointCount, isFloat32Input, halfWidth, surface, joinLimit, positions, normals, uvs ) {
+function emitSinglePassOpenMiterSurface( points, pointCount, isFloat32Input, halfWidth, surface, joinLimit, positions, normals, uvs, upX, upY, upZ ) {
 	const openSegments = pointCount - 1
 	const epsSq = EPSILON * EPSILON
 	const safeRatio = 0.45
 	const fixedUp = surface.frame === 'fixed-up'
-	const up = normalizeVector( readVectorLike( surface.up, 'surface.up' ) )
-	const upX = up[0], upY = up[1], upZ = up[2]
+	if ( upX === undefined ) {
+		writeNormalizedUp( surface.up, 'surface.up', upVectorScratch )
+		upX = upVectorScratch[0]; upY = upVectorScratch[1]; upZ = upVectorScratch[2]
+	}
 	const invUvScale = uvs ? 1 / surface.uvScale : 0
 
 	let nxPt = points[0], nyPt = points[1], nzPt = points[2]
@@ -2308,14 +2356,17 @@ function emitSinglePassOpenMiterSurface( points, pointCount, isFloat32Input, hal
 function emitSinglePassOpenVariableSurface(
 	points, pointCount, isFloat32Input, halfWidth, surface, join,
 	positions, normals, indices, skipTopoBaseQuadWrite, trackChanges = false,
-	roundCos1 = ( join.type === 'round' ? Math.cos( Math.PI / join.segments ) : -2 )
+	roundCos1 = ( join.type === 'round' ? Math.cos( Math.PI / join.segments ) : -2 ),
+	upX = undefined, upY = undefined, upZ = undefined
 ) {
 	const segmentCount = pointCount - 1
 	const epsSq = EPSILON * EPSILON
 	const safeRatio = 0.45
 	const fixedUp = surface.frame === 'fixed-up'
-	const up = normalizeVector( readVectorLike( surface.up, 'surface.up' ) )
-	const upX = up[0], upY = up[1], upZ = up[2]
+	if ( upX === undefined ) {
+		writeNormalizedUp( surface.up, 'surface.up', upVectorScratch )
+		upX = upVectorScratch[0]; upY = upVectorScratch[1]; upZ = upVectorScratch[2]
+	}
 	const joinType = join.type
 	const joinLimit = join.limit
 	const joinSegments = join.segments
@@ -3275,19 +3326,24 @@ function emitCompactStripLine(
 	return indexOffset
 }
 
+const sharedTopologyNeeds = { tangents: false, uvs: false, progress: false, sides: false }
+
 function buildSurfaceLine(
 	line, lineIndex, options, usePooledLineArrays = false,
 	roundCos1 = ( options.join.type === 'round' ? Math.cos( Math.PI / options.join.segments ) : -2 )
 ) {
-	const topologyNeeds = {
-		tangents: !!( options.needsTangents || options.surface.normalMap ),
-		uvs: !!(
-			options.needsUV || options.map || options.alphaMap || options.surface.normalMap ||
-			options.surface.roughnessMap || options.surface.metalnessMap
-		),
-		progress: !!options.needsProgress,
-		sides: !!options.needsSide,
-	}
+	const tangentsNeed = !!( options.needsTangents || options.surface.normalMap )
+	const uvsNeed = !!(
+		options.needsUV || options.map || options.alphaMap || options.surface.normalMap ||
+		options.surface.roughnessMap || options.surface.metalnessMap
+	)
+	const progressNeed = !!options.needsProgress
+	const sidesNeed = !!options.needsSide
+	const topologyNeeds = usePooledLineArrays ? sharedTopologyNeeds : {}
+	topologyNeeds.tangents = tangentsNeed
+	topologyNeeds.uvs = uvsNeed
+	topologyNeeds.progress = progressNeed
+	topologyNeeds.sides = sidesNeed
 	const needsProgressArray = !!(
 		topologyNeeds.progress ||
 		( topologyNeeds.uvs && options.surface.uvMode === 'stretch' ) ||
@@ -5600,6 +5656,22 @@ function closeSegmentMetricsAndTangents(
 	return totalLength
 }
 
+const pooledPathResult = {
+	points: null,
+	closed: false,
+	pointCount: 0,
+	segmentCount: 0,
+	segmentDirections: null,
+	segmentLengths: null,
+	minSegmentLength: 0,
+	distances: null,
+	progress: null,
+	tangents: null,
+	cusps: null,
+	hasCusps: false,
+	totalLength: 0,
+}
+
 function computePathData( points, closed, usePooledLineArrays = false, needsDistancesArray = true, needsProgressArray = true, allowFallback = false ) {
 	const pointCount = points.length / 3
 	const segmentCount = closed ? pointCount : pointCount - 1
@@ -5650,6 +5722,23 @@ function computePathData( points, closed, usePooledLineArrays = false, needsDist
 		for ( let i = 1; i < pointCount; i++ ) {
 			progress[i] = distances[i] * invTotalLength
 		}
+	}
+
+	if ( usePooledLineArrays ) {
+		pooledPathResult.points = points
+		pooledPathResult.closed = closed
+		pooledPathResult.pointCount = pointCount
+		pooledPathResult.segmentCount = segmentCount
+		pooledPathResult.segmentDirections = segmentDirections
+		pooledPathResult.segmentLengths = segmentLengths
+		pooledPathResult.minSegmentLength = lastMinSegmentLength
+		pooledPathResult.distances = distances
+		pooledPathResult.progress = progress
+		pooledPathResult.tangents = tangents
+		pooledPathResult.cusps = cusps
+		pooledPathResult.hasCusps = lastPathHasCusps
+		pooledPathResult.totalLength = totalLength
+		return pooledPathResult
 	}
 
 	return {
@@ -5863,14 +5952,17 @@ function applyFrameBanking( normals, tangents, progress, pointCount, bank, const
 	}
 }
 
+const upVectorScratch = new Float64Array( 3 )
+const pooledFrameResult = { normals: null }
+
 function computeFrames( path, surface, lineIndex, usePooledLineArrays = false ) {
 	const normals = usePooledLineArrays
 		? acquireScratch( 'frameNormals', path.pointCount * 3 )
 		: new Float64Array( path.pointCount * 3 )
-	const up = normalizeVector( readVectorLike( surface.up, 'surface.up' ) )
-	const upX = up[0]
-	const upY = up[1]
-	const upZ = up[2]
+	writeNormalizedUp( surface.up, 'surface.up', upVectorScratch )
+	const upX = upVectorScratch[0]
+	const upY = upVectorScratch[1]
+	const upZ = upVectorScratch[2]
 	const candidate = frameCandidateScratch
 	const tangents = path.tangents
 	const pointCount = path.pointCount
@@ -5896,6 +5988,10 @@ function computeFrames( path, surface, lineIndex, usePooledLineArrays = false ) 
 		applyFrameBanking( normals, tangents, path.progress, pointCount, surface.bank, constantBank, lineIndex )
 	}
 
+	if ( usePooledLineArrays ) {
+		pooledFrameResult.normals = normals
+		return pooledFrameResult
+	}
 	return { normals }
 }
 
@@ -6034,7 +6130,7 @@ function validateOptions( options, surface, join, cap ) {
 	if ( cap.type === 'round' && cap.segments < 2 ) {
 		throw new Error( '[MeshLineSurfaceGeometry] Round caps require cap.segments of at least 2' )
 	}
-	readVectorLike( surface.up, 'surface.up' )
+	writeNormalizedUp( surface.up, 'surface.up', upVectorScratch )
 }
 
 function resolveBank( bank, progress, index, lineIndex ) {
@@ -6201,21 +6297,27 @@ function writePair4( array, vertex, x, y, z, w ) {
 	array[offset + 7] = w
 }
 
-function readVectorLike( value, label ) {
-	let vector
+function writeNormalizedUp( value, label, target ) {
+	let x, y, z
 	if ( Array.isArray( value ) || ArrayBuffer.isView( value ) ) {
-		vector = [value[0], value[1], value[2]]
+		x = value[0]; y = value[1]; z = value[2]
 	} else if ( value && typeof value === 'object' ) {
-		vector = [value.x, value.y, value.z]
+		x = value.x; y = value.y; z = value.z
 	} else {
 		throw new Error( `[MeshLineSurfaceGeometry] ${label} must be a 3D vector` )
 	}
 
-	if ( vector.some( component => !Number.isFinite( component ) ) || vectorLength( vector ) <= EPSILON ) {
+	if ( !Number.isFinite( x ) || !Number.isFinite( y ) || !Number.isFinite( z ) ) {
 		throw new Error( `[MeshLineSurfaceGeometry] ${label} must be a finite non-zero 3D vector` )
 	}
-
-	return vector
+	const length = hypot3( x, y, z )
+	if ( !Number.isFinite( length ) || length <= EPSILON ) {
+		throw new Error( `[MeshLineSurfaceGeometry] ${label} must be a finite non-zero 3D vector` )
+	}
+	const invLen = 1 / length
+	target[0] = x * invLen
+	target[1] = y * invLen
+	target[2] = z * invLen
 }
 
 function scanFlatPoints( input, length, lineIndex ) {
@@ -6514,22 +6616,6 @@ function isPointLike( value ) {
 		return value.length >= 2 && value.length <= 4 && typeof value[0] === 'number' && typeof value[1] === 'number'
 	}
 	return !!value && typeof value === 'object' && Number.isFinite( value.x ) && Number.isFinite( value.y )
-}
-
-function scaleVector( vector, scale ) {
-	return [vector[0] * scale, vector[1] * scale, vector[2] * scale]
-}
-
-function vectorLength( vector ) {
-	return hypot3( vector[0], vector[1], vector[2] )
-}
-
-function normalizeVector( vector ) {
-	const length = vectorLength( vector )
-	if ( !Number.isFinite( length ) || length <= EPSILON ) {
-		throw new Error( '[MeshLineSurfaceGeometry] Cannot normalize a degenerate vector' )
-	}
-	return scaleVector( vector, 1 / length )
 }
 
 function clamp( value, min, max ) {

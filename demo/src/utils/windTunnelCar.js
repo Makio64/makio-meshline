@@ -1,7 +1,7 @@
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { color, float, max, mix, smoothstep, texture, triplanarTexture } from 'three/tsl'
-import { BufferGeometry, DoubleSide, MeshPhysicalNodeMaterial, Ray, StorageBufferAttribute, Vector3 } from 'three/webgpu'
+import { BufferAttribute, BufferGeometry, DoubleSide, MeshPhysicalNodeMaterial, Ray, StorageBufferAttribute, Vector3 } from 'three/webgpu'
 import { MeshBVH, SAH } from 'three-mesh-bvh'
 
 import stage3d from '@/makio/three/stage3d'
@@ -36,9 +36,9 @@ export const SDF_MAX_Y = 1.8
 export const SDF_MIN_Z = -2.9
 export const SDF_MAX_Z = 2.75
 
-export const SDF_NX = 64
-export const SDF_NY = 44
-export const SDF_NZ = 122
+export const SDF_NX = isMobile ? 48 : 64
+export const SDF_NY = isMobile ? 34 : 44
+export const SDF_NZ = isMobile ? 92 : 122
 export const SDF_CELL_COUNT = SDF_NX * SDF_NY * SDF_NZ
 
 // The finishes of the car, by the name of the model's materials. Its lamps keep theirs.
@@ -155,7 +155,7 @@ function extractBodyHull( geometry ) {
 		}
 	}
 
-	return new BufferGeometry().setIndex( Array.from( bodyIndices ) ).setAttribute( 'position', geometry.attributes.position )
+	return new BufferGeometry().setIndex( new BufferAttribute( bodyIndices, 1 ) ).setAttribute( 'position', geometry.attributes.position )
 }
 
 /**
@@ -206,28 +206,34 @@ function bakeCarSdfVolume( geometry ) {
 
 	const idx = ( ix, iy, iz ) => ( iz * SDF_NY + iy ) * SDF_NX + ix
 
-	// Pass 0 smooths out voxel-grid staircasing for `.w`; passes 1-2 further smooth
-	// the field for crease-free central-difference normals `.xyz`.
+	const strideZ = SDF_NX * SDF_NY
 	const scratchDist = new Float32Array( SDF_CELL_COUNT )
 	for ( let pass = 0; pass < 3; pass++ ) {
 		const src = pass === 0 ? rawDist : pass === 1 ? distField : smoothDist
 		const dst = pass === 0 ? distField : pass === 1 ? smoothDist : scratchDist
 		for ( let iz = 0; iz < SDF_NZ; iz++ ) {
-			const z0 = Math.max( 0, iz - 1 )
-			const z1 = Math.min( SDF_NZ - 1, iz + 1 )
+			const zBase = iz * strideZ
+			const zPrev = iz > 0 ? zBase - strideZ : zBase
+			const zNext = iz < SDF_NZ - 1 ? zBase + strideZ : zBase
 			for ( let iy = 0; iy < SDF_NY; iy++ ) {
-				const y0 = Math.max( 0, iy - 1 )
-				const y1 = Math.min( SDF_NY - 1, iy + 1 )
+				const yOff = iy * SDF_NX
+				const yPrevOff = iy > 0 ? yOff - SDF_NX : yOff
+				const yNextOff = iy < SDF_NY - 1 ? yOff + SDF_NX : yOff
+				const row = zBase + yOff
+				const rowYp = zBase + yPrevOff
+				const rowYn = zBase + yNextOff
+				const rowZp = zPrev + yOff
+				const rowZn = zNext + yOff
 				for ( let ix = 0; ix < SDF_NX; ix++ ) {
-					const x0 = Math.max( 0, ix - 1 )
-					const x1 = Math.min( SDF_NX - 1, ix + 1 )
-					const center = src[idx( ix, iy, iz )]
+					const x0 = ix > 0 ? ix - 1 : 0
+					const x1 = ix < SDF_NX - 1 ? ix + 1 : SDF_NX - 1
+					const center = src[row + ix]
 					const neighbors = (
-						src[idx( x0, iy, iz )] + src[idx( x1, iy, iz )] +
-						src[idx( ix, y0, iz )] + src[idx( ix, y1, iz )] +
-						src[idx( ix, iy, z0 )] + src[idx( ix, iy, z1 )]
+						src[row + x0] + src[row + x1] +
+						src[rowYp + ix] + src[rowYn + ix] +
+						src[rowZp + ix] + src[rowZn + ix]
 					) / 6
-					dst[idx( ix, iy, iz )] = center * 0.6 + neighbors * 0.4
+					dst[row + ix] = center * 0.6 + neighbors * 0.4
 				}
 			}
 		}
@@ -251,7 +257,7 @@ function bakeCarSdfVolume( geometry ) {
 				let gx = ( smoothDist[idx( x1, iy, iz )] - smoothDist[idx( x0, iy, iz )] ) * invDx
 				let gy = ( smoothDist[idx( ix, y1, iz )] - smoothDist[idx( ix, y0, iz )] ) * invDy
 				let gz = ( smoothDist[idx( ix, iy, z1 )] - smoothDist[idx( ix, iy, z0 )] ) * invDz
-				const len = Math.hypot( gx, gy, gz ) || 1
+				const len = Math.sqrt( gx * gx + gy * gy + gz * gz ) || 1
 				gx /= len
 				gy /= len
 				gz /= len

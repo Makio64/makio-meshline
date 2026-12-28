@@ -5,11 +5,11 @@
  * rewritten ring by ring with .setInstanceValues( name, values, start ).
  */
 import { MeshLine } from 'makio-meshline'
-import { attribute, cos, float, Fn, instanceIndex, mod, sin, smoothstep, uniform, vec3, vec4 } from 'three/tsl'
+import { attribute, cos, float, Fn, instanceIndex, mod, sin, smoothstep, uniform, varying, vec3, vec4 } from 'three/tsl'
 import { AdditiveBlending, Color, MathUtils, Vector2 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
-import { reducedMotion } from '@/makio/utils/detect'
+import { isMobile, reducedMotion } from '@/makio/utils/detect'
 import { onDown, onLeave, onMove, onUp } from '@/makio/utils/input/mouse'
 import { createBloomPipeline } from '@/utils/bloomPipeline'
 import { createDemoHint } from '@/utils/demoHint'
@@ -49,7 +49,7 @@ export default class GpuInstanceExample {
 		await stage3d.initRender( { background: 0x02030A, fov: 62, near: 0.1, far: 120 } )
 
 		this.createTunnel()
-		createBloomPipeline( { strength: 0.55, radius: 0.4, threshold: 0.05 } )
+		createBloomPipeline( { strength: 0.55, radius: 0.4, threshold: 0.05, resolutionScale: isMobile ? 0.25 : 0.3 } )
 		const hint = createDemoHint( `${RING_COUNT} rings · one draw · GPU positions — hold to warp`, { accent: '#a78bfa', hideAfter: 0 } )
 
 		const stopWarp = () => { this.warp = false }
@@ -91,13 +91,18 @@ export default class GpuInstanceExample {
 			return center.add( vec3( cos( twist ).mul( radius ), sin( twist ).mul( radius ), 0 ) )
 		} )
 
-		const colorNode = Fn( ( [, progress] ) => {
+		const ringFade = Fn( () => {
 			const z = ringDepth()
 			const fadeIn = smoothstep( -TUNNEL_LENGTH, -TUNNEL_LENGTH * 0.3, z ).pow( 2 )
 			const fadeOut = smoothstep( -6, -0.5, z ).oneMinus()
+			return fadeIn.mul( fadeOut )
+		} )
+
+		const colorNode = Fn( ( [, progress] ) => {
+			const fade = varying( ringFade() )
 			const sparkle = sin( progress.mul( Math.PI * 2 ).mul( ringStyle.w ).sub( this.uTime.mul( 3 ) ) ).mul( 0.25 ).add( 0.85 )
 			// Additive blending: darkening the color is the fade, no sorting needed.
-			return vec4( ringStyle.rgb.mul( fadeIn.mul( fadeOut ).mul( sparkle ) ), 1 )
+			return vec4( ringStyle.rgb.mul( fade.mul( sparkle ) ), 1 )
 		} )
 
 		this.line = new MeshLine()
@@ -107,6 +112,7 @@ export default class GpuInstanceExample {
 			.gpuPositionNode( positionNode )
 			.colorFn( colorNode )
 			.lineWidth( 0.05 )
+			.needsUV( false )
 			.autoResize()
 			.build()
 

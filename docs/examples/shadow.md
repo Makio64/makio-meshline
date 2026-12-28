@@ -1,5 +1,5 @@
 ---
-description: "See how Makio MeshLine lines cast and receive shadows in Three.js, including dashed shadow behavior, 3D tube normal reconstruction, spotlights, and custom shadow appearance."
+description: "See how Makio MeshLine lines cast and receive shadows in Three.js, including dashed shadow behavior, 3D tube normal reconstruction, colored lights, and custom shadow appearance."
 outline: false
 pageClass: example-page
 ---
@@ -14,15 +14,15 @@ MeshLine supports both **shadow casting** and **shadow receiving**, allowing lin
 
 ## Overview
 
-This demo showcases MeshLine shadow casting and receiving with a dynamic multi-light setup featuring three colored spotlights orbiting around dashed circles that cast shadows onto a central sphere, the room floor, and one another.
+Dashed rings turn around a white ball on white paper, under a red, a green and a blue light that add up to white. A line hides one light at a time, so its three shadows print in cyan, magenta and yellow, on the paper, on the ball and on the other rings, and mix where they cross.
 
 ### Key Features
 
 - **Shadow casting & receiving** with `.shadow(true, true)` (or `.setReceiveShadow(true)`)
 - **3D cylindrical tube normals** reconstructed on camera-facing billboards so self-shadowing and light falloff avoid flat-ribbon shadow acne
 - **Dashed lines** properly cast shadows with gaps
-- **Dynamic lighting** with animated RGB spotlights
-- **Soft shadows** without grain: a 3×3 `light.shadow.filterNode` on `PCFShadowMap` ([softShadowFilter.js](https://github.com/Makio64/makio-meshline/blob/main/demo/src/utils/softShadowFilter.js)), and spotlight `penumbra`
+- **Colored shadows** from three `DirectionalLight`s whose colors add up to white
+- **Soft shadows** without grain: a `light.shadow.filterNode` on `PCFShadowMap` ([softShadowFilter.js](https://github.com/Makio64/makio-meshline/blob/main/demo/src/utils/softShadowFilter.js))
 
 ## Basic Setup
 

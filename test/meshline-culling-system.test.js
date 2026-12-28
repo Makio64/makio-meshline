@@ -643,6 +643,8 @@ test( 'raw WebGPU compute pipelines compile once per GPUDevice and batch multipl
 	const pipelineSequence = submittedPasses[0].filter( op => op.type === 'pipeline' ).map( op => op.entryPoint )
 	assert.deepEqual( pipelineSequence, ['reset', 'cull_inline', 'reset', 'cull_reserve', 'copy_coop'] )
 	assert.equal( renderer.info.compute.calls, 1 )
+	assert.equal( ( shaderModules[0].code.match( /atomicAdd\s*\(/g ) || [] ).length, 2, 'cull_inline and cull_reserve aggregate per-workgroup totals into one atomicAdd each' )
+	assert.match( shaderModules[0].code, /var<workgroup>\s+wgCounts/ )
 
 	system.dispose()
 	assert.equal( destroyedBuffers.length, 2, 'uniform buffers are destroyed on handle disposal' )

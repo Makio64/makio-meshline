@@ -45,6 +45,8 @@ test( 'no docs links across READMEs, llms files, docs markdown, or demo sources 
 		'src/llms-full.txt',
 		'docs/public/llms-full.txt',
 		'docs/public/llms.txt',
+		'demo/public/llms-full.txt',
+		'demo/public/llms.txt',
 	]
 	for ( const entry of await readdir( join( root, 'docs' ), { recursive: true } ) ) {
 		if ( !entry.endsWith( '.md' ) || entry.startsWith( 'node_modules' ) ) continue

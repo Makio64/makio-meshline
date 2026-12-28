@@ -9,7 +9,7 @@
  * its coats in utils/groomCoats.js, the comb in utils/groomPointer.js.
  */
 import { MeshLineCompute } from 'makio-meshline'
-import { cross, dot, float, Fn, instanceIndex, length, max, min, mix, select, sin, smoothstep, storage, uint, uniform, uv, vec2, vec3, vec4 } from 'three/tsl'
+import { cross, dot, float, Fn, If, instanceIndex, inverseSqrt, length, max, min, mix, select, sin, smoothstep, storage, uint, uniform, uv, vec2, vec3, vec4 } from 'three/tsl'
 import { Color, Quaternion, StorageBufferAttribute, Vector3, Vector4 } from 'three/webgpu'
 import { markRaw, reactive } from 'vue'
 
@@ -64,8 +64,11 @@ const lidSpot = root => {
 // closed over the eye, and leaves the edge of the lid clean.
 const furWidth = ( look, fur ) => ( width, progress ) => {
 	const strand = instanceIndex.toUint()
-	const root = fur.points().element( strand.mul( uint( POINTS ) ) )
-	const lid = select( strand.greaterThanEqual( uint( fur.planted.lidStart ) ), smoothstep( 0.04, 0.18, underLid( look, lidSpot( root ) ) ), 1 )
+	const lid = float( 1 ).toVar()
+	If( strand.greaterThanEqual( uint( fur.planted.lidStart ) ), () => {
+		const root = fur.points().element( strand.mul( uint( POINTS ) ) )
+		lid.assign( smoothstep( 0.04, 0.18, underLid( look, lidSpot( root ) ) ) )
+	} )
 	return width.mul( progress.oneMinus().pow( 0.8 ) ).mul( lid )
 }
 
@@ -87,15 +90,21 @@ const furForce = ( sim, fur ) => Fn( ( [, position, , home, progress, seed] ) =>
 	const spring = rest.sub( position ).mul( mix( 420, 110, progress ) )
 
 	// A breeze in gusts that cross the body, and a flutter of each hair's own.
-	const gust = sin( position.x.mul( 1.9 ).add( position.y.mul( 0.8 ) ).sub( sim.time.mul( 1.6 ) ) ).mul( 0.5 ).add( 0.5 )
-	const flutter = sin( sim.time.mul( 6.1 ).add( seed.x.mul( 60 ) ) ).mul( 0.4 ).add( gust )
-	const breeze = vec3( 1, 0.15, 0.35 ).mul( gust.mul( flutter ).mul( sim.breeze ).mul( 9 ) )
+	const breeze = vec3( 0 ).toVar()
+	If( sim.breeze.greaterThan( 0 ), () => {
+		const gust = sin( position.x.mul( 1.9 ).add( position.y.mul( 0.8 ) ).sub( sim.time.mul( 1.6 ) ) ).mul( 0.5 ).add( 0.5 )
+		const flutter = sin( sim.time.mul( 6.1 ).add( seed.x.mul( 60 ) ) ).mul( 0.4 ).add( gust )
+		breeze.assign( vec3( 1, 0.15, 0.35 ).mul( gust.mul( flutter ).mul( sim.breeze ).mul( 9 ) ) )
+	} )
 
 	// The comb drags the hairs it touches along with it, and parts them.
-	const reach = position.sub( sim.comb )
-	const gap = length( reach )
-	const touch = smoothstep( sim.combRadius, sim.combRadius.mul( 0.3 ), gap ).mul( sim.combPower )
-	const comb = sim.combVelocity.mul( touch.mul( 55 ) ).add( reach.div( gap.max( 0.001 ) ).mul( touch.mul( 14 ) ) )
+	const comb = vec3( 0 ).toVar()
+	If( sim.combPower.greaterThan( 0 ), () => {
+		const reach = position.sub( sim.comb )
+		const gap = length( reach )
+		const touch = smoothstep( sim.combRadius, sim.combRadius.mul( 0.3 ), gap ).mul( sim.combPower )
+		comb.assign( sim.combVelocity.mul( touch.mul( 55 ) ).add( reach.div( gap.max( 0.001 ) ).mul( touch.mul( 14 ) ) ) )
+	} )
 
 	// The body turns, hops, trots and rolls under its fur: the air holds each hair back by
 	// how fast its patch of skin moves, and a fast turn flings the hairs out.
@@ -105,9 +114,15 @@ const furForce = ( sim, fur ) => Fn( ( [, position, , home, progress, seed] ) =>
 
 	// A hair pushed into the body comes back out.
 	const inBody = arm.div( vec3( ...BODY_RADII ).mul( 1.03 ) )
-	const sunk = float( 1 ).sub( length( inBody ) ).max( 0 )
+	const inBodyLenSq = dot( inBody, inBody ).toVar()
+	const bodyPush = vec3( 0 ).toVar()
+	If( inBodyLenSq.lessThan( 1 ), () => {
+		const invLen = inverseSqrt( inBodyLenSq.max( 1e-8 ) ).toVar()
+		const sunk = float( 1 ).sub( inBodyLenSq.mul( invLen ) )
+		bodyPush.assign( inBody.mul( invLen.mul( sunk.mul( 1400 ) ) ) )
+	} )
 
-	return spring.add( breeze.add( comb ).add( flung ).sub( swept ).mul( free ) ).add( inBody.normalize().mul( sunk.mul( 1400 ) ) )
+	return spring.add( breeze.add( comb ).add( flung ).sub( swept ).mul( free ) ).add( bodyPush )
 } )
 
 /**
@@ -140,12 +155,10 @@ const combMemory = ( sim, fur ) => Fn( () => {
  * two soft tones from the body's own normal, dark roots, pale tips, a rim against the
  * light, and a sheen that follows the way the hair lies, so a stroke of the comb shows.
  */
-const furColor = ( look, fur ) => Fn( ( [, progress] ) => {
-	const strand = instanceIndex.toUint()
+const computePointColor = ( look, fur, strand, index, progress ) => {
 	const hair = fur.hairs.element( strand )
 	const mark = fur.marks.element( strand )
 	const first = strand.mul( uint( POINTS ) )
-	const index = progress.mul( POINTS - 1 ).add( 0.5 ).toUint()
 	const points = fur.points()
 	const here = points.element( first.add( index ) )
 	const ahead = points.element( first.add( min( index.add( uint( 1 ) ), uint( POINTS - 1 ) ) ) )
@@ -164,7 +177,7 @@ const furColor = ( look, fur ) => Fn( ( [, progress] ) => {
 	// The coat, and the pink of the cheeks.
 	const flushed = mix( mark.rgb, look.blush, mark.w.mul( look.blushing ).min( 1 ).mul( 0.8 ) )
 	// No two hairs are quite the same shade.
-	const shade = float( instanceIndex ).mul( 12.9898 ).sin().mul( 43758.5453 ).fract().sub( 0.5 ).mul( 0.14 ).add( 1 )
+	const shade = float( strand ).mul( 12.9898 ).sin().mul( 43758.5453 ).fract().sub( 0.5 ).mul( 0.14 ).add( 1 )
 	const base = flushed.mul( shade ).toVar()
 	const lit = mix( base.mul( look.shade ), base, tone )
 	// Dark at the roots, and under the body where little light reaches.
@@ -175,7 +188,21 @@ const furColor = ( look, fur ) => Fn( ( [, progress] ) => {
 	const tipped = mix( body, look.rim, depth.mul( depth ).mul( 0.26 ).mul( pale ) )
 	const halo = float( 1 ).sub( dot( normal, view ).clamp( 0, 1 ) ).pow( 2.5 ).mul( depth ).mul( 0.3 ).mul( pale )
 	return vec4( mix( tipped, mix( base, look.rim, 0.6 ), halo ).add( look.rim.mul( sheen.mul( 0.25 ).mul( pale ) ) ), 1 )
+}
+
+const furColor = ( _look, fur ) => Fn( ( [, progress] ) => {
+	const strand = instanceIndex.toUint()
+	const index = progress.mul( POINTS - 1 ).add( 0.5 ).toUint()
+	return fur.colorsRead.element( strand.mul( uint( POINTS ) ).add( index ) )
 } )
+
+const furColorPass = ( look, fur ) => Fn( () => {
+	const pointIdx = instanceIndex.toUint()
+	const strand = pointIdx.div( uint( POINTS ) ).toConst()
+	const index = pointIdx.mod( uint( POINTS ) ).toConst()
+	const progress = index.toFloat().div( POINTS - 1 ).toConst()
+	fur.colorsWrite.element( pointIdx ).assign( computePointColor( look, fur, strand, index, progress ) )
+} )().compute( fur.count * POINTS )
 
 export default class MeshLineComputeExample {
 	uiComponent = markRaw( MeshlineCompute )
@@ -240,6 +267,7 @@ export default class MeshLineComputeExample {
 	rolledByKey = false
 	run = new Vector3()
 	lastPlace = new Vector3()
+	_computeNodes = []
 
 	async init() {
 		const coat = COATS[this.params.coat]
@@ -248,6 +276,8 @@ export default class MeshLineComputeExample {
 			throw new WebGPURequiredError( 'MeshLineCompute simulates the fur in WebGPU compute shaders, and this browser is running the WebGL2 fallback.' )
 		}
 		this.control = stage3d.orbit( this.fitRadius(), { target: [0, 1.12, 0], phi: 1.42, minRadius: 3.2, maxRadius: 24, minPhi: 0.55, maxPhi: 1.6 } )
+		stage3d.camera.layers.enable( 1 )
+		stage3d.own( () => stage3d.camera.layers.disable( 1 ) )
 		stage3d.scene.backgroundNode = backdrop( this.look )
 		for ( const key of COAT_COLORS ) this.look[key].value.set( coat[key] )
 
@@ -319,6 +349,7 @@ export default class MeshLineComputeExample {
 			hairs: new StorageBufferAttribute( count, 4 ), // normal of the skin under the hair, and its length
 			marks: new StorageBufferAttribute( count, 4 ), // the coat's colour there, and the blush of the cheeks
 			leans: new StorageBufferAttribute( count, 4 ), // how the comb left it
+			colors: new StorageBufferAttribute( count * POINTS, 4 ),
 		}
 		const fur = {
 			count,
@@ -329,6 +360,8 @@ export default class MeshLineComputeExample {
 			marks: storage( buffers.marks, 'vec4', count ).toReadOnly(),
 			leans: storage( buffers.leans, 'vec4', count ), // written by combMemory
 			leansRead: storage( buffers.leans, 'vec4', count ).toReadOnly(), // read by furForce
+			colorsRead: storage( buffers.colors, 'vec4', count * POINTS ).toReadOnly(),
+			colorsWrite: storage( buffers.colors, 'vec4', count * POINTS ),
 			// The line's own points, once it is built.
 			points: () => storage( fur.line.positionBuffer, 'vec3', count * POINTS ).toReadOnly(),
 		}
@@ -345,12 +378,16 @@ export default class MeshLineComputeExample {
 			.widthFn( furWidth( this.look, fur ) )
 			.colorFn( furColor( this.look, fur ) )
 			.fragmentColorFn( furGrain )
+			.needsUV( false )
 			.autoResize()
 			.build()
 		fur.memory = combMemory( this.sim, fur )
+		fur.colorPass = furColorPass( this.look, fur )
+		stage3d.renderer.compute( fur.colorPass )
 		fur.dispose = () => {
 			fur.line.dispose()
 			fur.memory.dispose()
+			fur.colorPass?.dispose()
 			for ( const buffer of Object.values( buffers ) ) stage3d.release( buffer )
 		}
 		this.mascot.body.add( fur.line )
@@ -449,7 +486,7 @@ export default class MeshLineComputeExample {
 		if ( !this.across && !this.ahead ) return this.mascot.steer( 0, 0 )
 		if ( this.control.isDown ) stage3d.camera.getWorldDirection( this.basis )
 		const { x, z } = this.basis
-		const scale = 1 / ( Math.hypot( x, z ) * Math.hypot( this.across, this.ahead ) || 1 )
+		const scale = 1 / ( Math.sqrt( ( x * x + z * z ) * ( this.across * this.across + this.ahead * this.ahead ) ) || 1 )
 		this.mascot.steer( ( x * this.ahead - z * this.across ) * scale, ( z * this.ahead + x * this.across ) * scale )
 	}
 
@@ -467,7 +504,7 @@ export default class MeshLineComputeExample {
 		this.run.x += ( ( place.x - this.lastPlace.x ) / delta - this.run.x ) * smooth
 		this.run.z += ( ( place.z - this.lastPlace.z ) / delta - this.run.z ) * smooth
 		this.lastPlace.copy( place )
-		const speed = Math.hypot( this.run.x, this.run.z )
+		const speed = Math.sqrt( this.run.x * this.run.x + this.run.z * this.run.z )
 
 		if ( mascot.gait !== 'roll' ) this.rolledByKey = false
 		if ( this.keys.size || this.rolledByKey ) this.drivenAt = this.clock
@@ -551,8 +588,20 @@ export default class MeshLineComputeExample {
 		// A shake lets go of every style the comb gave.
 		sim.relax.value = mascot.shaking ? 0.88 : 1
 
-		stage3d.renderer.compute( this.fur.memory )
-		this.fur.line.step( stage3d.renderer, delta )
+		const runMemory = sim.combPower.value > 0 || sim.relax.value < 1
+		const stepNodes = this.fur.line._prepareStepNodes?.( stage3d.renderer, delta )
+		if ( stepNodes ) {
+			const nodes = this._computeNodes
+			nodes.length = 0
+			if ( runMemory ) nodes.push( this.fur.memory )
+			for ( let i = 0; i < stepNodes.length; i++ ) nodes.push( stepNodes[i] )
+			if ( this.fur.colorPass ) nodes.push( this.fur.colorPass )
+			stage3d.renderer.compute( nodes )
+		} else {
+			if ( runMemory ) stage3d.renderer.compute( this.fur.memory )
+			this.fur.line.step( stage3d.renderer, delta )
+			if ( this.fur.colorPass ) stage3d.renderer.compute( this.fur.colorPass )
+		}
 
 		const feeling = mascot.shaking ? 'Shaking' : mascot.gait === 'roll' ? 'Rolling' : mascot.gait === 'walk' ? 'Trotting' : mascot.joy > 0.6 ? 'Happy' : pointer.stroke > 0.05 ? 'Purring' : 'Calm'
 		if ( feeling !== this.params.mood ) this.params.mood = feeling

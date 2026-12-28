@@ -7,7 +7,7 @@
  *   from nothing or shrinking to it where the layouts differ;
  * - flip: the wall turns over tile by tile, in a wave from behind the dancer.
  */
-import { abs, cos, dot, float, floor, Fn, fract, fwidth, If, int, length, max, min, mix, positionWorld, select, sin, smoothstep, uniform, uniformArray, uv, vec2, vec3 } from 'three/tsl'
+import { abs, cos, dot, float, floor, Fn, fract, fwidth, If, int, inverseSqrt, length, max, min, mix, positionWorld, select, sin, smoothstep, uniform, uniformArray, uv, vec2, vec3 } from 'three/tsl'
 import { BackSide, Color, CylinderGeometry, Mesh, MeshBasicNodeMaterial, Vector2, Vector4 } from 'three/webgpu'
 
 import { dither } from '@/utils/dither'
@@ -273,6 +273,10 @@ export class StudioWall {
 		const data = uniformArray( this.data, 'vec4' )
 		const { progress, flip, origin } = this.uniforms
 		const material = new MeshBasicNodeMaterial( { side: BackSide } )
+		const kx = look.key.value.x
+		const kz = look.key.value.z
+		const keyLen = Math.sqrt( kx * kx + kz * kz ) || 1
+		const keyDir = vec2( kx / keyLen, kz / keyLen )
 
 		// The signed distance to a rounded box, or to the band inside its edge when it is hollow.
 		const distanceTo = ( q, shape, form ) => {
@@ -345,9 +349,7 @@ export class StudioWall {
 
 			// Lit a little brighter higher up and on the music's hits, shaded where it meets the floor.
 			const toWall = positionWorld.xz.sub( look.center )
-			const wallDir = toWall.div( max( length( toWall ), 0.001 ) ).toVar()
-			const keyXZ = look.key.xz
-			const keyDir = keyXZ.div( max( length( keyXZ ), 0.001 ) ).toVar()
+			const wallDir = toWall.mul( inverseSqrt( max( dot( toWall, toWall ), 1e-6 ) ) ).toVar()
 			const awayFromKey = dot( wallDir, keyDir.negate() ).toVar()
 			const sunSide = awayFromKey.mul( 0.5 ).add( 0.5 )
 			const spot = smoothstep( 18, 2, height ).mul( float( 0.92 ).add( sunSide.mul( 0.14 ) ).add( look.loud.mul( 0.1 ) ).add( look.pulse.mul( 0.07 ) ).add( look.hard.mul( 0.14 ) ) )

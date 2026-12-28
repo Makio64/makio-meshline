@@ -31,7 +31,7 @@ import { createCanopy, createGround, createPaddies, LAND_REACH } from '@/utils/r
 import { createRicefieldPipeline } from '@/utils/ricefieldPipeline'
 import { createPlanting, STALK_HEIGHT, textureReader } from '@/utils/ricefieldPlanting'
 import { CLOUDS, createSky, createWater, MIRROR_ONLY, SKY_HORIZON, SUN_DIRECTION, VIEW_ONLY, WIND_DIRECTION } from '@/utils/ricefieldScenery'
-import { bundColorFn, bundCutFn, mirroredRiceFns, riceNodes, stalkColorFn } from '@/utils/ricefieldShading'
+import { bundColorFn, bundCutFn, createWindCompute, mirroredRiceFns, riceNodes, stalkColorFn } from '@/utils/ricefieldShading'
 import { createVillage } from '@/utils/ricefieldVillage'
 import { createVillageTextures } from '@/utils/ricefieldVillageTextures'
 
@@ -94,7 +94,9 @@ function pickGround() {
 function paddyBorder( { x, z, width, height } ) {
 	const border = rectanglePositions( width, height, 4 )
 	for ( let i = 0; i < border.length; i += 3 ) {
-		border.set( [border[i] + x, 0.02, border[i + 1] + z], i )
+		border[i] += x
+		border[i + 2] = border[i + 1] + z
+		border[i + 1] = 0.02
 	}
 	return border
 }
@@ -193,10 +195,11 @@ export default class RicefieldExample {
 		this.announce()
 		this.plant()
 		this.pipeline = createRicefieldPipeline( BLOOM[this.quality] )
+		this.createCompute()
+		if ( stage3d.isWebGPU ) stage3d.renderer.compute( this.winds )
 		this.createVisuals()
 		this.createWind()
 		this.createSeeds()
-		this.createCompute()
 		this.createControls()
 
 		this.hint = createDemoHint( 'Move to part the rice · click for a shockwave', { accent: '#fbbf24', hideAfter: 10000 } )
@@ -234,8 +237,10 @@ export default class RicefieldExample {
 		this.plant()
 		for ( const rice of this.rice ) {
 			rice.line.count = rice.cut.count = rice.count
-			rice.mirror.count = rice.mirrored
+			if ( rice.wind ) rice.wind.count = Math.max( 1, rice.count )
+			if ( rice.mirror ) rice.mirror.count = rice.mirrored
 		}
+		if ( this.winds ) stage3d.renderer.compute( this.winds )
 		this.controls.setPressed( 'village', visible )
 	}
 
@@ -255,15 +260,16 @@ export default class RicefieldExample {
 	createStalks( isUltra ) {
 		for ( const rice of this.rice ) {
 			rice.line = this.riceLine( rice, isUltra && rice === this.blades, isUltra )
-			rice.mirror = this.mirroredLine( rice )
+			if ( !isMobile || rice === this.blades ) rice.mirror = this.mirroredLine( rice )
 		}
 	}
 
 	/** One instanced line for a planting of rice, bent along its points when `curved`. */
 	riceLine( rice, curved, isUltra ) {
 		const nodes = riceNodes( rice, this.noiseTexture )
+		const segments = curved ? 5 : ( rice === this.tufts || ( isMobile && !stage3d.isWebGPU ) ? 1 : 2 )
 		const line = new MeshLine()
-			.lines( straightLine( STALK_HEIGHT, curved ? 5 : 2, true ) )
+			.lines( straightLine( STALK_HEIGHT, segments, true ) )
 			.instances( rice.count )
 			.lineWidth( 0.1 )
 			.widthCallback( t => 1 - linearRamp( 0.4, 1, t ) )
@@ -302,6 +308,7 @@ export default class RicefieldExample {
 	createBorders( isUltra ) {
 		this.borders = new MeshLine()
 			.lines( this.paddies.map( paddyBorder ), true )
+			.needsProgress( false )
 			.color( 0x8E6A40 ) // sunlit earth
 			.lineWidth( isUltra ? 0.18 : 0.15 )
 			.miterLimit( 8 )
@@ -383,7 +390,8 @@ export default class RicefieldExample {
 				// and the line thins away toward both edges.
 				const gust = sin( travel.mul( Math.PI * 5 ).add( draw.w.mul( 20 ) ) ).mul( 0.5 ).add( 0.5 )
 				const reach = gust.mul( 0.45 ).add( 0.55 )
-				const body = side.div( reach ).pow( 2 ).oneMinus().max( 0 )
+				const sideRatio = side.div( reach )
+				const body = sideRatio.mul( sideRatio ).oneMinus().max( 0 )
 				return alpha.mul( present ).mul( smoothstep( 0, 0.3, progress ) ).mul( clear ).mul( stroke ).mul( body ).mul( gust.mul( 0.4 ).add( 0.6 ) ).mul( 0.75 )
 			} ) )
 			.autoResize()
@@ -408,6 +416,7 @@ export default class RicefieldExample {
 		const seeds = new MeshLine()
 			.lines( straightLine( 0.3, 1 ) )
 			.instances( count )
+			.needsProgress( false )
 			.lineWidth( 0.045 )
 			.transparent( true )
 			// The seeds leave the bounds of their one short line as soon as they drift.
@@ -418,7 +427,8 @@ export default class RicefieldExample {
 				const toSeed = vec3( adrift.x, aloft, adrift.y ).sub( cameraPosition )
 				// Against the sun a seed is a spark, with it barely a fleck. It fades before it
 				// wraps around, and before it drifts into the lens.
-				const lit = pow( max( dot( normalize( toSeed ), vec3( SUN_DIRECTION ) ), 0 ), 2 ).mul( 0.8 ).add( 0.2 )
+				const sunDot = max( dot( normalize( toSeed ), vec3( SUN_DIRECTION ) ), 0 )
+				const lit = sunDot.mul( sunDot ).mul( 0.8 ).add( 0.2 )
 				const within = smoothstep( SEED_REACH, SEED_REACH * 0.8, max( abs( adrift.x ), abs( adrift.y ) ) ).mul( smoothstep( 9, 24, toSeed.length() ) )
 				const twinkle = sin( time.mul( 2.2 ).add( start.z.mul( 60 ) ) ).mul( 0.3 ).add( 0.7 )
 				return vec4( color( 0xFFF0C4 ), lit.mul( within ).mul( twinkle ) )
@@ -432,6 +442,10 @@ export default class RicefieldExample {
 	// One compute pass per planting: the cursor and the shockwave cut the tufts like the blades.
 	createCompute() {
 		this.cuts = this.rice.map( rice => rice.cut = this.cutRice( rice ) )
+		if ( stage3d.isWebGPU ) {
+			this.winds = this.rice.map( rice => createWindCompute( rice, this.noiseTexture ) )
+			this.cutAndWind = [...this.cuts, ...this.winds]
+		}
 	}
 
 	cutRice( { count, stateBuffer, transformBuffer } ) {
@@ -462,7 +476,7 @@ export default class RicefieldExample {
 			} )
 
 			currentScale.assign( clamp( currentScale, CUT_HEIGHT, 1 ) )
-		} )().compute( count ) )
+		} )().compute( Math.max( 1, count ) ) )
 	}
 
 	createControls() {
@@ -479,7 +493,7 @@ export default class RicefieldExample {
 	setQuality( quality ) {
 		if ( quality === this.quality ) return
 		this.quality = quality
-		for ( const visual of [...this.rice.flatMap( rice => [rice.line, rice.mirror] ), this.borders, this.water, this.sky] ) visual.dispose()
+		for ( const visual of [...this.rice.flatMap( rice => rice.mirror ? [rice.line, rice.mirror] : [rice.line] ), this.borders, this.water, this.sky] ) visual.dispose()
 		this.createVisuals()
 		for ( const [name, value] of Object.entries( BLOOM[quality] ) ) this.pipeline.bloomPass[name].value = value
 		this.controls.setPressed( 'ultra', quality === 'ultra' )
@@ -519,7 +533,9 @@ export default class RicefieldExample {
 	}
 
 	update = dt => {
-		const distance = this.pointerMoved ? Math.hypot( mouse.moveX, mouse.moveY ) : 0
+		const mx = mouse.moveX
+		const my = mouse.moveY
+		const distance = this.pointerMoved && ( mx !== 0 || my !== 0 ) ? Math.sqrt( mx * mx + my * my ) : 0
 		this.mouseSpeed = MathUtils.lerp( this.mouseSpeed, distance / ( dt / 16 || 1 ), 0.15 )
 		this.mouseSpeedUniform.value = MathUtils.clamp( 1 + this.mouseSpeed * 0.1, 1, 3 )
 
@@ -532,7 +548,9 @@ export default class RicefieldExample {
 		if ( area.value > 0.001 || this.cutRing.value.y > 0 ) this.unsettled = REGROWTH
 		if ( this.unsettled > 0 ) {
 			this.unsettled--
-			stage3d.renderer.compute( this.cuts )
+			stage3d.renderer.compute( this.cutAndWind ?? this.cuts )
+		} else if ( this.winds ) {
+			stage3d.renderer.compute( this.winds )
 		}
 	}
 }

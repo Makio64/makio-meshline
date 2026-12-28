@@ -44,6 +44,7 @@ import {
 
 import stage3d from '@/makio/three/stage3d'
 import { createCarbonWeave } from '@/utils/carbonWeave'
+import { RESOLVED_ONLY } from '@/utils/resolvedOnly'
 import { DOOR_MIRROR, extrudeProfile, glance, PAINTS, surroundings, WELL } from '@/utils/surfaceRoadTraffic'
 
 // Where the driver sits, to the left of the centreline, and their eyes in the frame of the car's body:
@@ -664,7 +665,7 @@ export class RoadCockpit {
 		// so every object in it is drawn with a pipeline the scene has compiled already.
 		const { renderer } = stage3d
 		const aspect = MIRROR_GLASS[0] / MIRROR_GLASS[1]
-		this.rearView = stage3d.own( new RenderTarget( 512, Math.round( 512 / aspect ), { samples: renderer.samples, type: HalfFloatType, depthTexture: new DepthTexture() } ) )
+		this.rearView = stage3d.own( new RenderTarget( 512, Math.round( 512 / aspect ), { samples: renderer.samples, type: HalfFloatType, depthTexture: new DepthTexture(), ...RESOLVED_ONLY } ) )
 		if ( renderer.reversedDepthBuffer ) this.rearView.depthTexture.type = FloatType
 		this.rearCamera = new PerspectiveCamera( MathUtils.radToDeg( Math.atan( Math.tan( MathUtils.degToRad( REAR_VIEW / 2 ) ) / aspect ) ) * 2, aspect, 0.3, 320 )
 		this.rearCamera.position.fromArray( REAR_CAMERA )

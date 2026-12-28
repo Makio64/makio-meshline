@@ -52,7 +52,9 @@ function measure( part, x, y, z, ny, along ) {
 	for ( const eye of FACE.eyes ) {
 		const out = Math.sign( eye[0] )
 		const dx = x - eye[0] - out * ( eye[1] - y ) * 0.42
-		m.eyes = Math.max( m.eyes, 1 - smoothstep( 0.2, 0.26, Math.hypot( dx, ( y - eye[1] + 0.02 ) * 0.72, z - eye[2] ) ) )
+		const dy = ( y - eye[1] + 0.02 ) * 0.72
+		const dz = z - eye[2]
+		m.eyes = Math.max( m.eyes, 1 - smoothstep( 0.2, 0.26, Math.sqrt( dx * dx + dy * dy + dz * dz ) ) )
 	}
 	// A blaze: the white stripe from the muzzle up between the eyes.
 	if ( z > 0.3 ) {
@@ -64,7 +66,7 @@ function measure( part, x, y, z, ny, along ) {
 
 // Patches with a wavering edge, for a calico: each a spot on the body and how far it spreads.
 const patch = ( dx, dy, dz, radius ) => {
-	const unit = 1 / Math.hypot( dx, dy, dz )
+	const unit = 1 / Math.sqrt( dx * dx + dy * dy + dz * dz )
 	return [...surface( BODY, dx * unit, dy * unit, dz * unit ), radius]
 }
 const GINGER_PATCHES = [patch( 0.5, 0.5, 0.7, 0.46 ), patch( -0.6, 0.45, -0.65, 0.58 ), patch( 0.9, -0.05, -0.45, 0.44 )]

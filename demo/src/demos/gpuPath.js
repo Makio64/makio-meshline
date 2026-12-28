@@ -68,7 +68,7 @@ export default class GpuPathExample {
 
 		await this.buildPath( query )
 
-		createBloomPipeline( { strength: 0.65, radius: 0.35, threshold: 0.12 } )
+		createBloomPipeline( { strength: 0.65, radius: 0.35, threshold: 0.12, opaque: true } )
 		if ( query.metrics ) console.info( `[gpuPath] ${JSON.stringify( this.path?.status )}` )
 	}
 
@@ -112,6 +112,8 @@ export default class GpuPathExample {
 			.lines( lines )
 			.lineWidth( 0.05 )
 			.color( 0x1E3A5F )
+			.needsUV( false )
+			.needsProgress( false )
 			.autoResize() )
 	}
 

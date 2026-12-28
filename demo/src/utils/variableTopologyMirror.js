@@ -1,31 +1,26 @@
-import { cameraFar, cameraNear, cos, float, length, max, perspectiveDepthToViewZ, positionLocal, positionView, pow, reflector, screenUV, smoothstep, transformNormalToView, vec2, vec3 } from 'three/tsl'
+import { cos, float, Fn, length, max, mix, positionLocal, pow, reflector, rtt, screenUV, smoothstep, textureSize, transformNormalToView, uv, vec2, vec3, vec4 } from 'three/tsl'
 import { AdditiveBlending, Mesh, MeshBasicNodeMaterial, PlaneGeometry } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { mirrorHeight } from '@/utils/mirrorFloor'
 
 const MIRROR_SPAN = 48
+const MIRROR_SCALE = 0.5
 const MIRROR_STRENGTH = 0.14
 const MIRROR_DARKNESS = 0.2
-const MIRROR_BLUR = 0.5
-const MIRROR_DEPTH_FADE = 5
+// How high above the floor a reflected thing still shows, in scene units.
+const MIRROR_FADE = 3
 const MIRROR_NORMAL_STRENGTH = 0.14
 const MIRROR_NORMAL_FREQUENCY = 0.45
 const MIRROR_NORMAL_PROJECTION = 0.025
 const MIRROR_TINT = vec3( 0.68, 0.82, 1 )
 
-/** The glossy floor under the Joins & Caps table: a blurred planar reflection that fades with depth. */
+/** The glossy floor under the Joins & Caps table: a blurred planar reflection that fades with height. */
 export function createMirror() {
-	const reflection = stage3d.own( reflector( {
-		resolutionScale: 0.5,
-		generateMipmaps: true,
-		bounces: false,
-		depth: true,
-		samples: 0,
-	} ) )
-	reflection.levelNode = float( MIRROR_BLUR * 5 )
+	const reflection = stage3d.own( reflector( { resolutionScale: MIRROR_SCALE, bounces: false, depth: true } ) )
 
 	// A shallow procedural normal field bends the sampled reflection while the
-	// reflector itself stays planar. The matching depth UV prevents fade halos.
+	// reflector itself stays planar.
 	const normalCoordinate = positionLocal.xy.mul( MIRROR_NORMAL_FREQUENCY )
 	const normalDirectionA = vec2( 0.82, 0.57 )
 	const normalDirectionB = vec2( -0.34, 0.94 )
@@ -46,17 +41,26 @@ export function createMirror() {
 		bumpedViewNormal.y.sub( flatViewNormal.y )
 	).mul( MIRROR_NORMAL_PROJECTION )
 	const mirrorUV = screenUV.flipX().add( normalBend )
-	reflection.uvNode = mirrorUV
-	const mirrorDepth = reflection.getDepthNode()
-	mirrorDepth.uvNode = mirrorUV
 
-	const behindMirror = max(
-		0,
-		perspectiveDepthToViewZ( mirrorDepth, cameraNear, cameraFar )
-			.negate()
-			.sub( positionView.z.negate() )
-	)
-	const depthFade = float( 1 ).sub( smoothstep( 0, MIRROR_DEPTH_FADE, behindMirror ) )
+	// Halve the reflection three times over. The first pass already fades what stands high above the
+	// floor, so the blur softens that outline too: masked afterwards, it would show the depth's steps.
+	const heightOf = mirrorHeight( reflection )
+	const depth = reflection.getDepthNode()
+	const downsample = ( source, scale, faded ) => stage3d.own( rtt( Fn( () => {
+		const halfTexel = vec2( 0.5 ).div( vec2( textureSize( source, 0 ) ) ).toConst()
+		const sum = [[-1, -1], [1, -1], [-1, 1], [1, 1]].map( ( [x, y] ) => {
+			const at = uv().add( halfTexel.mul( vec2( x, y ) ) )
+			const tap = source.sample( at ).rgb
+			return faded ? tap.mul( smoothstep( MIRROR_FADE, 0, heightOf( depth.sample( at ), at ) ) ) : tap
+		} ).reduce( ( a, b ) => a.add( b ) )
+		return vec4( sum.mul( 0.25 ), 1 )
+	} )(), null, null, { resolutionScale: MIRROR_SCALE * scale, depthBuffer: false } ) )
+	const half = downsample( reflection, 0.5, true )
+	const quarter = downsample( half, 0.25 )
+	const eighth = downsample( quarter, 0.125 )
+	quarter.uvNode = mirrorUV
+	eighth.uvNode = mirrorUV
+
 	const edgeFade = float( 1 ).sub(
 		smoothstep( 0.04, 0.3, length( positionLocal.xy.div( MIRROR_SPAN ) ) )
 	)
@@ -67,11 +71,14 @@ export function createMirror() {
 	material.depthWrite = false
 	material.blending = AdditiveBlending
 	const contrast = float( 1 + MIRROR_DARKNESS * 1.4 )
-	material.colorNode = pow( max( reflection.rgb, vec3( 0 ) ), vec3( contrast ) )
-		.mul( MIRROR_TINT )
-		.mul( MIRROR_STRENGTH )
-		.mul( depthFade )
-		.mul( edgeFade )
+	material.colorNode = Fn( builder => {
+		// Only the passes above read the reflection: have it drawn, before them.
+		reflection.reflector.build( builder )
+		return pow( max( mix( quarter.rgb, eighth.rgb, 0.5 ), vec3( 0 ) ), vec3( contrast ) )
+			.mul( MIRROR_TINT )
+			.mul( MIRROR_STRENGTH )
+			.mul( edgeFade )
+	} )()
 
 	const mirror = new Mesh( new PlaneGeometry( MIRROR_SPAN, MIRROR_SPAN ), material )
 	mirror.rotation.x = -Math.PI / 2

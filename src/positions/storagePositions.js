@@ -124,6 +124,9 @@ export function storagePositions( buffer, { pointsPerLine, head = null, toBuffer
 	} )
 
 	if ( snap && ( closed === null || closed === false ) ) {
+		// `progressInW`, `widthInW` and `widthNode` are added by the facade when
+		// it stores arc-length progress or baked widths in `vec4.w` or a second
+		// float storage buffer.
 		directSnapStorage.set( fn, { points, toPoints, morph, pointsPerLine, head, isPowerOfTwo, lengthMask } )
 	}
 

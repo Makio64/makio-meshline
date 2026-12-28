@@ -12,7 +12,15 @@ export default {
 
     // WebMCP: let in-browser AI agents search and read the docs as tools
     if (inBrowser && (document.modelContext || navigator.modelContext)) {
-      import('./webmcp/index.js').then(({ setupWebMcp }) => setupWebMcp({ router, siteData }))
+      const ready = import('./webmcp/index.js').then(({ setupWebMcp }) => setupWebMcp({ router, siteData }))
+        .catch(error => console.warn('[WebMCP] the docs tools did not load:', error))
+      // The tools register once that chunk has loaded: tell the browser to wait for them.
+      try {
+        Promise.resolve(document.modelContext?.waitForToolsUntil?.(ready))
+          .catch(error => console.warn('[WebMCP] waitForToolsUntil failed:', error))
+      } catch (error) {
+        console.warn('[WebMCP] waitForToolsUntil failed:', error)
+      }
     }
   },
   Layout() {

@@ -55,4 +55,4 @@ for ( let i = 0; i < stalkCount; i++ ) {
 scene.add( stalks )
 ```
 
-The live demo repeats this pattern four times: straight templates for the stalks, twigs and leaves, and one circular template for the node rings. Every layer adds the same TSL sway offset for its stalk and height, so the whole grove moves together in the wind. Keep the template simple and push the variation into instance attributes.
+The live demo repeats this pattern four times, with a straight template each for the stalks, their nodes, the twigs and the leaves. Every layer adds the same TSL sway offset for its stalk and height, so the whole grove moves together in the wind. Keep the template simple and push the variation into instance attributes.

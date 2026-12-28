@@ -18,6 +18,7 @@ import {
 	IndirectStorageBufferAttribute,
 	Matrix4,
 	NormalBlending,
+	ReadbackBuffer,
 	StorageBufferAttribute,
 	Vector4,
 } from 'three/webgpu'
@@ -76,6 +77,9 @@ fn isChunkVisible(idx: u32) -> bool {
 	return true;
 }
 
+var<workgroup> wgCounts: array<u32, ${CULL_WORKGROUP_SIZE}>;
+var<workgroup> wgBase: u32;
+
 @compute @workgroup_size(1)
 fn reset() {
 	atomicStore(&indirect[0], 0u);
@@ -86,16 +90,45 @@ fn reset() {
 }
 
 @compute @workgroup_size(${CULL_WORKGROUP_SIZE})
-fn cull_inline(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cull_inline(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
 	let idx = gid.x;
-	if (idx >= u.counts.x) { return; }
-	let visible = isChunkVisible(idx);
-	visibility[idx] = select(0u, 1u, visible);
+	let lane = lid.x;
+	let inBounds = idx < u.counts.x;
+	var visible = false;
+	var count = 0u;
+	var srcStart = 0u;
+	if (inBounds) {
+		visible = isChunkVisible(idx);
+		visibility[idx] = select(0u, 1u, visible);
+		if (visible) {
+			let chunk = chunks[idx];
+			srcStart = chunk.x;
+			count = min(chunk.y, u.counts.y - srcStart);
+		}
+	}
+	wgCounts[lane] = count;
+	workgroupBarrier();
+	for (var offset = 1u; offset < ${CULL_WORKGROUP_SIZE}u; offset = offset << 1u) {
+		var addVal = 0u;
+		if (lane >= offset) {
+			addVal = wgCounts[lane - offset];
+		}
+		workgroupBarrier();
+		wgCounts[lane] = wgCounts[lane] + addVal;
+		workgroupBarrier();
+	}
+	let inclusive = wgCounts[lane];
+	let localOffset = inclusive - count;
+	if (lane == ${CULL_WORKGROUP_SIZE - 1}u) {
+		if (inclusive > 0u) {
+			wgBase = atomicAdd(&indirect[0], inclusive);
+		} else {
+			wgBase = 0u;
+		}
+	}
+	workgroupBarrier();
 	if (visible) {
-		let chunk = chunks[idx];
-		let count = min(chunk.y, u.counts.y - chunk.x);
-		let outStart = atomicAdd(&indirect[0], count);
-		let srcStart = chunk.x;
+		let outStart = wgBase + localOffset;
 		for (var i = 0u; i < count; i = i + 1u) {
 			outputIndices[outStart + i] = sourceIndices[srcStart + i];
 		}
@@ -103,17 +136,43 @@ fn cull_inline(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(${CULL_WORKGROUP_SIZE})
-fn cull_reserve(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cull_reserve(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
 	let idx = gid.x;
-	if (idx >= u.counts.x) { return; }
-	let visible = isChunkVisible(idx);
-	visibility[idx] = select(0u, 1u, visible);
-	if (visible) {
-		let chunk = chunks[idx];
-		let count = min(chunk.y, u.counts.y - chunk.x);
-		offsets[idx] = atomicAdd(&indirect[0], count);
-	} else {
-		offsets[idx] = 0xffffffffu;
+	let lane = lid.x;
+	let inBounds = idx < u.counts.x;
+	var visible = false;
+	var count = 0u;
+	if (inBounds) {
+		visible = isChunkVisible(idx);
+		visibility[idx] = select(0u, 1u, visible);
+		if (visible) {
+			let chunk = chunks[idx];
+			count = min(chunk.y, u.counts.y - chunk.x);
+		}
+	}
+	wgCounts[lane] = count;
+	workgroupBarrier();
+	for (var offset = 1u; offset < ${CULL_WORKGROUP_SIZE}u; offset = offset << 1u) {
+		var addVal = 0u;
+		if (lane >= offset) {
+			addVal = wgCounts[lane - offset];
+		}
+		workgroupBarrier();
+		wgCounts[lane] = wgCounts[lane] + addVal;
+		workgroupBarrier();
+	}
+	let inclusive = wgCounts[lane];
+	let localOffset = inclusive - count;
+	if (lane == ${CULL_WORKGROUP_SIZE - 1}u) {
+		if (inclusive > 0u) {
+			wgBase = atomicAdd(&indirect[0], inclusive);
+		} else {
+			wgBase = 0u;
+		}
+	}
+	workgroupBarrier();
+	if (inBounds) {
+		offsets[idx] = select(0xffffffffu, wgBase + localOffset, visible);
 	}
 }
 
@@ -1081,46 +1140,66 @@ class MeshLineCullingHandle {
 
 	async _readCullingSnapshot( context ) {
 		const { resources, revision, camera, chunkCount, indexCount } = context
-		const result = await this.system.renderer.getArrayBufferAsync( resources.visibilityAttribute )
-		const byteLength = Number( result?.byteLength ?? 0 )
-		if ( !Number.isSafeInteger( byteLength ) || byteLength < chunkCount * Uint32Array.BYTES_PER_ELEMENT ) {
-			throw new Error( '[MeshLineCullingSystem] visibility readback is shorter than the chunk list' )
-		}
-		const visibility = ArrayBuffer.isView( result )
-			? new Uint32Array( result.buffer, result.byteOffset, chunkCount )
-			: new Uint32Array( result, 0, chunkCount )
-		const visibleChunks = []
-		const culledChunks = []
-		let visibleIndexCount = 0
-		let culledIndexCount = 0
-
-		for ( let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++ ) {
-			const flag = visibility[chunkIndex]
-			if ( flag !== 0 && flag !== 1 ) {
-				throw new Error( `[MeshLineCullingSystem] invalid visibility flag ${flag} for chunk ${chunkIndex}` )
+		const readByteLength = chunkCount * Uint32Array.BYTES_PER_ELEMENT
+		let readbackTarget = null
+		if ( typeof ReadbackBuffer === 'function' && this.system.isNativeWebGPU ) {
+			const maxByteLength = resources.visibilityAttribute?.array?.byteLength ?? readByteLength
+			if ( !resources._visibilityReadback || resources._visibilityReadback.maxByteLength < maxByteLength ) {
+				resources._visibilityReadback?.dispose?.()
+				resources._visibilityReadback = new ReadbackBuffer( maxByteLength )
+				resources._visibilityReadback.name = 'MeshLineCulling.visibility'
 			}
-			const [indexStart, chunkIndexCount] = resources.chunks[chunkIndex]
-			const chunk = { chunkIndex, indexStart, indexCount: chunkIndexCount }
-			if ( flag === 1 ) {
-				visibleChunks.push( chunk )
-				visibleIndexCount += chunkIndexCount
-			} else {
-				culledChunks.push( chunk )
-				culledIndexCount += chunkIndexCount
+			if ( !resources._visibilityReadback._mapped ) {
+				readbackTarget = resources._visibilityReadback
 			}
 		}
+		try {
+			const result = readbackTarget
+				? await this.system.renderer.getArrayBufferAsync( resources.visibilityAttribute, readbackTarget, 0, readByteLength )
+				: await this.system.renderer.getArrayBufferAsync( resources.visibilityAttribute )
+			const data = result?.isReadbackBuffer ? result.buffer : result
+			const byteLength = Number( data?.byteLength ?? 0 )
+			if ( !Number.isSafeInteger( byteLength ) || byteLength < readByteLength ) {
+				throw new Error( '[MeshLineCullingSystem] visibility readback is shorter than the chunk list' )
+			}
+			const visibility = ArrayBuffer.isView( data )
+				? new Uint32Array( data.buffer, data.byteOffset, chunkCount )
+				: new Uint32Array( data, 0, chunkCount )
+			const visibleChunks = []
+			const culledChunks = []
+			let visibleIndexCount = 0
+			let culledIndexCount = 0
 
-		return {
-			camera,
-			revision,
-			chunkCount,
-			indexCount,
-			visibleChunkCount: visibleChunks.length,
-			culledChunkCount: culledChunks.length,
-			visibleIndexCount,
-			culledIndexCount,
-			visibleChunks,
-			culledChunks,
+			for ( let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++ ) {
+				const flag = visibility[chunkIndex]
+				if ( flag !== 0 && flag !== 1 ) {
+					throw new Error( `[MeshLineCullingSystem] invalid visibility flag ${flag} for chunk ${chunkIndex}` )
+				}
+				const [indexStart, chunkIndexCount] = resources.chunks[chunkIndex]
+				const chunk = { chunkIndex, indexStart, indexCount: chunkIndexCount }
+				if ( flag === 1 ) {
+					visibleChunks.push( chunk )
+					visibleIndexCount += chunkIndexCount
+				} else {
+					culledChunks.push( chunk )
+					culledIndexCount += chunkIndexCount
+				}
+			}
+
+			return {
+				camera,
+				revision,
+				chunkCount,
+				indexCount,
+				visibleChunkCount: visibleChunks.length,
+				culledChunkCount: culledChunks.length,
+				visibleIndexCount,
+				culledIndexCount,
+				visibleChunks,
+				culledChunks,
+			}
+		} finally {
+			if ( readbackTarget?._mapped ) readbackTarget.release()
 		}
 	}
 
@@ -1389,6 +1468,8 @@ class MeshLineCullingHandle {
 		resources._uniformDevice = null
 		resources._bindGroup = null
 		resources._boundBuffers = null
+		resources._visibilityReadback?.dispose?.()
+		resources._visibilityReadback = null
 		for ( const resource of Object.values( resources ) ) {
 			if ( resource?.isStorageBufferAttribute === true ) releaseStorageAttribute( this.system?.renderer, resource )
 		}

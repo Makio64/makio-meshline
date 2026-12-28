@@ -78,12 +78,12 @@ const RELATIVE_TOLERANCE_MAX = 0.02
 const PIXEL_TOLERANCE_MIN = 0.08
 const PIXEL_TOLERANCE_MAX = 12
 
-export const resolveCssPixelViewport = ( width, height, pixelRatio = 1 ) => {
+export const resolveCssPixelViewport = ( width, height, pixelRatio = 1, target = null ) => {
 	const ratio = Number.isFinite( pixelRatio ) && pixelRatio > 0 ? pixelRatio : 1
-	return {
-		height: Math.max( 1, Number( height ) || 1 ) / ratio,
-		width: Math.max( 1, Number( width ) || 1 ) / ratio,
-	}
+	const out = target ?? { height: 0, width: 0 }
+	out.height = Math.max( 1, Number( height ) || 1 ) / ratio
+	out.width = Math.max( 1, Number( width ) || 1 ) / ratio
+	return out
 }
 
 /**

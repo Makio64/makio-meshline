@@ -210,6 +210,9 @@ test( 'docs WebMCP: get_agent_reference returns llms-full.txt or one section', a
 	const full = await byName.get_agent_reference.execute( {} )
 	assert.ok( full.sections.includes( '2. Rules' ) )
 	assert.ok( full.text.startsWith( '# makio-meshline' ) )
+	const blank = await byName.get_agent_reference.execute( { section: '   ' } )
+	assert.equal( blank.section, undefined )
+	assert.equal( blank.text, full.text )
 	const rules = await byName.get_agent_reference.execute( { section: 'rules' } )
 	assert.equal( rules.section, '2. Rules' )
 	assert.doesNotMatch( rules.text, /^## 3\./m )
@@ -236,13 +239,18 @@ test( 'docs WebMCP: open_doc_page navigates to the page and anchor', async () =>
 
 function specContext() {
 	const tools = new Map()
+	const waits = []
 	return {
 		tools,
+		waits,
 		registerTool( tool, { signal } = {} ) {
 			if ( tools.has( tool.name ) ) return Promise.reject( new DOMException( 'duplicate', 'InvalidStateError' ) )
 			tools.set( tool.name, tool )
 			signal?.addEventListener( 'abort', () => tools.delete( tool.name ) )
 			return Promise.resolve()
+		},
+		waitForToolsUntil( promise ) {
+			waits.push( promise )
 		}
 	}
 }
@@ -267,6 +275,8 @@ test( 'docs WebMCP: registers on document.modelContext and unregisters through t
 	const scope = { document: { modelContext: context }, navigator: { modelContext: legacyContext() } }
 	assert.equal( findModelContext( scope ).legacy, false, 'the current draft wins over a polyfill' )
 	const dispose = registerTools( echo, { scope } )
+	assert.equal( context.waits.length, 1, 'consumers are told to wait for the registrations' )
+	await context.waits[0]
 	assert.deepEqual( await context.tools.get( 'echo' ).execute( { a: 1 }, { signal: new AbortController().signal } ), { echoed: { a: 1 } } )
 	assert.deepEqual( await context.tools.get( 'echo' ).execute(), { echoed: {} } )
 	dispose()
@@ -277,6 +287,14 @@ test( 'docs WebMCP: registers on document.modelContext and unregisters through t
 	registerTools( echo, { scope, onError: ( name, error ) => errors.push( [name, error.name] ) } )
 	await new Promise( resolve => setTimeout( resolve ) )
 	assert.deepEqual( errors, [['echo', 'InvalidStateError']] )
+
+	const waitErrors = []
+	const syncWaitContext = { ...specContext(), waitForToolsUntil() { throw new Error( 'sync wait boom' ) } }
+	registerTools( echo, { scope: { document: { modelContext: syncWaitContext } }, onError: ( name, error ) => waitErrors.push( [name, error.message] ) } )
+	const asyncWaitContext = { ...specContext(), waitForToolsUntil() { return Promise.reject( new Error( 'async wait boom' ) ) } }
+	registerTools( echo, { scope: { document: { modelContext: asyncWaitContext } }, onError: ( name, error ) => waitErrors.push( [name, error.message] ) } )
+	await new Promise( resolve => setTimeout( resolve ) )
+	assert.deepEqual( waitErrors, [['waitForToolsUntil', 'sync wait boom'], ['waitForToolsUntil', 'async wait boom']] )
 } )
 
 test( 'docs WebMCP: legacy navigator.modelContext gets MCP results and unregisterTool', async () => {
@@ -302,6 +320,7 @@ test( 'docs WebMCP: the theme loads the tools only when the browser has a model 
 	const theme = await readFile( join( docs, '.vitepress/theme/index.js' ), 'utf8' )
 	assert.match( theme, /inBrowser && \(document\.modelContext \|\| navigator\.modelContext\)/ )
 	assert.match( theme, /import\('\.\/webmcp\/index\.js'\)/ )
+	assert.match( theme, /waitForToolsUntil/, 'the browser is told to wait for the tools' )
 	const entry = await readFile( join( docs, '.vitepress/theme/webmcp/index.js' ), 'utf8' )
 	assert.match( entry, /import\( '\.\/pages\.data\.js' \)/, 'the page snapshot stays a lazy chunk' )
 } )

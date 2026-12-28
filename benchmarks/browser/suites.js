@@ -7,7 +7,7 @@
  * static server rooted at the repository.
  */
 import { MeshLine } from 'makio-meshline'
-import { PerspectiveCamera, REVISION, Scene, WebGPURenderer } from 'three/webgpu'
+import { DataTexture, NearestFilter, PerspectiveCamera, REVISION, RenderTarget, RepeatWrapping, Scene, WebGPURenderer } from 'three/webgpu'
 
 const query = new URLSearchParams( location.search )
 const only = query.get( 'only' )?.split( ',' ) ?? null
@@ -192,6 +192,136 @@ async function benchDynamic( pointCount, mode, frames = 60 ) {
 	return result
 }
 
+//---------------------------------------------------------- GRADIENT LINE
+// A gradient reads arc-length progress, which a stored line carries in the
+// fourth component of its points. Both paths must draw the same pixels.
+async function renderPixels( renderer, scene, camera, size = 256 ) {
+	const target = new RenderTarget( size, size )
+	renderer.setRenderTarget( target )
+	renderer.render( scene, camera )
+	await gpuDone( renderer )
+	const read = await renderer.readRenderTargetPixelsAsync( target, 0, 0, size, size )
+	renderer.setRenderTarget( null )
+	target.dispose()
+	return read?.array ?? read
+}
+
+// A checker whose stripes shift with any change in the UVs a line derives.
+function createCheckerTexture() {
+	const size = 8
+	const data = new Uint8Array( size * size * 4 )
+	for ( let y = 0; y < size; y++ ) {
+		for ( let x = 0; x < size; x++ ) {
+			const on = ( x + y ) % 2 === 0
+			const i = ( y * size + x ) * 4
+			data[i] = on ? 255 : 30
+			data[i + 1] = on ? 140 : 30
+			data[i + 2] = on ? 20 : 30
+			data[i + 3] = 255
+		}
+	}
+	const texture = new DataTexture( data, size, size )
+	texture.wrapS = texture.wrapT = RepeatWrapping
+	texture.magFilter = NearestFilter
+	texture.minFilter = NearestFilter
+	texture.needsUpdate = true
+	return texture
+}
+
+async function benchGradient( pointCount, mode, frames = 60, style = 'gradient' ) {
+	const renderer = await createRenderer()
+	const { scene, camera } = createView()
+	const points = new Float32Array( pointCount * 3 )
+	const fill = time => {
+		for ( let i = 0; i < pointCount; i++ ) {
+			const u = i / ( pointCount - 1 )
+			points[i * 3] = ( u - 0.5 ) * 7
+			points[i * 3 + 1] = Math.sin( u * 60 + time ) * 1.5
+		}
+	}
+	fill( 0 )
+
+	const texture = style === 'textured' ? createCheckerTexture() : null
+	const create = path => {
+		const line = new MeshLine()
+			.lines( points )
+			.dynamic( path === 'storage' ? 'storage' : true )
+			.lineWidth( 0.05 )
+			.setFrustumCulled( false )
+		if ( texture ) line.map( texture )
+		else if ( style === 'width' ) line.widthCallback( progress => 0.2 + progress * 1.8 )
+		else line.gradientColor( 0xff0088 )
+		return line
+	}
+
+	const line = create( mode )
+	scene.add( line )
+	await warmUp( renderer, scene, camera )
+
+	const setMs = [], renderMs = [], frameMs = []
+	resetGpuCounters()
+	for ( let i = 0; i < frames; i++ ) {
+		fill( i * 0.1 )
+		const start = performance.now()
+		line.setPositions( points )
+		const afterSet = performance.now()
+		renderer.render( scene, camera )
+		const afterRender = performance.now()
+		await gpuDone( renderer )
+		setMs.push( afterSet - start )
+		renderMs.push( afterRender - afterSet )
+		frameMs.push( performance.now() - start )
+	}
+	const uploadBytes = gpu.uploadBytes
+
+	// The other path, on the same points, has to draw the same gradient.
+	const otherScene = new Scene()
+	const other = create( mode === 'storage' ? 'attributes' : 'storage' )
+	otherScene.add( other )
+	await warmUp( renderer, otherScene, camera, 2 )
+	const mine = await renderPixels( renderer, scene, camera )
+	const theirs = await renderPixels( renderer, otherScene, camera )
+	let covered = 0
+	let maxDiff = 0
+	for ( let i = 0; i < mine.length; i += 4 ) {
+		if ( mine[i] + mine[i + 1] + mine[i + 2] > 0 ) covered++
+		for ( let c = 0; c < 4; c++ ) maxDiff = Math.max( maxDiff, Math.abs( mine[i + c] - theirs[i + c] ) )
+	}
+
+	// The styled line has to differ from the same line without its style, or the
+	// comparison above would prove nothing.
+	const plainScene = new Scene()
+	const plain = new MeshLine().lines( points ).dynamic( true ).lineWidth( 0.05 ).setFrustumCulled( false )
+	plainScene.add( plain )
+	await warmUp( renderer, plainScene, camera, 2 )
+	const plainPixels = await renderPixels( renderer, plainScene, camera )
+	let plainDiff = 0
+	for ( let i = 0; i < mine.length; i += 4 ) {
+		for ( let c = 0; c < 4; c++ ) plainDiff = Math.max( plainDiff, Math.abs( mine[i + c] - plainPixels[i + c] ) )
+	}
+	plain.dispose()
+
+	const result = {
+		points: pointCount,
+		mode,
+		style,
+		plainDiff,
+		path: line.positionStorage ? 'storage' : 'attributes',
+		otherPath: other.positionStorage ? 'storage' : 'attributes',
+		setPositionsMs: median( setMs ),
+		renderMs: median( renderMs ),
+		frameMs: median( frameMs ),
+		uploadKB: renderer.backend.device ? uploadBytes / frames / 1024 : null,
+		covered,
+		maxDiff,
+	}
+	line.dispose()
+	other.dispose()
+	texture?.dispose()
+	destroyRenderer( renderer )
+	return result
+}
+
 //---------------------------------------------------------- GROWING LINE
 // One point is appended per frame, either by passing the longer array to
 // lines() or by editing a preallocated line and moving its draw range.
@@ -307,6 +437,18 @@ const SUITES = {
 	dynamic: {
 		cases: [10_000, 50_000, 200_000].flatMap( count => [[count, 'attributes'], [count, 'storage']] ),
 		run: benchDynamic,
+	},
+	gradient: {
+		cases: [10_000, 50_000, 200_000].flatMap( count => [[count, 'attributes'], [count, 'storage']] ),
+		run: benchGradient,
+	},
+	textured: {
+		cases: [10_000, 50_000, 200_000].flatMap( count => [[count, 'attributes'], [count, 'storage']] ),
+		run: ( pointCount, mode ) => benchGradient( pointCount, mode, 60, 'textured' ),
+	},
+	width: {
+		cases: [10_000, 50_000, 200_000].flatMap( count => [[count, 'attributes'], [count, 'storage']] ),
+		run: ( pointCount, mode ) => benchGradient( pointCount, mode, 60, 'width' ),
 	},
 	growing: {
 		cases: [2_000, 20_000].flatMap( count => [[count, 'lines'], [count, 'range']] ),

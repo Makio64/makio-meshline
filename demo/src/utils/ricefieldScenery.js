@@ -93,8 +93,8 @@ const WATER_BASE_REFLECTIVITY = 0.08
 const WATER_DISTORTION = 0.002
 // World-space UVs, so the ripples keep their size out to the horizon.
 const RIPPLE_SCALE = 72
-const REFLECTION_HD = isMobile ? { maxScale: 0.5, density: 0.75 } : { maxScale: 0.75, density: 1 }
-const REFLECTION_ULTRA = isMobile ? { maxScale: 0.75, density: 1.1 } : { maxScale: 1.25, density: 2 }
+const REFLECTION_HD = isMobile ? { maxScale: 0.25, density: 0.45 } : { maxScale: 0.3, density: 0.6 }
+const REFLECTION_ULTRA = isMobile ? { maxScale: 0.35, density: 0.6 } : { maxScale: 0.35, density: 0.7 }
 // The water mirrors the scene with a camera of its own: a second render of it, every frame.
 // An object on the layer VIEW_ONLY is left out of that render, and one on MIRROR_ONLY is
 // drawn in it alone: `object.layers.set( VIEW_ONLY )`.
@@ -127,8 +127,12 @@ const horizonColor = level => mix( color( SKY_HORIZON ), color( SKY_ANTISOLAR ),
 
 /** How much the low sun warms the air along `level`, seen at `elevation`. */
 function sunWarmth( level, elevation ) {
-	const sunward = max( dot( level, vec2( SUN_BEARING ) ), 0 )
-	return pow( sunward, 4 ).mul( 0.14 ).add( pow( sunward, 18 ).mul( 0.16 ) )
+	const sunward = max( dot( level, vec2( SUN_BEARING ) ), 0 ).toVar()
+	const s2 = sunward.mul( sunward ).toVar()
+	const s4 = s2.mul( s2 ).toVar()
+	const s8 = s4.mul( s4 ).toVar()
+	const s18 = s8.mul( s8 ).mul( s2 )
+	return s4.mul( 0.14 ).add( s18.mul( 0.16 ) )
 		.mul( smoothstep( -0.22, 0.02, elevation ).mul( 0.45 ).add( 0.55 ) )
 }
 
@@ -183,7 +187,10 @@ function roundClouds( painted, { turn, drift, elevation, sunlight, sunward, wobb
 	// A cloud stands anywhere in its cell, and is smaller where the sun sets.
 	const aside = dice( 0.7548777 ).sub( 0.5 ).mul( width - reach * size[1] * 2 )
 	const bearing = column.add( 0.5 ).mul( width ).add( aside ).sub( drift )
-	const scale = mix( size[0], size[1], dice( 0.6180339 ) ).mul( pow( max( cos( bearing.sub( SUN_AZIMUTH ) ), 0 ), 8 ).mul( -0.55 ).add( 1 ) ).toVar()
+	const sunCos = max( cos( bearing.sub( SUN_AZIMUTH ) ), 0 ).toVar()
+	const sunCos2 = sunCos.mul( sunCos )
+	const sunCos4 = sunCos2.mul( sunCos2 )
+	const scale = mix( size[0], size[1], dice( 0.6180339 ) ).mul( sunCos4.mul( sunCos4 ).mul( -0.55 ).add( 1 ) ).toVar()
 	// Every other cloud is the mirror of its drawing.
 	const flip = smoothstep( 0.49, 0.51, dice( 0.4142136 ) ).mul( 2 ).sub( 1 ).toVar()
 	const foot = mix( base[0], base[1], dice( 0.5698403 ) )
@@ -262,8 +269,10 @@ function cumulus( level, elevation, noiseTexture, brushTexture, isUltra ) {
 	// Where the towers stand, around the horizon: the noise is read along a circle, so it has
 	// no seam. They part around the sun.
 	const towers = texture( noiseTexture, adrift( level, drift ).mul( 0.31 ).add( vec2( 0.21, 0.63 ) ) )
+	const sunClamped = max( sunward, 0 ).toVar()
+	const sunClamped2 = sunClamped.mul( sunClamped ).toVar()
 	const top = towers.r.mul( 0.36 ).add( towers.g.mul( 0.12 ) ).sub( 0.17 )
-		.mul( pow( max( sunward, 0 ), 6 ).mul( -0.85 ).add( 1 ) )
+		.mul( sunClamped2.mul( sunClamped2 ).mul( sunClamped2 ).mul( -0.85 ).add( 1 ) )
 	// The heads of a cloud: the same texture, read along wider circles the higher it is.
 	// Folding the noise about its middle rounds every head and creases the cloud between two.
 	const heads = ( toward, rise ) => {
@@ -345,11 +354,13 @@ function sampleSky( direction, noiseTexture, brushTexture, isUltra, clouds ) {
 	if ( !isUltra ) return base.add( color( SUN_GLOW ).mul( solarCorona.add( disk ) ) )
 
 	// ULTRA HD: a delicate golden rim where the low sun kisses the crest of the far hills.
-	const horizonSun = max( dot( normalize( vec3( direction.x, skyElevation, direction.z ) ), sun ), 0 )
+	const horizonSun = max( dot( normalize( vec3( direction.x, skyElevation, direction.z ) ), sun ), 0 ).toVar()
+	const horizonSun2 = horizonSun.mul( horizonSun ).toVar()
+	const horizonSun4 = horizonSun2.mul( horizonSun2 ).toVar()
 	const rim = smoothstep( far.crest.sub( 0.004 ), far.crest, elevation )
 		.mul( far.under )
 		.mul( near.under.oneMinus() )
-		.mul( pow( horizonSun, 12 ) )
+		.mul( horizonSun4.mul( horizonSun4 ).mul( horizonSun4 ) )
 		.mul( 0.2 )
 	return base.add( color( SUN_GLOW ).mul( solarCorona.add( disk ).add( rim ) ) )
 }
@@ -470,7 +481,9 @@ export function createWater( noiseTexture, isUltra, canopy, ground ) {
 		const toEye = normalize( cameraPosition.sub( positionWorld ) )
 		const viewDir = toEye.negate()
 		const theta = max( dot( toEye, surfaceNormal ), 0 )
-		const fresnel = pow( float( 1 ).sub( theta ), 5 )
+		const oneMinusTheta = float( 1 ).sub( theta ).toVar()
+		const oneMinusTheta2 = oneMinusTheta.mul( oneMinusTheta ).toVar()
+		const fresnel = oneMinusTheta2.mul( oneMinusTheta2 ).mul( oneMinusTheta )
 			.mul( 1 - WATER_BASE_REFLECTIVITY )
 			.add( WATER_BASE_REFLECTIVITY )
 

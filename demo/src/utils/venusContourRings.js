@@ -1,49 +1,67 @@
+/** The statues of Venus & David as matching stacks of outlines, ready for `gpuPositionNode()`. */
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
-import { FrontSide, MathUtils, Ray, Vector3 } from 'three/webgpu'
-import { MeshBVH } from 'three-mesh-bvh'
+import { floor, Fn, sign, vec2, vec3 } from 'three/tsl'
+import { BufferGeometry, DataTexture, FloatType, RGBAFormat } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { sliceMesh } from '@/utils/contourSlices'
 import { centerAndScaleModel } from '@/utils/modelUtils'
 import { times } from '@/utils/points'
 
 const MODEL_SIZE = 12
+// A unit vector in one float: its octahedral map, 11 bits an axis, is an integer a float holds exactly.
+const NORMAL_STEPS = 2047
 
-const ray = new Ray()
-
-// Bake a scaled model into a single world-space BVH, so ring rays stay in world space.
-function createModelBVH( model ) {
-	const parts = []
-	model.traverse( object => {
-		if ( object.isMesh ) parts.push( object.geometry.clone().applyMatrix4( object.matrixWorld ) )
-	} )
-	return new MeshBVH( mergeGeometries( parts ), { indirect: true } )
+const packNormal = ( [x, y, z] ) => {
+	const size = Math.abs( x ) + Math.abs( y ) + Math.abs( z )
+	let [u, v] = [x / size, y / size]
+	if ( z < 0 ) [u, v] = [( 1 - Math.abs( v ) ) * ( u < 0 ? -1 : 1 ), ( 1 - Math.abs( u ) ) * ( v < 0 ? -1 : 1 )]
+	return Math.round( ( u * 0.5 + 0.5 ) * NORMAL_STEPS ) * ( NORMAL_STEPS + 1 ) + Math.round( ( v * 0.5 + 0.5 ) * NORMAL_STEPS )
 }
 
-// One closed contour at height `y`: rays shot inward from a circle keep the first surface they meet.
-function sampleRing( bvh, y, radius, sampleCount ) {
-	const hits = times( sampleCount, i => {
-		const angle = i / sampleCount * Math.PI * 2
-		ray.direction.set( -Math.cos( angle ), 0, -Math.sin( angle ) )
-		ray.origin.set( 0, y, 0 ).addScaledVector( ray.direction, -radius )
-		return bvh.raycastFirst( ray, FrontSide )?.point
-	} )
+export const unpackNormal = Fn( ( [packed] ) => {
+	const u = floor( packed.div( NORMAL_STEPS + 1 ) )
+	const map = vec2( u, packed.sub( u.mul( NORMAL_STEPS + 1 ) ) ).div( NORMAL_STEPS ).mul( 2 ).sub( 1 )
+	const normal = vec3( map, map.x.abs().add( map.y.abs() ).oneMinus() ).toVar()
+	normal.xy.subAssign( sign( normal.xy ).mul( normal.z.negate().max( 0 ) ) )
+	return normal.normalize()
+} )
 
-	// A miss repeats the previous hit, and the leading gap wraps around to the last one.
-	// A ring past the statue's ends hits nothing: it collapses beside the axis, along the last ray.
-	let point = hits.filter( Boolean ).pop() ?? new Vector3( 0, y, 0 ).addScaledVector( ray.direction, 0.1 )
-	const points = hits.map( hit => {
-		point = hit ?? point
-		return point
+// One world-space geometry per statue, with only what its slices and its body read.
+function mergeModel( model ) {
+	const parts = []
+	model.traverse( object => {
+		if ( !object.isMesh ) return
+		const { index, attributes } = object.geometry
+		const part = new BufferGeometry().setIndex( index )
+		part.setAttribute( 'position', attributes.position ).setAttribute( 'normal', attributes.normal )
+		parts.push( part.applyMatrix4( object.matrixWorld ) )
 	} )
+	return mergeGeometries( parts )
+}
 
-	return { points, alpha: hits.some( Boolean ) ? 1 : 0 }
+const centre = ( { points } ) => ['x', 'z'].map( axis => points.reduce( ( sum, point ) => sum + point[axis], 0 ) / points.length )
+
+// The outline of `candidates` closest to `outline`: where an arm or a leg that only one statue has grows from.
+const nearest = ( candidates, outline ) => {
+	const [x, z] = centre( outline )
+	const reach = candidates.map( candidate => {
+		const [cx, cz] = centre( candidate )
+		return Math.hypot( cx - x, cz - z )
+	} )
+	return candidates[reach.indexOf( Math.min( ...reach ) )]
 }
 
 /**
- * Load statues, fit them to the same size, and slice them into matching stacks of contour rings.
- * Each statue gives `ringCount` rings of `sampleCount` Vector3 `points`, with `alpha` 0 on rings that miss it.
+ * Load two statues, fit them to the same size and cut both by the same `ringCount` planes. A plane
+ * can cross a statue several times, so each ring pairs the outlines of one statue with the other's,
+ * and an outline without a pair grows out of the nearest one. Returns:
+ * - `geometries`: the statues' bodies
+ * - `strands`: per outline from the feet up, its `level` from 0 to 1 and its `alphas`, 0 on a statue without it
+ * - `maps`: per statue, one row per strand and one texel per sample: x, y, z and the packed normal
+ * - `bottom` and `top` of the stack, and its `pitch` from ring to ring
  */
 export async function sampleContourRings( names, ringCount, sampleCount ) {
 	const manager = stage3d.loadingManager()
@@ -52,16 +70,46 @@ export async function sampleContourRings( names, ringCount, sampleCount ) {
 	// Leaving Venus aborts the downloads, and the decoder stops either way.
 	const gltfs = await Promise.all( names.map( name => loader.loadAsync( `/models/${name}.glb` ) ) ).finally( () => draco.dispose() )
 
-	const models = gltfs.map( ( { scene } ) => ( { scene, ...centerAndScaleModel( scene, MODEL_SIZE ) } ) )
-	const outerRadius = Math.max( ...models.map( model => model.outerRadius ) )
-	const minY = Math.min( ...models.map( model => model.bounds.min.y ) )
-	const maxY = Math.max( ...models.map( model => model.bounds.max.y ) )
+	const bounds = gltfs.map( ( { scene } ) => centerAndScaleModel( scene, MODEL_SIZE ).bounds )
+	const bottom = Math.min( ...bounds.map( ( { min } ) => min.y ) )
+	const top = Math.max( ...bounds.map( ( { max } ) => max.y ) )
+	const pitch = ( top - bottom ) / ringCount
+	const heights = times( ringCount, ring => bottom + pitch * ( ring + 0.5 ) )
 
-	return models.map( ( { scene } ) => {
-		const bvh = createModelBVH( scene )
-		return times( ringCount, ring => {
-			const y = MathUtils.lerp( minY, maxY, ring / ( ringCount - 1 ) )
-			return sampleRing( bvh, y, outerRadius, sampleCount )
+	const geometries = gltfs.map( ( { scene } ) => mergeModel( scene ) )
+	const slices = geometries.map( ( { index, attributes } ) => sliceMesh(
+		{ index: index.array, positions: attributes.position.array, normals: attributes.normal.array },
+		heights,
+		{ samples: sampleCount },
+	) )
+
+	const strands = heights.flatMap( ( y, ring ) => {
+		const statues = slices.map( statue => statue[ring] )
+		return times( Math.max( ...statues.map( outlines => outlines.length ) ), i => {
+			const paired = statues.map( outlines => outlines[i] )
+			const own = paired.find( Boolean )
+			return {
+				y,
+				level: ( y - bottom ) / ( top - bottom ),
+				alphas: paired.map( outline => outline ? 1 : 0 ),
+				// Above the shorter statue there is nothing to grow from: its points wait on the axis.
+				outlines: paired.map( ( outline, statue ) => outline ?? ( statues[statue].length ? nearest( statues[statue], own ) : null ) ),
+			}
 		} )
 	} )
+
+	const maps = names.map( ( _, statue ) => {
+		const texels = new Float32Array( strands.length * sampleCount * 4 )
+		strands.forEach( ( { y, outlines }, row ) => {
+			for ( let i = 0; i < sampleCount; i++ ) {
+				const { x, z, normal } = outlines[statue]?.points[i] ?? { x: 0, z: 0, normal: [0, 1, 0] }
+				texels.set( [x, y, z, packNormal( normal )], ( row * sampleCount + i ) * 4 )
+			}
+		} )
+		const map = stage3d.own( new DataTexture( texels, sampleCount, strands.length, RGBAFormat, FloatType ) )
+		map.needsUpdate = true
+		return map
+	} )
+
+	return { geometries, strands, maps, bottom, top, pitch }
 }

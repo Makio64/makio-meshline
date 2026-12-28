@@ -364,10 +364,10 @@ export default {
 		this.since = performance.now()
 		this.progress = -1
 		this.kick = -1
-		this.frame = requestAnimationFrame( this.onFrame )
+		this.frame = noUI ? 0 : requestAnimationFrame( this.onFrame )
 	},
 	beforeUnmount() {
-		cancelAnimationFrame( this.frame )
+		if ( this.frame ) cancelAnimationFrame( this.frame )
 		this.narrow.removeEventListener( 'change', this.onNarrow )
 	},
 	methods: {

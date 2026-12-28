@@ -17,13 +17,17 @@ export function crustShader( map, noise, shadingMode ) {
 	// Note: Three.js flipY=true places the bottom of baguette.png at uv.y=0,
 	// so we neutralize the photo's baked bottom shadow first so it doesn't
 	// bias the slope or flip shadows when a loaf flies right-to-left.
+	const reliefFromRGB = ( rgb, y ) => {
+		const unshadow = smoothstep( 0.42, 0.04, y ).mul( 0.38 ).add( 1 )
+		const lifted = rgb.mul( unshadow )
+		const lum = dot( lifted, vec3( 0.33, 0.47, 0.20 ) )
+		const golden = clamp( lifted.r.sub( lifted.b ).mul( 1.9 ), 0, 1 )
+		return golden.mul( 0.55 ).add( lum.mul( 0.45 ) )
+	}
+
 	const sampleRelief = Fn( ( [uvPoint] ) => {
 		const clampedUV = clamp( uvPoint, vec2( 0.002 ), vec2( 0.998 ) )
-		const unshadow = smoothstep( 0.42, 0.04, clampedUV.y ).mul( 0.38 ).add( 1 )
-		const rgb = texture( map, clampedUV ).rgb.mul( unshadow )
-		const lum = dot( rgb, vec3( 0.33, 0.47, 0.20 ) )
-		const golden = clamp( rgb.r.sub( rgb.b ).mul( 1.9 ), 0, 1 )
-		return golden.mul( 0.55 ).add( lum.mul( 0.45 ) )
+		return reliefFromRGB( texture( map, clampedUV ).rgb, clampedUV.y )
 	} )
 
 	return Fn( ( [flatColor, uvCoords, , side] ) => {
@@ -33,9 +37,10 @@ export function crustShader( map, noise, shadingMode ) {
 		const B2 = vec2( T2.y.negate(), T2.x ).toVar()
 
 		// 2. Interior slash (grignes) & crumb relief (aspect-corrected for 668x97).
+		const texRaw = texture( map, uvCoords ).toVar()
 		const du = 0.0032
 		const dv = 0.022
-		const hCenter = sampleRelief( uvCoords ).toVar()
+		const hCenter = reliefFromRGB( texRaw.rgb, clamp( uvCoords.y, 0.002, 0.998 ) ).toVar()
 		const hPlusT = sampleRelief( uvCoords.add( vec2( du, 0 ) ) ).toVar()
 		const hMinusT = sampleRelief( uvCoords.sub( vec2( du, 0 ) ) ).toVar()
 		// uv.y = 0 is `side = +1` (+B2); uv.y = 1 is `side = -1` (-B2).
@@ -63,7 +68,6 @@ export function crustShader( map, noise, shadingMode ) {
 		const viewNormal = normalize( vec3( T2.mul( nT ).add( B2.mul( nB ) ), nZ ) ).toVar()
 
 		// 4. Material masks & equalize the photo's baked bottom shadow at uv.y near 0.
-		const texRaw = texture( map, uvCoords ).toVar()
 		const bakedShadowLift = smoothstep( 0.44, 0.04, uvCoords.y )
 		const albedo = flatColor.rgb.mul( mix( vec3( 1 ), vec3( 1.32, 1.38, 1.48 ), bakedShadowLift ) ).toVar()
 		const crustMask = smoothstep( 0.20, 0.40, texRaw.r.sub( texRaw.b.mul( 0.85 ) ) ).toVar()
@@ -106,7 +110,8 @@ export function crustShader( map, noise, shadingMode ) {
 		// 3D Fresnel rim on the sunlit upper edge + solar backlight when passing in front of the sun.
 		const V = normalize( cameraPosition.sub( vWorldPos ) )
 		const fresnel = pow( clamp( viewNormal.z, 0, 1 ).oneMinus(), 2.6 )
-		const sunBacklight = pow( max( dot( V.negate(), SUN_DIRECTION ), 0 ), 3 ).mul( 0.5 )
+		const backDot = max( dot( V.negate(), SUN_DIRECTION ), 0 )
+		const sunBacklight = backDot.mul( backDot ).mul( backDot ).mul( 0.5 )
 		const rimStrength = fresnel.mul( smoothstep( 0.0, 0.7, NdotL ).mul( 0.30 ).add( sunBacklight ) )
 		litRGB.addAssign( vec3( 1.0, 0.85, 0.54 ).mul( rimStrength ).mul( crustMask.mul( 0.55 ).add( 0.45 ) ) )
 

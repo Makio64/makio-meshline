@@ -2,6 +2,7 @@ import { float, Fn, instanceIndex, uint, uniform, vec4 } from 'three/tsl'
 import { Color, Mesh, NoColorSpace, NoToneMapping, RenderTarget, RGBAFormat, Scene, UnsignedByteType, Vector2 } from 'three/webgpu'
 
 import MeshLineNodeMaterial from './MeshLineNodeMaterial.js'
+import { getDirectSnapStorage } from './positions/storagePositions.js'
 
 const _size = new Vector2()
 const _savedClearColor = new Color()
@@ -147,6 +148,8 @@ export default class MeshLinePicker {
 		this._target.texture.colorSpace = NoColorSpace
 		this._target.texture.generateMipmaps = false
 		this._bytesPerRow = Math.max( 256, Math.ceil( initialTargetSize * 4 / 256 ) * 256 )
+		this._savedView = { enabled: true, fullWidth: 1, fullHeight: 1, offsetX: 0, offsetY: 0, width: 1, height: 1 }
+		this._glReadState = null
 		this._picking = false
 		this._disposed = false
 	}
@@ -205,13 +208,20 @@ export default class MeshLinePicker {
 		if ( line.count > 0 ) proxy.count = line.count
 		this._pickScene.add( proxy )
 
+		const positionNode = options.gpuPositionNode ?? null
+		const snap = getDirectSnapStorage( positionNode )
 		const entry = {
 			line,
 			proxy,
 			material,
 			instanced: options.instanceCount > 0,
 			join: line.material?.options?.join,
-			positionNode: options.gpuPositionNode ?? null,
+			positionNode,
+			widthNode: snap?.widthNode ?? null,
+			widthInW: !!snap?.widthInW,
+			progressInW: !!snap?.progressInW,
+			needsWidth: !!options.needsWidth,
+			widthFn: options.widthFn ?? null,
 		}
 		this._registry.set( slot, entry )
 		this._lineToSlot.set( line, slot )
@@ -256,7 +266,8 @@ export default class MeshLinePicker {
 
 			this._syncProxies()
 
-			const savedView = this.camera.view ? { ...this.camera.view } : null
+			const hasSavedView = !!this.camera.view
+			if ( hasSavedView ) Object.assign( this._savedView, this.camera.view )
 			const savedAspect = this.camera.aspect
 			const savedTarget = this.renderer.getRenderTarget()
 			const savedActiveMipLevel = this.renderer.getActiveMipmapLevel?.() ?? 0
@@ -286,13 +297,12 @@ export default class MeshLinePicker {
 			this.renderer.setClearColor( _savedClearColor, savedClearAlpha )
 			this.renderer.toneMapping = savedToneMapping
 			this.renderer.outputColorSpace = savedOutputColorSpace
-			this.camera.view = savedView
+			this.camera.view = hasSavedView ? Object.assign( this.camera.view ?? {}, this._savedView ) : null
 			this.camera.aspect = savedAspect
 			this.camera.updateProjectionMatrix()
 
-			const data = await this.renderer.readRenderTargetPixelsAsync(
-				this._target, 0, 0, ts, ts, 0
-			)
+			const data = await this._readPixelsAsync( ts )
+			if ( !data ) return null
 			const buffer = data instanceof Uint8Array ? data : new Uint8Array( data )
 			const packedStride = ts * 4
 			const stride = buffer.length === packedStride * ts ? packedStride : this._bytesPerRow
@@ -326,13 +336,34 @@ export default class MeshLinePicker {
 	}
 
 	_syncProxyMaterial( entry ) {
-		// A line that moved to or from a storage buffer draws through another
-		// position node, and its proxy has to follow.
+		// A line that moved to or from a storage buffer, or switched its stored
+		// progress/width layout, draws through another graph and its proxy follows.
 		const built = entry.line._effectiveOptions?.()
-		if ( built && ( built.gpuPositionNode ?? null ) !== entry.positionNode ) {
-			entry.positionNode = built.gpuPositionNode ?? null
-			entry.instanced = built.instanceCount > 0
-			entry.material.buildLine( { ...built, needsVertexColor: false } )
+		if ( built ) {
+			const positionNode = built.gpuPositionNode ?? null
+			const snap = getDirectSnapStorage( positionNode )
+			const widthNode = snap?.widthNode ?? null
+			const widthInW = !!snap?.widthInW
+			const progressInW = !!snap?.progressInW
+			const needsWidth = !!built.needsWidth
+			const widthFn = built.widthFn ?? null
+			if (
+				positionNode !== entry.positionNode ||
+				widthNode !== entry.widthNode ||
+				widthInW !== entry.widthInW ||
+				progressInW !== entry.progressInW ||
+				needsWidth !== entry.needsWidth ||
+				widthFn !== entry.widthFn
+			) {
+				entry.positionNode = positionNode
+				entry.widthNode = widthNode
+				entry.widthInW = widthInW
+				entry.progressInW = progressInW
+				entry.needsWidth = needsWidth
+				entry.widthFn = widthFn
+				entry.instanced = built.instanceCount > 0
+				entry.material.buildLine( { ...built, needsVertexColor: false } )
+			}
 		}
 		const src = entry.line.material
 		entry.material.lineWidth.value = src.lineWidth.value * this.hitRadius
@@ -432,6 +463,77 @@ export default class MeshLinePicker {
 		return offsets
 	}
 
+	_readPixelsAsync( ts ) {
+		const backend = this.renderer?.backend
+		const gl = backend?.isWebGLBackend === true ? backend.gl : null
+		const texture = this._target.textures?.[ 0 ]
+		if ( gl && backend.state && typeof backend.get === 'function' && typeof gl.fenceSync === 'function' && texture ) {
+			const texData = backend.get( texture )
+			if ( texData?.textureGPU && texData.glFormat === gl.RGBA && texData.glType === gl.UNSIGNED_BYTE ) {
+				const byteLength = ts * ts * 4
+				let state = this._glReadState
+				if ( !state || state.gl !== gl ) {
+					if ( state ) {
+						state.gl.deleteFramebuffer( state.fb )
+						state.gl.deleteBuffer( state.pbo )
+					}
+					state = {
+						gl,
+						fb: gl.createFramebuffer(),
+						pbo: gl.createBuffer(),
+						byteLength: 0,
+						buffer: null,
+						attachedTextureGPU: null,
+					}
+					this._glReadState = state
+				}
+				backend.state.bindFramebuffer( gl.READ_FRAMEBUFFER, state.fb )
+				if ( state.attachedTextureGPU !== texData.textureGPU ) {
+					gl.framebufferTexture2D( gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texData.textureGPU, 0 )
+					state.attachedTextureGPU = texData.textureGPU
+				}
+				backend.state.pixelStorei( gl.PACK_ALIGNMENT, 1 )
+				gl.bindBuffer( gl.PIXEL_PACK_BUFFER, state.pbo )
+				if ( state.byteLength !== byteLength ) {
+					gl.bufferData( gl.PIXEL_PACK_BUFFER, byteLength, gl.STREAM_READ )
+					state.byteLength = byteLength
+					state.buffer = new Uint8Array( byteLength )
+				}
+				gl.readPixels( 0, 0, ts, ts, gl.RGBA, gl.UNSIGNED_BYTE, 0 )
+				gl.bindBuffer( gl.PIXEL_PACK_BUFFER, null )
+				backend.state.bindFramebuffer( gl.READ_FRAMEBUFFER, null )
+
+				const sync = gl.fenceSync( gl.SYNC_GPU_COMMANDS_COMPLETE, 0 )
+				gl.flush()
+				return new Promise( ( resolve, reject ) => {
+					const poll = () => {
+						if ( this._disposed ) {
+							gl.deleteSync( sync )
+							resolve( null )
+							return
+						}
+						const res = gl.clientWaitSync( sync, 0, 0 )
+						if ( res === gl.TIMEOUT_EXPIRED ) {
+							setTimeout( poll, 1 )
+							return
+						}
+						gl.deleteSync( sync )
+						if ( res === gl.WAIT_FAILED ) {
+							reject( new Error( 'MeshLinePicker: WebGL2 fence wait failed' ) )
+							return
+						}
+						gl.bindBuffer( gl.PIXEL_PACK_BUFFER, state.pbo )
+						gl.getBufferSubData( gl.PIXEL_PACK_BUFFER, 0, state.buffer )
+						gl.bindBuffer( gl.PIXEL_PACK_BUFFER, null )
+						resolve( state.buffer )
+					}
+					setTimeout( poll, 0 )
+				} )
+			}
+		}
+		return this.renderer.readRenderTargetPixelsAsync( this._target, 0, 0, ts, ts, 0 )
+	}
+
 	/**
 	 * Dispose the render target, picking materials, and registry.
 	 */
@@ -443,6 +545,11 @@ export default class MeshLinePicker {
 		}
 		this._registry.clear()
 		this._lineToSlot.clear()
+		if ( this._glReadState ) {
+			this._glReadState.gl.deleteFramebuffer( this._glReadState.fb )
+			this._glReadState.gl.deleteBuffer( this._glReadState.pbo )
+			this._glReadState = null
+		}
 		this._target.dispose()
 		this._disposed = true
 	}

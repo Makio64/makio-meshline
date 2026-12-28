@@ -209,7 +209,7 @@ export default class HeistExample {
 
 	updatePicking( dt ) {
 		// Orbit inertia and zoom easing keep the camera moving under a still pointer.
-		if ( _lastCameraPosition.distanceTo( stage3d.camera.position ) > 0.0001 ) this._pickDirty = true
+		if ( _lastCameraPosition.distanceToSquared( stage3d.camera.position ) > 1e-8 ) this._pickDirty = true
 		_lastCameraPosition.copy( stage3d.camera.position )
 
 		this._pickElapsed += dt

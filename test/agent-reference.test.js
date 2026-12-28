@@ -83,8 +83,9 @@ const MODULES = {
 // Blocks that need a browser or an initialized renderer are only parsed.
 const NEEDS_BROWSER = /\brenderer\b|TextureLoader|document\.|window\./
 
-test( 'the docs site serves the reference the package ships', async () => {
+test( 'the docs and demo sites serve the reference the package ships', async () => {
 	assert.equal( await read( 'docs/public/llms-full.txt' ), reference, 'run: cp src/llms-full.txt docs/public/llms-full.txt' )
+	assert.equal( await read( 'demo/public/llms-full.txt' ), reference, 'run: cp src/llms-full.txt demo/public/llms-full.txt' )
 	const manifest = JSON.parse( await read( 'src/package.json' ) )
 	assert.ok( manifest.files.includes( 'llms-full.txt' ), 'src/package.json must publish llms-full.txt' )
 	assert.match( await read( 'src/README.md' ), /llms-full\.txt/, 'the package README must point agents at llms-full.txt' )

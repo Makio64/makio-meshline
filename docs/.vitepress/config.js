@@ -38,7 +38,7 @@ export const PAGE_DESCRIPTIONS = {
   'examples/compute-curves.md': 'Simulate 36,000 strands of fur on the GPU with MeshLineCompute: rest curves from homes(), pinned roots, a custom force hook, and per-strand shading.',
   'examples/fur-dance.md': 'Fur on a dancing skeleton with MeshLineCompute: 32,000 strands whose rest pose a compute pass moves with the bones each frame, so the roots ride the dance.',
   'examples/vertex-colors.md': 'Color each point in a Makio MeshLine with per-vertex RGB values for gradients, data-driven color ramps, and stylized trails.',
-  'examples/shadow.md': 'See how Makio MeshLine lines cast shadows in Three.js, including dashed shadow behavior, spotlights, and custom shadow appearance.',
+  'examples/shadow.md': 'See how Makio MeshLine lines cast shadows in Three.js, including dashed shadow behavior, colored lights, and custom shadow appearance.',
   'examples/road.md': 'Explore an adaptive 3D road planner with authored XYZ controls, elevation, per-point banking, strict tessellation budgets, transport frames, and distance UVs.',
   'examples/bamboo.md': 'Build a procedural bamboo grove with Makio MeshLine instancing, custom TSL transforms, and shadow-casting line templates.',
   'examples/ricefield.md': 'Use Makio MeshLine instancing to render thousands of stylized grass or rice blades with small line templates and per-instance transforms.',

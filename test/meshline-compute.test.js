@@ -179,7 +179,7 @@ test( 'step fails open without WebGPU compute and dispatches through a CPU stub'
 	const dispatched = []
 	const renderer = { compute: node => dispatched.push( node ) }
 	assert.equal( line.step( renderer, 10 ), true )
-	assert.deepEqual( dispatched, [line._computeNode, line._distanceComputeNode] )
+	assert.deepEqual( dispatched, [[line._computeNode, line._distanceComputeNode]] )
 	assert.equal( line._uDelta.value, 1 / 15 )
 	assert.equal( line._time, 1 / 15 )
 	line.dispose()
@@ -422,4 +422,95 @@ test( 'forceFn skips built-in flow/mouse force when force is unused, fragment ho
 
 	customFn.dispose()
 	customPlain.dispose()
+} )
+
+test( '_restLengthBuffer precomputes rest lengths, omits baseBuffer from constraint shader when !collideFn, and releases on dispose', () => {
+	const renderer = createRenderer( false )
+	const shaderOf = node => {
+		const builder = renderer.backend.createNodeBuilder( null, renderer )
+		builder.compute = node
+		return builder.build().computeShader
+	}
+
+	const homes = new Float32Array( HOMES )
+	const line = new MeshLineCompute( { pointsPerCurve: 3, bounds: 7, homes } ).build()
+	assert.equal( line._restLengthBuffer.isStorageBufferAttribute, true )
+	assert.equal( line._restLengthBuffer.count, 6 )
+	assert.equal( line._restLengthBuffer.itemSize, 1 )
+	assert.deepEqual( Array.from( line._restLengthBuffer.array ), [0, 1, 2, 0, 2, 1] )
+
+	// Without collideFn, the distance constraint reads precomputed rest lengths with 0 `length(` calls.
+	const defaultConstraint = shaderOf( line._distanceComputeNode )
+	assert.equal( ( defaultConstraint.match( /\blength\s*\(/g ) || [] ).length, 0 )
+	assert.equal( ( defaultConstraint.match( /var<storage,\s*read>/g ) || [] ).length, 1 )
+
+	// Updating homes with keepState=true updates _restLengthBuffer too.
+	const stretched = new Float32Array( HOMES ).map( value => value * 2 )
+	const restVersion = line._restLengthBuffer.version
+	line.homes( stretched )
+	assert.equal( line._restLengthBuffer.version, restVersion + 1 )
+	assert.deepEqual( Array.from( line._restLengthBuffer.array ), [0, 2, 4, 0, 4, 2] )
+
+	// reset() refreshes _restLengthBuffer alongside the other storage buffers.
+	line._restLengthBuffer.array.fill( NaN )
+	line.reset()
+	assert.deepEqual( Array.from( line._restLengthBuffer.array ), [0, 2, 4, 0, 4, 2] )
+
+	line.dispose()
+	assert.equal( line._restLengthBuffer, null )
+} )
+
+test( '_prepareStepNodes validates WebGPU backend, updates uniforms, and returns compute nodes for batching', () => {
+	const line = new MeshLineCompute( { curveCount: 2, pointsPerCurve: 3, flowSpeed: 2 } )
+
+	const nonWebGLWarnings = captureWarnings( () => {
+		assert.equal( line._prepareStepNodes( null ), null )
+		assert.equal( line._prepareStepNodes( {} ), null )
+		assert.equal( line._prepareStepNodes( { backend: { isWebGPUBackend: false }, compute() {} } ), null )
+	} )
+	assert.equal( nonWebGLWarnings.length, 1 )
+	assert.match( nonWebGLWarnings[0], /WebGPURenderer\.compute\(\) is required/ )
+	assert.equal( line._time, 0 )
+
+	const webgpuRenderer = { backend: { isWebGPUBackend: true }, compute() {} }
+	const nodes = line._prepareStepNodes( webgpuRenderer, 1 / 30 )
+	assert.deepEqual( nodes, [line._computeNode, line._distanceComputeNode] )
+	assert.equal( line._storageRenderer, webgpuRenderer )
+	assert.equal( line._uDelta.value, 1 / 30 )
+	assert.equal( line._time, 1 / 30 )
+	assert.equal( line._uTime.value, 1 / 30 )
+	assert.equal( line._uFlowTime.value, ( 1 / 30 ) * 2 )
+	assert.equal( line._uInverseDelta.value, 30 )
+
+	line.dispose()
+} )
+
+test( 'plain JS forceFn skips loading seed storage when neither force nor seed is read', () => {
+	const renderer = createRenderer( false )
+	const shaderOf = node => {
+		const builder = renderer.backend.createNodeBuilder( null, renderer )
+		builder.compute = node
+		return builder.build().computeShader
+	}
+
+	// Plain forceFn reading neither force (param 0) nor seed (param 5) binds only baseBuffer (1 read-only storage).
+	const noSeed = new MeshLineCompute( {
+		curveCount: 2,
+		pointsPerCurve: 4,
+		forceFn: ( _force, position, _velocity, home ) => home.sub( position ).mul( 10 ),
+	} ).build()
+	const noSeedShader = shaderOf( noSeed._computeNode )
+	assert.equal( ( noSeedShader.match( /var<storage,\s*read>/g ) || [] ).length, 1 )
+
+	// Plain forceFn reading seed (param 5) binds both baseBuffer and seedBuffer (2 read-only storages).
+	const withSeed = new MeshLineCompute( {
+		curveCount: 2,
+		pointsPerCurve: 4,
+		forceFn: ( _force, position, _velocity, home, _progress, seed ) => home.sub( position ).mul( seed.x.add( 1 ) ),
+	} ).build()
+	const withSeedShader = shaderOf( withSeed._computeNode )
+	assert.equal( ( withSeedShader.match( /var<storage,\s*read>/g ) || [] ).length, 2 )
+
+	noSeed.dispose()
+	withSeed.dispose()
 } )

@@ -9,21 +9,23 @@
  * utils/willowPhysics.js, the mouse in utils/willowPointer.js, the lake in utils/willowScenery.js,
  * the tree's shade in utils/willowShade.js, the rays of light in utils/willowPipeline.js.
  */
-import { MeshLine } from 'makio-meshline'
-import { asin, attribute, cameraViewMatrix, clamp, color, cos, cross, dot, float, floor, Fn, hash, instanceIndex, length, max, min, mix, mx_noise_float, mx_worley_noise_float, normalize, sin, smoothstep, sqrt, time, varying, varyingProperty, vec2, vec3, vec4 } from 'three/tsl'
-import { MathUtils } from 'three/webgpu'
+import { MeshLine, storagePositions } from 'makio-meshline'
+import { asin, attribute, cameraViewMatrix, clamp, color, cos, cross, dot, float, floor, Fn, hash, instanceIndex, length, max, min, mix, normalize, sin, smoothstep, sqrt, storage, texture, time, uint, varying, varyingProperty, vec2, vec3, vec4 } from 'three/tsl'
+import { DataTexture, LinearFilter, LinearMipmapLinearFilter, MathUtils, RepeatWrapping, StorageBufferAttribute } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { isMobile } from '@/makio/utils/detect'
 import { createDemoControls } from '@/utils/demoControls'
 import { createDemoHint } from '@/utils/demoHint'
 import { createRopeSolver, createRopeStepper, createRopeUniforms, gustAt, POINTS_PER_ROPE, seedRopes, WIND } from '@/utils/willowPhysics'
 import { createWillowPipeline } from '@/utils/willowPipeline'
 import { coarsePointer, WindPointer } from '@/utils/willowPointer'
-import { createLake, hazed, intoSun, SUN } from '@/utils/willowScenery'
+import { createLake, hazed, intoSun, SUN, VIEW_ONLY } from '@/utils/willowScenery'
 import { castsShade, createShade } from '@/utils/willowShade'
 import { growWillow, SPRIG_COUNT, WITHE_COUNT } from '@/utils/willowTree'
 
 const LEAVES_PER_WITHE = 22
+const leafSegmentCount = () => isMobile ? ( stage3d.isWebGPU ? 3 : 2 ) : 4
 const LEAF_LENGTH = 0.44
 const LEAF_WIDTH = 0.085
 // Leaves start where the withe leaves its limb, in rope points.
@@ -119,34 +121,31 @@ const leafFrame = ( pointAt, sim ) => {
 	const outward = sideways.mul( cos( spin ) ).add( cross( stem, sideways ).mul( sin( spin ) ) )
 	// The first leaves of a withe stand up and out over the limb it hangs from; the rest point down the stem.
 	const hanging = smoothstep( 0, 0.22, along )
-	const axis = normalize( stem.mul( mix( -0.5, 0.85, hanging ) ).add( outward.mul( mix( 0.9, 0.55, hanging ) ) ) )
+	const axis = normalize( stem.mul( mix( -0.5, 0.85, hanging ) ).add( outward.mul( mix( 0.9, 0.55, hanging ) ) ) ).toVar()
 	// Leaves shrink toward the tip of the withe.
-	const size = chance( 4 ).mul( 0.5 ).add( 0.75 ).mul( mix( 1.05, 0.7, along ) )
+	const size = chance( 4 ).mul( 0.5 ).add( 0.75 ).mul( mix( 1.05, 0.7, along ) ).toVar()
 	return { base, axis, size, along, flutter, rope }
 }
 
-const leafPosition = ( pointAt, sim ) => Fn( ( [progress] ) => {
-	const { base, axis, size } = leafFrame( pointAt, sim )
+const leafPosition = ( { base, axis, size } ) => progress => {
 	const reach = progress.mul( size ).mul( LEAF_LENGTH )
 	// A willow leaf droops from its stalk.
 	return base.add( axis.mul( reach ) ).sub( vec3( 0, progress.mul( reach ).mul( 0.3 ), 0 ) )
-} )
+}
 
 // Pointed at both ends, and narrower as the leaf turns its edge to us in a gust.
-const leafWidth = ( pointAt, sim ) => Fn( ( [width, progress] ) => {
-	const { size, flutter } = leafFrame( pointAt, sim )
+const leafWidth = ( { size, flutter } ) => ( width, progress ) => {
 	const blade = max( sin( clamp( progress, 0, 1 ).mul( Math.PI ) ), 0 ).pow( 0.8 )
 	return width.mul( blade ).mul( size ).mul( flutter.abs().mul( 1.4 ).oneMinus() ).mul( LEAF_WIDTH )
-} )
+}
 
 // Deep olive inside the canopy, fresh green where the light reaches, gold where the sun shines through.
-const leafColor = ( pointAt, sim ) => Fn( ( [, progress] ) => {
-	const { base, along, rope } = leafFrame( pointAt, sim )
+const leafColor = ( { base, along, rope } ) => ( _color, progress ) => {
 	// Each withe is a little lighter or darker than the next, and so is each leaf; tips are the yellowest.
 	const shade = hash( rope.add( 9000000 ) ).mul( 0.45 ).add( 0.55 ).mul( chance( 5 ).mul( 0.35 ).add( 0.65 ) )
 	const green = foliage( base, shade, along.mul( 0.6 ).add( chance( 6 ).mul( 0.4 ) ) )
 	return vec4( hazed( green.mul( progress.mul( 0.4 ).add( 0.75 ) ), base ), 1 )
-} )
+}
 
 //---------------------------------------------------------- SPRIGS
 
@@ -156,27 +155,24 @@ const sprigFrame = sim => {
 	const gust = gustAt( sprig.xyz, sim.time ).mul( sim.wind ).toVar()
 	const flutter = sin( time.mul( chance( 2 ).mul( 4 ).add( 3 ) ).add( chance( 3 ).mul( 40 ) ) ).mul( gust.mul( 0.45 ).add( 0.08 ) ).toVar()
 	const lean = sprig.w.add( flutter )
-	const axis = normalize( vec3( cos( lean ), chance( 4 ).mul( 0.9 ).add( 0.25 ), sin( lean ) ).add( vec3( WIND ).mul( gust.mul( 0.5 ) ) ) )
-	return { base: sprig.xyz, axis, size: chance( 5 ).mul( 0.5 ).add( 0.8 ), flutter }
+	const axis = normalize( vec3( cos( lean ), chance( 4 ).mul( 0.9 ).add( 0.25 ), sin( lean ) ).add( vec3( WIND ).mul( gust.mul( 0.5 ) ) ) ).toVar()
+	return { base: sprig.xyz.toVar(), axis, size: chance( 5 ).mul( 0.5 ).add( 0.8 ).toVar(), flutter }
 }
 
-const sprigPosition = sim => Fn( ( [progress] ) => {
-	const { base, axis, size } = sprigFrame( sim )
+const sprigPosition = ( { base, axis, size } ) => progress => {
 	const reach = progress.mul( size ).mul( LEAF_LENGTH )
 	return base.add( axis.mul( reach ) ).sub( vec3( 0, progress.mul( reach ).mul( 0.45 ), 0 ) )
-} )
+}
 
-const sprigWidth = sim => Fn( ( [width, progress] ) => {
-	const { size, flutter } = sprigFrame( sim )
+const sprigWidth = ( { size, flutter } ) => ( width, progress ) => {
 	const blade = max( sin( clamp( progress, 0, 1 ).mul( Math.PI ) ), 0 ).pow( 0.8 )
 	return width.mul( blade ).mul( size ).mul( flutter.abs().mul( 1.4 ).oneMinus() ).mul( LEAF_WIDTH )
-} )
+}
 
-const sprigColor = sim => Fn( ( [, progress] ) => {
-	const { base } = sprigFrame( sim )
+const sprigColor = ( { base } ) => ( _color, progress ) => {
 	const green = foliage( base, chance( 6 ).mul( 0.45 ).add( 0.55 ), chance( 7 ).mul( 0.5 ) )
 	return vec4( hazed( green.mul( progress.mul( 0.4 ).add( 0.75 ) ), base ), 1 )
-} )
+}
 
 //---------------------------------------------------------- LIMBS
 
@@ -193,38 +189,117 @@ const keepLimbFrame = Fn( ( [normal, direction] ) => {
 // Ridges of bark this wide, in world units, run along the limb in pieces this long.
 const BARK_RIDGE = 0.085
 const BARK_RUN = 0.55
+const BARK_TILE_X = 12
+const BARK_TILE_Y = 12
+const BARK_TEX_SIZE = 256
 
-// How deep the bark is furrowed at a spot: cracks between ridges that wander along the limb,
-// merging and splitting, with a few breaks across them.
-const furrowAt = grain => {
-	const wander = mx_noise_float( grain.mul( vec2( 0.3, 0.55 ) ) ).mul( 1.5 ).add( mx_noise_float( grain.mul( vec2( 1.3, 1.1 ) ).add( 3.7 ) ).mul( 0.35 ) )
-	const crack = smoothstep( 0.8, 0.98, sin( grain.x.add( wander ).mul( Math.PI ) ).abs() )
-	// A finer set of cracks runs between the deep ones, and breaks cut across both.
-	const hairline = smoothstep( 0.9, 1, sin( grain.x.mul( 2.3 ).add( wander.mul( 1.7 ) ).mul( Math.PI ) ).abs() ).mul( 0.45 )
-	const split = smoothstep( 0.55, 0.8, mx_worley_noise_float( grain.mul( vec2( 0.45, 0.9 ) ) ) ).mul( 0.6 )
-	return max( max( crack, hairline ), split )
+const clamp01 = value => value < 0 ? 0 : value > 1 ? 1 : value
+
+function hash2i( x, y, seed ) {
+	let h = Math.imul( x, 374761393 ) ^ Math.imul( y, 668265263 ) ^ Math.imul( seed, 1274126177 )
+	h = Math.imul( h ^ ( h >>> 13 ), 1274126177 )
+	return ( ( h ^ ( h >>> 16 ) ) >>> 0 ) / 4294967296
+}
+
+// Periodic 2D gradient noise in roughly [-1, 1], matching mx_noise_float over a [px, py] tile.
+function periodicPerlin( gx, gy, px, py, seed ) {
+	const sx = ( ( gx * px / BARK_TILE_X ) % px + px ) % px
+	const sy = ( ( gy * py / BARK_TILE_Y ) % py + py ) % py
+	const ix = Math.floor( sx )
+	const iy = Math.floor( sy )
+	const fx = sx - ix
+	const fy = sy - iy
+	const ux = fx * fx * fx * ( fx * ( fx * 6 - 15 ) + 10 )
+	const uy = fy * fy * fy * ( fy * ( fy * 6 - 15 ) + 10 )
+	const grad = ( cx, cy, dx, dy ) => {
+		const angle = hash2i( ( cx % px + px ) % px, ( cy % py + py ) % py, seed ) * Math.PI * 2
+		return ( Math.cos( angle ) * dx + Math.sin( angle ) * dy ) * 1.414
+	}
+	const n00 = grad( ix, iy, fx, fy )
+	const n10 = grad( ix + 1, iy, fx - 1, fy )
+	const n01 = grad( ix, iy + 1, fx, fy - 1 )
+	const n11 = grad( ix + 1, iy + 1, fx - 1, fy - 1 )
+	const nx0 = n00 + ( n10 - n00 ) * ux
+	const nx1 = n01 + ( n11 - n01 ) * ux
+	return nx0 + ( nx1 - nx0 ) * uy
+}
+
+// Periodic 2D Worley distance over [px, py] cells, matching mx_worley_noise_float.
+function periodicWorley( gx, gy, px, py, seed ) {
+	const sx = ( ( gx * px / BARK_TILE_X ) % px + px ) % px
+	const sy = ( ( gy * py / BARK_TILE_Y ) % py + py ) % py
+	const ix = Math.floor( sx )
+	const iy = Math.floor( sy )
+	let minDistSq = 9
+	for ( let oy = -1; oy <= 1; oy++ ) {
+		const cy = ( ( iy + oy ) % py + py ) % py
+		for ( let ox = -1; ox <= 1; ox++ ) {
+			const cx = ( ( ix + ox ) % px + px ) % px
+			const jx = ix + ox + hash2i( cx, cy, seed ) - sx
+			const jy = iy + oy + hash2i( cx, cy, seed + 17 ) - sy
+			const dSq = jx * jx + jy * jy
+			if ( dSq < minDistSq ) minDistSq = dSq
+		}
+	}
+	return Math.sqrt( minDistSq )
+}
+
+function furrowCpu( gx, gy ) {
+	const wander = periodicPerlin( gx, gy, 4, 7, 11 ) * 1.5 + periodicPerlin( gx + 3.7, gy + 3.7, 16, 13, 23 ) * 0.35
+	const crack = MathUtils.smoothstep( Math.abs( Math.sin( ( gx + wander ) * Math.PI ) ), 0.8, 0.98 )
+	const hairline = MathUtils.smoothstep( Math.abs( Math.sin( ( gx * ( 14 / 6 ) + wander * 1.7 ) * Math.PI ) ), 0.9, 1 ) * 0.45
+	const split = MathUtils.smoothstep( periodicWorley( gx, gy, 5, 11, 37 ), 0.55, 0.8 ) * 0.6
+	return Math.max( crack, hairline, split )
+}
+
+// Bake procedural bark furrow, height step, wood fibres and moss into one tileable RGBA texture.
+function createBarkTexture() {
+	const size = BARK_TEX_SIZE
+	const data = new Uint8Array( size * size * 4 )
+	for ( let y = 0; y < size; y++ ) {
+		const gy = y / size * BARK_TILE_Y
+		for ( let x = 0; x < size; x++ ) {
+			const gx = x / size * BARK_TILE_X
+			const furrow = furrowCpu( gx, gy )
+			const step = furrowCpu( gx + 0.2, gy ) - furrow
+			const fibres = periodicPerlin( gx, gy, 60, 4, 53 ) * 0.5 + 0.5
+			const ridge = fibres * 0.6 + periodicPerlin( gx, gy, 10, 10, 71 ) * 0.2 + 0.2
+			const moss = MathUtils.smoothstep( periodicPerlin( gx + 7.3, gy + 7.3, 3, 5, 89 ), 0.05, 0.5 )
+			const i = ( y * size + x ) * 4
+			data[i] = clamp01( furrow ) * 255
+			data[i + 1] = clamp01( step * 0.5 + 0.5 ) * 255
+			data[i + 2] = clamp01( ridge ) * 255
+			data[i + 3] = clamp01( moss ) * 255
+		}
+	}
+	const map = stage3d.own( new DataTexture( data, size, size ) )
+	map.wrapS = map.wrapT = RepeatWrapping
+	map.magFilter = LinearFilter
+	map.minFilter = LinearMipmapLinearFilter
+	map.generateMipmaps = true
+	map.needsUpdate = true
+	return map
 }
 
 // Old willow bark: grey-brown ridges, dark furrows, moss where the limb faces the sky, lit by
 // the low sun from one side and by the sky from above.
-const bark = Fn( ( [, , , side] ) => {
+const bark = barkMap => Fn( ( [, , , side] ) => {
 	// Per vertex: how far along the limb, in world units, and how thick the limb is there.
 	const limb = varying( attribute( 'limb', 'vec2' ) )
 	const across = clamp( side, -1, 1 ).toVar()
 	// The stroke's width is the half of the limb we can see: unrolled, it gives a place on the bark.
-	const grain = vec2( asin( across ).mul( limb.y ).div( BARK_RIDGE ), limb.x.div( BARK_RUN ) ).toVar()
-	const furrow = furrowAt( grain ).toVar()
+	const grain = vec2( asin( across ).mul( limb.y ).div( BARK_RIDGE ), limb.x.div( BARK_RUN ) )
+	const barkSample = texture( barkMap, grain.div( vec2( BARK_TILE_X, BARK_TILE_Y ) ) ).toVar()
+	const furrow = barkSample.r.toVar()
 	// The ridges stand proud of the furrows: where the bark steps down, its surface tilts.
-	const step = furrowAt( grain.add( vec2( 0.2, 0 ) ) ).sub( furrow ).mul( 0.7 )
+	const step = barkSample.g.sub( 0.5 ).mul( 1.4 )
 
 	const outward = normalize( vec3( limbAcross.mul( across.add( step ) ), sqrt( max( across.mul( across ).oneMinus(), 0 ) ).add( 0.05 ) ) ).toVar()
 	const sun = max( dot( outward, normalize( cameraViewMatrix.mul( vec4( SUN, 0 ) ).xyz ) ), 0 )
 	const sky = dot( outward, cameraViewMatrix.mul( vec4( 0, 1, 0, 0 ) ).xyz ).mul( 0.5 ).add( 0.5 ).toVar()
 
-	// Fibres run along the ridges: streaks of lighter and darker wood.
-	const fibres = mx_noise_float( grain.mul( vec2( 5, 0.35 ) ) ).mul( 0.5 ).add( 0.5 )
-	const ridge = mix( color( 0x57483a ), color( 0xa39078 ), fibres.mul( 0.6 ).add( mx_noise_float( grain.mul( 0.8 ) ).mul( 0.2 ).add( 0.2 ) ) )
-	const moss = smoothstep( 0.05, 0.5, mx_noise_float( grain.mul( vec2( 0.25, 0.4 ) ).add( 7.3 ) ) ).mul( sky.mul( sky ) ).mul( furrow.mul( 0.7 ).oneMinus() )
+	const ridge = mix( color( 0x57483a ), color( 0xa39078 ), barkSample.b )
+	const moss = barkSample.a.mul( sky.mul( sky ) ).mul( furrow.mul( 0.7 ).oneMinus() )
 	const wood = mix( mix( ridge, color( 0x150e08 ), furrow ), color( 0x62742e ), moss.mul( 0.55 ) )
 	// The sky lights the bark from above, the low sun rakes it from one side.
 	const light = color( 0xdfe4ee ).mul( sky.mul( 0.75 ).add( 0.4 ) ).add( color( 0xffc98d ).mul( sun.mul( 2.4 ) ) )
@@ -271,9 +346,16 @@ export default class WillowExample {
 		], { accent: '#d9e07a', label: 'Willow controls' } )
 
 		this.pointer = new WindPointer( this.sim, control, () => this.hint.hide() )
-		this.advance = createRopeStepper( this.sim, this.pointer, this.solve )
+		this.advance = createRopeStepper( this.sim, this.pointer, isLast => {
+			if ( isLast && this.leafPasses ) stage3d.renderer.compute( this.leafPasses )
+			else this.solve()
+		} )
 		// A few seconds of wind before the first frame, so the withes already lean into it.
 		for ( let frame = 0; frame < 240; frame++ ) this.advance( 1 / 60 )
+		if ( this.leafCompute ) {
+			stage3d.renderer.compute( this.leafCompute )
+			this.leafPasses = [...this.ropePasses, this.leafCompute]
+		}
 	}
 
 	// Trunk, boughs and twigs: one batch of lines, each tapering from its foot to its tip.
@@ -287,7 +369,7 @@ export default class WillowExample {
 			.lineWidth( 1 )
 			.widthCallback( ( progress, pointIndex, lineIndex ) => widthAt( progress, lineIndex ) )
 			.normalFn( keepLimbFrame )
-			.fragmentColorFn( bark )
+			.fragmentColorFn( bark( createBarkTexture() ) )
 			.autoResize()
 
 		// The bark is laid out in world units: each of a point's four vertices carries how far
@@ -297,7 +379,10 @@ export default class WillowExample {
 		line.setVertexValues( 'limb', limbs.flatMap( ( { points }, lineIndex ) => {
 			const reaches = [0]
 			for ( let point = 3; point < points.length; point += 3 ) {
-				reaches.push( reaches.at( -1 ) + Math.hypot( points[point] - points[point - 3], points[point + 1] - points[point - 2], points[point + 2] - points[point - 1] ) )
+				const dx = points[point] - points[point - 3]
+				const dy = points[point + 1] - points[point - 2]
+				const dz = points[point + 2] - points[point - 1]
+				reaches.push( reaches.at( -1 ) + Math.sqrt( dx * dx + dy * dy + dz * dz ) )
 			}
 			return reaches.flatMap( reach => Array( 4 ).fill( [reach, taperAt( reach / reaches.at( -1 ), lineIndex ) / 2] ).flat() )
 		} ) )
@@ -306,22 +391,29 @@ export default class WillowExample {
 
 	// Leaves on the limbs themselves: where each grows is an instance attribute.
 	createSprigs( sprigs ) {
+		const sprig = sprigFrame( this.sim )
 		const leaves = new MeshLine()
 			.instances( SPRIG_COUNT )
-			.segments( 4 )
-			.gpuPositionNode( sprigPosition( this.sim ) )
+			.segments( leafSegmentCount() )
+			.gpuPositionNode( sprigPosition( sprig ) )
 			.lineWidth( 1 )
-			.widthFn( sprigWidth( this.sim ) )
-			.colorFn( sprigColor( this.sim ) )
+			.widthFn( sprigWidth( sprig ) )
+			.colorFn( sprigColor( sprig ) )
 			.autoResize()
 		leaves.addInstanceAttributes( { sprig: 4 } )
 		leaves.setInstanceValues( 'sprig', sprigs )
-		stage3d.add( castsShade( leaves ) )
+		if ( isMobile && !stage3d.isWebGPU ) {
+			leaves.layers.set( VIEW_ONLY )
+			stage3d.add( leaves )
+		} else {
+			stage3d.add( castsShade( leaves ) )
+		}
 	}
 
 	// One instance per withe, and one per leaf: both follow the points the solver moves.
 	createFoliage( anchors ) {
-		const { solve, pointAt } = createRopeSolver( seedRopes( anchors ), this.sim )
+		const { passes, solve, pointAt } = createRopeSolver( seedRopes( anchors ), this.sim )
+		this.ropePasses = passes
 		this.solve = solve
 
 		stage3d.add( castsShade( new MeshLine()
@@ -333,13 +425,57 @@ export default class WillowExample {
 			.colorFn( witheColor( pointAt ) )
 			.autoResize() ) )
 
+		const leafSegments = leafSegmentCount()
+		const leafPointsCount = leafSegments + 1
+		const leafCount = WITHE_COUNT * LEAVES_PER_WITHE
+		if ( stage3d.isWebGPU ) {
+			// Precompute leaf curves and shading attributes once per frame on compute instead of 5x per vertex.
+			const leafPointsAttr = stage3d.own( new StorageBufferAttribute( leafCount * leafPointsCount, 4 ) )
+			const leafMetaAttr = stage3d.own( new StorageBufferAttribute( leafCount, 4 ) )
+			const leafPoints = storage( leafPointsAttr, 'vec4', leafCount * leafPointsCount )
+			const leafMeta = storage( leafMetaAttr, 'vec4', leafCount )
+			const leafCompute = stage3d.own( Fn( () => {
+				const { base, axis, size, along, flutter, rope } = leafFrame( pointAt, this.sim )
+				const baseIdx = uint( instanceIndex ).mul( leafPointsCount ).toVar()
+				for ( let s = 0; s < leafPointsCount; s++ ) {
+					const t = s / leafSegments
+					const reach = size.mul( t * LEAF_LENGTH )
+					const point = base.add( axis.mul( reach ) ).sub( vec3( 0, reach.mul( t * 0.3 ), 0 ) )
+					leafPoints.element( baseIdx.add( s ) ).assign( vec4( point, 1 ) )
+				}
+				const shade = hash( rope.add( 9000000 ) ).mul( 0.45 ).add( 0.55 ).mul( chance( 5 ).mul( 0.35 ).add( 0.65 ) )
+				const warmth = along.mul( 0.6 ).add( chance( 6 ).mul( 0.4 ) )
+				const widthScale = size.mul( flutter.abs().mul( 1.4 ).oneMinus() ).mul( LEAF_WIDTH )
+				leafMeta.element( instanceIndex ).assign( vec4( widthScale, shade, warmth, 0 ) )
+			} )().compute( leafCount ) )
+			this.leafCompute = leafCompute
+
+			const leafPointsRead = storage( leafPointsAttr, 'vec4', leafCount * leafPointsCount ).toReadOnly()
+			const leafMetaRead = storage( leafMetaAttr, 'vec4', leafCount ).toReadOnly()
+			const meta = leafMetaRead.element( instanceIndex ).toVar( 'leafMeta' )
+			stage3d.add( castsShade( new MeshLine()
+				.instances( leafCount )
+				.segments( leafSegments )
+				.gpuPositionNode( storagePositions( leafPointsAttr, { pointsPerLine: leafPointsCount, snap: true } ) )
+				.lineWidth( 1 )
+				.widthFn( ( width, progress ) => width.mul( max( sin( clamp( progress, 0, 1 ).mul( Math.PI ) ), 0 ).pow( 0.8 ) ).mul( meta.x ) )
+				.colorFn( ( _color, progress ) => {
+					const base = leafPointsRead.element( uint( instanceIndex ).mul( leafPointsCount ) ).xyz.toVar()
+					const green = foliage( base, meta.y, meta.z )
+					return vec4( hazed( green.mul( progress.mul( 0.4 ).add( 0.75 ) ), base ), 1 )
+				} )
+				.autoResize() ) )
+			return
+		}
+
+		const leaf = leafFrame( pointAt, this.sim )
 		stage3d.add( castsShade( new MeshLine()
-			.instances( WITHE_COUNT * LEAVES_PER_WITHE )
-			.segments( 4 )
-			.gpuPositionNode( leafPosition( pointAt, this.sim ) )
+			.instances( leafCount )
+			.segments( leafSegments )
+			.gpuPositionNode( leafPosition( leaf ) )
 			.lineWidth( 1 )
-			.widthFn( leafWidth( pointAt, this.sim ) )
-			.colorFn( leafColor( pointAt, this.sim ) )
+			.widthFn( leafWidth( leaf ) )
+			.colorFn( leafColor( leaf ) )
 			.autoResize() ) )
 	}
 

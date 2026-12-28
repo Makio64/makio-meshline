@@ -327,7 +327,10 @@ function createRig( bind, volumes ) {
 			let lowest = Infinity
 			for ( const foot of feet ) {
 				const e = _m.makeRotationFromQuaternion( turn[foot.bone] ).multiply( foot.axes ).elements
-				const reach = Math.hypot( e[1] * foot.radii.x, e[5] * foot.radii.y, e[9] * foot.radii.z ) * 0.93
+				const ex = e[1] * foot.radii.x
+				const ey = e[5] * foot.radii.y
+				const ez = e[9] * foot.radii.z
+				const reach = Math.sqrt( ex * ex + ey * ey + ez * ez ) * 0.93
 				const center = _a.subVectors( foot.center, bind[foot.bone] ).applyQuaternion( turn[foot.bone] ).add( place[foot.bone] )
 				lowest = Math.min( lowest, center.y - reach )
 			}
@@ -385,7 +388,10 @@ export function plantFur( dancer, count, points, length ) {
 		while ( unit.lengthSq() > 1 || unit.lengthSq() < 0.01 )
 		unit.normalize()
 		const { x: a, y: b, z: c } = volume.radii
-		const stretch = Math.hypot( b * c * unit.x, a * c * unit.y, a * b * unit.z ) / Math.max( b * c, a * c, a * b )
+		const sx = b * c * unit.x
+		const sy = a * c * unit.y
+		const sz = a * b * unit.z
+		const stretch = Math.sqrt( sx * sx + sy * sy + sz * sz ) / Math.max( b * c, a * c, a * b )
 		if ( random() > stretch ) continue
 		root.set( unit.x, unit.y, unit.z ).applyMatrix4( volume.toSurface )
 		normal.set( unit.x / a, unit.y / b, unit.z / c ).transformDirection( volume.axes )

@@ -19,7 +19,7 @@
  * music's hits are felt in utils/beatListener.js and shown by utils/beatDebug.js.
  */
 import { MeshLine, MeshLineCompute, storagePositions } from 'makio-meshline'
-import { abs, cameraViewMatrix, clamp, cos, dot, float, floor, Fn, fwidth, HALF_PI, If, instanceIndex, inverseSqrt, length, Loop, max, min, mix, positionWorld, select, sin, smoothstep, storage, uint, uniform, uv, varyingProperty, vec2, vec3, vec4 } from 'three/tsl'
+import { abs, cameraViewMatrix, clamp, cos, dot, exp, float, floor, Fn, fwidth, HALF_PI, If, instanceIndex, inverseSqrt, length, Loop, max, min, mix, positionWorld, select, sin, smoothstep, storage, uint, uniform, uv, varyingProperty, vec2, vec3, vec4 } from 'three/tsl'
 import { CircleGeometry, DirectionalLight, Group, Matrix4, Mesh, MeshBasicNodeMaterial, ShadowNodeMaterial, StorageBufferAttribute, Vector2, Vector3, VSMShadowMap } from 'three/webgpu'
 import { markRaw, reactive } from 'vue'
 
@@ -118,12 +118,12 @@ const sampleSpline = ( points, first, progress ) => {
  * The skin pass: one thread per point moves its rest position with the bone under it and
  * writes it as the line's home, so the roots ride the dance.
  */
-const skinPass = fur => Fn( () => {
+const skinPass = ( fur, trackBefore ) => Fn( () => {
 	const rest = fur.rests.element( instanceIndex )
 	const moved = applyRows( fur.bones, rest.w.toUint().mul( uint( 3 ) ), vec4( rest.xyz, 1 ) )
 	const progress = instanceIndex.toUint().mod( uint( POINTS ) ).toFloat().div( POINTS - 1 )
 	fur.bases.element( instanceIndex ).assign( vec4( moved, progress ) )
-	fur.beforeWrite.element( instanceIndex ).assign( fur.points().element( instanceIndex ) )
+	if ( trackBefore ) fur.beforeWrite.element( instanceIndex ).assign( fur.points().element( instanceIndex ) )
 } )().compute( fur.count * POINTS )
 
 /**
@@ -164,15 +164,22 @@ const furForce = ( sim, fur, core, look ) => Fn( ( [, position, velocity, home, 
 		const wave = sin( position.y.mul( 2.3 ).add( position.x.mul( 1.3 ) ).sub( sim.time.mul( 3.1 ) ).add( seed.x.mul( 2.5 ) ) ).mul( 0.5 ).add( 0.5 )
 		const wind = sim.wind.mul( wave.mul( 0.8 ).add( 0.2 ) ).mul( free )
 		// Continuous volume puff plus alternating tangential swirl on kicks and radial blast on hard kicks.
-		const radial = safeNormalize( vec3( position.x.sub( look.center.x ), float( 0.28 ), position.z.sub( look.center.y ) ) ).toVar()
-		const swirlDir = vec3( radial.z.negate(), float( 0.22 ), radial.x ).mul( sim.swirl )
-		const puff = radial.mul( sim.volume.mul( 13 ) ).mul( free )
-		const kickWhip = radial.mul( 16 ).add( swirlDir.mul( 22 ) ).mul( sim.kick ).mul( free )
-		const blast = radial.mul( 52 ).add( swirlDir.mul( 34 ) ).add( vec3( 0, 24, 0 ) ).mul( sim.hardKick ).mul( free )
+		const beatForce = vec3( 0 ).toVar()
+		If( sim.volume.greaterThan( 0 ).or( sim.kick.greaterThan( 0 ) ).or( sim.hardKick.greaterThan( 0 ) ), () => {
+			const radial = safeNormalize( vec3( position.x.sub( look.center.x ), float( 0.28 ), position.z.sub( look.center.y ) ) ).toVar()
+			const swirlDir = vec3( radial.z.negate(), float( 0.22 ), radial.x ).mul( sim.swirl )
+			const puff = radial.mul( sim.volume.mul( 13 ) )
+			const kickWhip = radial.mul( 16 ).add( swirlDir.mul( 22 ) ).mul( sim.kick )
+			const blast = radial.mul( 52 ).add( swirlDir.mul( 34 ) ).add( vec3( 0, 24, 0 ) ).mul( sim.hardKick )
+			beatForce.assign( puff.add( kickWhip ).add( blast ).mul( free ) )
+		} )
 		// A root-to-tip beat shiver ripples out along each strand on drum hits.
-		const angle = seed.x.mul( 6.283185 )
-		const rippleDir = vec3( cos( angle ), seed.y.sub( 0.5 ).mul( 0.6 ), sin( angle ) )
-		const shiver = rippleDir.mul( sin( progress.mul( 7 ).sub( sim.time.mul( 18 ) ).add( seed.y.mul( 6.283185 ) ) ).mul( sim.shiver ).mul( 14 ).mul( free ) )
+		const shiver = vec3( 0 ).toVar()
+		If( sim.shiver.greaterThan( 0 ), () => {
+			const angle = seed.x.mul( 6.283185 )
+			const rippleDir = vec3( cos( angle ), seed.y.sub( 0.5 ).mul( 0.6 ), sin( angle ) )
+			shiver.assign( rippleDir.mul( sin( progress.mul( 7 ).sub( sim.time.mul( 18 ) ).add( seed.y.mul( 6.283185 ) ) ).mul( sim.shiver ).mul( 14 ).mul( free ) ) )
+		} )
 		// Smooth aerodynamic velocity drag so fast whips billow fluidly without stiff tip jitter.
 		const speed = length( velocity ).min( 8 )
 		const drag = velocity.mul( float( 1.2 ).add( speed.mul( 0.85 ) ).mul( free ).negate() )
@@ -186,7 +193,7 @@ const furForce = ( sim, fur, core, look ) => Fn( ( [, position, velocity, home, 
 				} )
 			}
 		} )
-		out.assign( spring.add( weight ).add( wind ).add( puff ).add( kickWhip ).add( blast ).add( shiver ).add( drag ).add( push.mul( 1600 ) ) )
+		out.assign( spring.add( weight ).add( wind ).add( beatForce ).add( shiver ).add( drag ).add( push.mul( 1600 ) ) )
 	} )
 	return out
 } )
@@ -261,6 +268,42 @@ const furMotion = varyingProperty( 'vec2', 'vFurMotion' )
 const furVelocity = varyingProperty( 'vec2', 'vFurVelocity' )
 
 /**
+ * Stand-in pass only writes view normals, blur motion, and NDC velocity — never color —
+ * so it skips coat gradient, shade reads, and lighting math.
+ */
+const standInColorFn = ( look, fur, { motion = false } = {} ) => Fn( ( [, progress] ) => {
+	const strand = instanceIndex.toUint()
+	const root = fur.roots.element( strand )
+	const normal = applyRows( fur.bones, root.w.toUint().mul( uint( 3 ) ), vec4( root.xyz, 0 ) ).toVar()
+	const first = strand.mul( uint( POINTS ) )
+	const index = progress.mul( POINTS - 1 ).add( 0.5 ).toUint()
+	const points = fur.points()
+	const here = points.element( first.add( index ) )
+	const ahead = points.element( first.add( min( index.add( uint( 1 ) ), uint( POINTS - 1 ) ) ) )
+	const behind = points.element( first.add( max( index, uint( 1 ) ).sub( uint( 1 ) ) ) )
+	const tangent = safeNormalize( ahead.sub( behind ) ).toVar()
+	// The coat as a surface: it faces away from the body under the strand's root, and across
+	// the hair, so a lock that hangs from the head faces outward and not up.
+	const away = safeNormalize( here.sub( points.element( first ).sub( normal.mul( 0.2 ) ) ) ).toVar()
+	const facing = safeNormalize( away.sub( tangent.mul( dot( away, tangent ).mul( 0.85 ) ) ) )
+	furFacing.assign( cameraViewMatrix.mul( vec4( facing, 0 ) ).xyz )
+	// Where the point was a frame ago: camera-free motion for blur, and camera-included NDC velocity
+	// for denoise, both measured without TAAU's jitter, which only the render adds to the camera.
+	const beforePos = vec4( fur.before.element( first.add( index ) ), 1 ).toVar()
+	const toClip = look.viewProj
+	const now = toClip.mul( vec4( here, 1 ) ).toVar()
+	const nowNDC = now.xy.div( now.w ).toVar()
+	if ( motion ) {
+		const then = toClip.mul( beforePos ).toVar()
+		furMotion.assign( nowNDC.sub( then.xy.div( then.w ) ).mul( vec2( 0.5, -0.5 ) ) )
+	}
+	const prevWorld = mix( vec4( here, 1 ), beforePos, look.moving )
+	const prevClip = look.prevViewProj.mul( prevWorld ).toVar()
+	furVelocity.assign( nowNDC.sub( prevClip.xy.div( prevClip.w ) ) )
+	return vec4( 0, 0, 0, 1 )
+} )
+
+/**
  * Fur lit per point of each strand: the skin's normal under the hair turned with its bone,
  * the strand's own direction for a sheen along it, dark roots, and a rim of light. Its colour
  * runs along the coat's gradient, from the root to the tip, by where the strand sits in it.
@@ -276,25 +319,8 @@ const furColor = ( look, fur ) => Fn( ( [, progress] ) => {
 	const here = points.element( first.add( index ) )
 	const ahead = points.element( first.add( min( index.add( uint( 1 ) ), uint( POINTS - 1 ) ) ) )
 	const behind = points.element( first.add( max( index, uint( 1 ) ).sub( uint( 1 ) ) ) )
-	const tangent = ahead.sub( behind ).normalize().toVar()
-	const view = look.view.sub( here ).normalize().toVar()
-
-	// The coat as a surface: it faces away from the body under the strand's root, and across
-	// the hair, so a lock that hangs from the head faces outward and not up.
-	const away = here.sub( points.element( first ).sub( normal.mul( 0.2 ) ) ).normalize().toVar()
-	const facing = away.sub( tangent.mul( dot( away, tangent ).mul( 0.85 ) ) ).normalize()
-	furFacing.assign( cameraViewMatrix.mul( vec4( facing, 0 ) ).xyz )
-	// Where the point was a frame ago: camera-free motion for blur, and camera-included NDC velocity
-	// for denoise, both measured without TAAU's jitter, which only the render adds to the camera.
-	const beforePos = vec4( fur.before.element( first.add( index ) ), 1 ).toVar()
-	const toClip = look.viewProj
-	const now = toClip.mul( vec4( here, 1 ) ).toVar()
-	const nowNDC = now.xy.div( now.w ).toVar()
-	const then = toClip.mul( beforePos ).toVar()
-	furMotion.assign( nowNDC.sub( then.xy.div( then.w ) ).mul( vec2( 0.5, -0.5 ) ) )
-	const prevWorld = mix( vec4( here, 1 ), beforePos, look.moving )
-	const prevClip = look.prevViewProj.mul( prevWorld ).toVar()
-	furVelocity.assign( nowNDC.sub( prevClip.xy.div( prevClip.w ) ) )
+	const tangent = safeNormalize( ahead.sub( behind ) ).toVar()
+	const view = safeNormalize( look.view.sub( here ) ).toVar()
 
 	// The key light, less where the body's other volumes hide it (see shadePass).
 	const shade = fur.shade.element( strand )
@@ -324,13 +350,13 @@ const vCoatView = varyingProperty( 'vec4', 'vCoatView' )
 const vCoatVelocity = varyingProperty( 'vec2', 'vCoatVelocity' )
 
 /** Expands simulated strands into smooth Catmull-Rom curves once per frame, keeping the last frame's. */
-const coatPass = fur => Fn( () => {
+const coatPass = ( fur, trackBefore ) => Fn( () => {
 	const idx = instanceIndex.toUint()
 	const pointIdx = idx.mod( uint( COAT_POINTS ) )
 	const strand = idx.div( uint( COAT_POINTS ) )
 	const progress = pointIdx.toFloat().div( COAT_POINTS - 1 )
 	const center = sampleSpline( fur.points(), strand.mul( uint( POINTS ) ), progress )
-	fur.coatBeforeWrite.element( instanceIndex ).assign( fur.coatWrite.element( instanceIndex ) )
+	if ( trackBefore ) fur.coatBeforeWrite.element( instanceIndex ).assign( fur.coatWrite.element( instanceIndex ) )
 	fur.coatWrite.element( instanceIndex ).assign( vec3( center.x, center.y.max( FLOOR ), center.z ) )
 } )().compute( fur.count * COAT_POINTS )
 
@@ -340,7 +366,7 @@ const coatWidth = fur => ( width, progress ) => width.mul( progress.oneMinus().p
 	.mul( float( 1 ).sub( fur.marks.element( instanceIndex.toUint() ).y.mul( 2.2 ) ) )
 
 /** Vertex coat shading along the spline, feeding tangent and view direction to the fragment fiber pass. */
-const coatColorFn = ( look, fur ) => Fn( ( [, progress] ) => {
+const coatColorFn = ( look, fur, { velocity: trackVelocity = false } = {} ) => Fn( ( [, progress] ) => {
 	const strand = instanceIndex.toUint().toVar()
 	const root = fur.roots.element( strand )
 	const mark = fur.marks.element( strand )
@@ -360,9 +386,11 @@ const coatColorFn = ( look, fur ) => Fn( ( [, progress] ) => {
 
 	vCoatTangent.assign( tangent )
 	vCoatView.assign( vec4( viewVec, tone ) )
-	const now = look.viewProj.mul( vec4( here, 1 ) ).toVar()
-	const then = look.prevViewProj.mul( vec4( mix( here, fur.coatBefore.element( hairBase.add( pIdx ) ), look.moving ), 1 ) ).toVar()
-	vCoatVelocity.assign( now.xy.div( now.w ).sub( then.xy.div( then.w ) ) )
+	if ( trackVelocity ) {
+		const now = look.viewProj.mul( vec4( here, 1 ) ).toVar()
+		const then = look.prevViewProj.mul( vec4( mix( here, fur.coatBefore.element( hairBase.add( pIdx ) ), look.moving ), 1 ) ).toVar()
+		vCoatVelocity.assign( now.xy.div( now.w ).sub( then.xy.div( then.w ) ) )
+	}
 
 	const depth = smoothstep( 0, 0.75, progress ).toVar()
 	const shelter = mix( 0.55, 1, smoothstep( -0.9, 0.25, normal.y ) )
@@ -396,18 +424,17 @@ const coatFiber = look => Fn( ( [color, , progress, side] ) => {
 	const sigmaFilter2 = min( float( 0.08 ), fw.mul( fw ).mul( 0.16 ) ).toVar()
 	const baseVar1 = float( 1 / 56 )
 	const effVar1 = baseVar1.add( sigmaFilter2 ).toVar()
-	const energy1 = baseVar1.div( effVar1 ).sqrt()
+	const energy1 = inverseSqrt( float( 1 ).add( sigmaFilter2.mul( 56 ) ) )
 	const baseVar2 = float( 1 / 16 )
 	const effVar2 = baseVar2.add( sigmaFilter2 ).toVar()
-	const energy2 = baseVar2.div( effVar2 ).sqrt()
+	const energy2 = inverseSqrt( float( 1 ).add( sigmaFilter2.mul( 16 ) ) )
 
-	const u1 = cosTH.sub( 0.12 ).clamp( -1, 1 ).toVar()
-	const u2 = cosTH.add( 0.2 ).clamp( -1, 1 ).toVar()
-	const sin2Primary = float( 1 ).sub( u1.mul( u1 ) ).max( 1e-5 )
-	const sin2Secondary = float( 1 ).sub( u2.mul( u2 ) ).max( 1e-5 )
+	const u1 = cosTH.sub( 0.12 ).toVar()
+	const u2 = cosTH.add( 0.2 ).toVar()
 	const lobeScale = sunTone.mul( smoothstep( 0.08, 0.38, progress ) ).toVar()
-	const primary = sin2Primary.pow( effVar1.reciprocal().mul( 0.5 ) ).mul( energy1 ).mul( lobeScale ).mul( 0.42 )
-	const secondary = sin2Secondary.pow( effVar2.reciprocal().mul( 0.5 ) ).mul( energy2 ).mul( lobeScale ).mul( 0.25 )
+	// Gaussian match to (1 - u^2)^(0.5 / effVar): avoids two log2+clamp+pow chains per hair fragment.
+	const primary = exp( u1.mul( u1 ).mul( -0.5 ).div( effVar1 ) ).mul( energy1 ).mul( lobeScale ).mul( 0.42 )
+	const secondary = exp( u2.mul( u2 ).mul( -0.5 ).div( effVar2 ) ).mul( energy2 ).mul( lobeScale ).mul( 0.25 )
 
 	const rimDot = max( float( 0 ), dot( view.negate(), look.rim ) ).toVar()
 	const backRim = rimDot.mul( rimDot ).mul( rimDot ).mul( smoothstep( 0.2, 0.9, progress ) ).mul( 0.26 )
@@ -511,6 +538,7 @@ export default class FurDanceExample {
 	focus = new Vector3() // the dancer's middle, which the wall's transitions start behind
 	currentViewProj = this.look.viewProj.value
 	cameraCutPending = false
+	_stepComputeNodes = []
 
 	async init() {
 		await stage3d.initRender( { background: 0x37b6e9, fov: FOV, near: 0.1, far: 80 } )
@@ -590,7 +618,7 @@ export default class FurDanceExample {
 		const innerRing = smoothstep( 0.14, 0, abs( around.sub( innerReach ) ) ).mul( look.kickRipple.oneMinus().pow( 1.35 ) )
 		const ringStrength = outerFade.mul( look.loud.mul( 0.45 ).add( look.hard.mul( 0.45 ) ).add( 0.5 ) ).add( innerRing.mul( look.loud.mul( 0.4 ).add( 0.45 ) ) ).min( 1 )
 		const paint = vec4( look.ring.mul( float( 1.35 ).add( look.hard.mul( 0.55 ) ) ).mul( look.ringGain.max( 1 ) ), ringStrength.mul( look.ringGain.clamp( 0, 1 ) ) )
-		const floor = createMirrorFloor( { radius: STUDIO, color: look.floor, paint, edge: false, pool: 0.08, poolRadius: 7.2, fade: 2.6, blur: 4, strength: 0.55, dither: false, layers: [0, MIRROR_ONLY] } )
+		const floor = createMirrorFloor( { radius: STUDIO, color: look.floor, paint, edge: false, pool: 0.08, poolRadius: 7.2, fade: 16, blur: 4, strength: 0.55, dither: false, layers: [0, MIRROR_ONLY] } )
 
 		// The dancer's own shadow, from the key light, in the coat's darkest tone.
 		const shade = new ShadowNodeMaterial()
@@ -600,6 +628,7 @@ export default class FurDanceExample {
 		shadow.rotation.x = -Math.PI / 2
 		shadow.position.y = 0.003
 		shadow.receiveShadow = true
+		shadow.layers.set( VIEW_ONLY )
 
 		// And a soft dark spot right under it, where no light reaches.
 		const contact = new MeshBasicNodeMaterial( { transparent: true, depthWrite: false } )
@@ -609,6 +638,7 @@ export default class FurDanceExample {
 		this.contact.rotation.x = -Math.PI / 2
 		this.contact.position.y = 0.005
 		this.contact.renderOrder = 1
+		this.contact.layers.set( VIEW_ONLY )
 
 		this.wall = new StudioWall( look, STUDIO, this.params.move, this.palette )
 		studio.add( this.wall.mesh, floor, shadow, this.contact )
@@ -622,11 +652,11 @@ export default class FurDanceExample {
 		renderer.shadowMap.type = VSMShadowMap
 		const light = new DirectionalLight( 0xffffff, 1 )
 		light.castShadow = true
-		light.shadow.mapSize.set( 512, 512 )
+		light.shadow.mapSize.set( isMobile ? 256 : 512, isMobile ? 256 : 512 )
 		light.shadow.radius = 6
-		light.shadow.blurSamples = 8
+		light.shadow.blurSamples = isMobile ? 6 : 8
 		light.shadow.bias = -0.0004
-		Object.assign( light.shadow.camera, { left: -3.4, right: 3.4, top: 3.4, bottom: -3.4, near: 1, far: 30 } )
+		Object.assign( light.shadow.camera, { left: -3.4, right: 3.4, top: 3.4, bottom: -3.4, near: 6, far: 20 } )
 		// Drawn once a frame, on demand (see update): left to itself it is drawn again for every
 		// view that shows the shadow, and the floor's reflection is a second one.
 		light.shadow.autoUpdate = false
@@ -694,8 +724,10 @@ export default class FurDanceExample {
 		fur.line.layers.set( MIRROR_ONLY )
 
 		// The far strands: what reads the fur through a blur (the shadow map, and the plain drawing
-		// the occlusion and the bounce work from) gets half of the guide strands, twice as wide.
-		// The same coat at half the vertices: they were planted in no order, so any half covers the body.
+		// the occlusion and the bounce work from) gets half of the guide strands, scaled twice as wide.
+		// The same coat at half the vertices: they were planted in no order, so every second one covers the body.
+		this.furMotionEnabled = this.params.blur
+		this.coatVelocityEnabled = this.params.aa !== 'msaa'
 		fur.far = new MeshLine()
 			.instances( count >> 1 )
 			.segments( POINTS - 1 )
@@ -703,7 +735,7 @@ export default class FurDanceExample {
 			.lineWidth( LINE_WIDTH * 2 )
 			.widthFn( furWidth( fur ) )
 			.shadow( true ) // the fur casts its own shadow on the floor
-			.colorFn( furColor( this.look, fur ) )
+			.colorFn( standInColorFn( this.look, fur, { motion: this.furMotionEnabled } ) )
 			.needsUV( false )
 			.autoResize()
 			.build()
@@ -719,7 +751,7 @@ export default class FurDanceExample {
 			.gpuPositionNode( storagePositions( buffers.coat, { pointsPerLine: COAT_POINTS, snap: true } ) )
 			.lineWidth( LINE_WIDTH )
 			.widthFn( coatWidth( fur ) )
-			.colorFn( coatColorFn( this.look, fur ) )
+			.colorFn( coatColorFn( this.look, fur, { velocity: this.coatVelocityEnabled } ) )
 			.fragmentColorFn( coatFiber( this.look ) )
 			.needsUV( false )
 			.autoResize()
@@ -731,11 +763,16 @@ export default class FurDanceExample {
 		fur.remember = Fn( () => {
 			fur.beforeWrite.element( instanceIndex ).assign( fur.points().element( instanceIndex ) )
 		} )().compute( count * POINTS )
+		fur.rememberCoat = Fn( () => {
+			fur.coatBeforeWrite.element( instanceIndex ).assign( fur.coatWrite.element( instanceIndex ) )
+		} )().compute( count * COAT_POINTS )
 		stage3d.renderer.compute( fur.remember )
 		// The line's homes, which the skin pass rewrites each frame from the bones (and records before).
 		fur.bases = storage( fur.line.baseBuffer, 'vec4', count * POINTS )
-		fur.skin = skinPass( fur )
-		fur.coatPass = coatPass( fur )
+		fur.skinFast = skinPass( fur, false )
+		fur.skinHistory = skinPass( fur, true )
+		fur.coatPass = coatPass( fur, false )
+		fur.coatHistory = coatPass( fur, true )
 		stage3d.renderer.compute( fur.coatPass )
 		fur.shadePass = shadePass( fur, this.look, dancer.volumes.length )
 		fur.dispose = () => {
@@ -743,9 +780,12 @@ export default class FurDanceExample {
 			fur.far.dispose()
 			fur.line.dispose()
 			fur.coatPass.dispose()
-			fur.skin.dispose()
+			fur.coatHistory.dispose()
+			fur.skinFast.dispose()
+			fur.skinHistory.dispose()
 			fur.shadePass.dispose()
 			fur.remember.dispose()
+			fur.rememberCoat.dispose()
 			for ( const buffer of Object.values( buffers ) ) stage3d.release( buffer )
 		}
 		stage3d.add( fur.line, fur.far, fur.coat )
@@ -849,6 +889,15 @@ export default class FurDanceExample {
 			this.shadow.visible = on
 			return
 		}
+		if ( on && this.fur ) {
+			if ( key === 'blur' && !this.furMotionEnabled ) {
+				this.furMotionEnabled = true
+				stage3d.renderer.compute( this.fur.remember )
+				this.fur.far.colorFn( standInColorFn( this.look, this.fur, { motion: true } ) ).build()
+			} else if ( key === 'ao' || key === 'gi' ) {
+				stage3d.renderer.compute( this.fur.remember )
+			}
+		}
 		// The pipeline starts the occlusion's and the bounce's denoiser afresh when it turns them on.
 		this.pipeline.set( { ...this.params, sound: this.listener?.source != null } )
 		// The occlusion grounds the feet themselves; without it, a soft dark spot stays under the hips.
@@ -859,6 +908,11 @@ export default class FurDanceExample {
 	setAntialias = id => {
 		if ( !AA_MODES.some( mode => mode.id === id ) ) return
 		this.params.aa = id
+		if ( id !== 'msaa' && !this.coatVelocityEnabled && this.fur ) {
+			this.coatVelocityEnabled = true
+			stage3d.renderer.compute( this.fur.rememberCoat )
+			this.fur.coat.colorFn( coatColorFn( this.look, this.fur, { velocity: true } ) ).build()
+		}
 		this.pipeline.set( { ...this.params, sound: this.listener?.source != null } )
 	}
 
@@ -1095,6 +1149,28 @@ export default class FurDanceExample {
 		}
 	}
 
+	stepFur( delta, remember = false ) {
+		const { fur } = this
+		const skinNode = this.furMotionEnabled || this.params.ao || this.params.gi ? fur.skinHistory : fur.skinFast
+		const coatNode = this.coatVelocityEnabled ? fur.coatHistory : fur.coatPass
+		const stepNodes = fur.line._prepareStepNodes?.( stage3d.renderer, delta )
+		if ( stepNodes ) {
+			const nodes = this._stepComputeNodes
+			nodes.length = 0
+			nodes.push( skinNode )
+			for ( let i = 0; i < stepNodes.length; i++ ) nodes.push( stepNodes[i] )
+			nodes.push( coatNode )
+			if ( this.params.shadows ) nodes.push( fur.shadePass )
+			if ( remember ) nodes.push( fur.remember )
+			stage3d.renderer.compute( nodes )
+			return
+		}
+		stage3d.renderer.compute( skinNode )
+		fur.line.step( stage3d.renderer, delta )
+		if ( remember ) stage3d.renderer.compute( fur.remember )
+		stage3d.renderer.compute( this.params.shadows ? [coatNode, fur.shadePass] : coatNode )
+	}
+
 	update = dt => {
 		const delta = Math.max( dt * 0.001, 0.001 )
 		const { dancer, fur, sim, look, listener } = this
@@ -1155,10 +1231,7 @@ export default class FurDanceExample {
 			this.gust.multiplyScalar( Math.exp( -2.2 * delta ) )
 			sim.wind.value.set( 1.6, 0, 0.4 ).add( this.gust )
 
-			stage3d.renderer.compute( fur.skin )
-			fur.line.step( stage3d.renderer, delta )
-			if ( this.params.shadows ) stage3d.renderer.compute( [fur.coatPass, fur.shadePass] )
-			else stage3d.renderer.compute( fur.coatPass )
+			this.stepFur( delta )
 
 			this.light.shadow.needsUpdate = true
 			// The light follows the dancer, so its shadow map holds it.
@@ -1170,11 +1243,7 @@ export default class FurDanceExample {
 			this.contact.scale.setScalar( Math.max( 0.45, 1 - Math.max( 0, hips.y - standing ) * 0.35 ) )
 		} else if ( this.settleFrames > 0 ) {
 			this.settleFrames--
-			stage3d.renderer.compute( fur.skin )
-			fur.line.step( stage3d.renderer, 1 / 60 )
-			if ( this.settleFrames === 0 ) stage3d.renderer.compute( fur.remember )
-			if ( this.params.shadows ) stage3d.renderer.compute( [fur.coatPass, fur.shadePass] )
-			else stage3d.renderer.compute( fur.coatPass )
+			this.stepFur( 1 / 60, this.settleFrames === 0 )
 			this.light.shadow.needsUpdate = true
 		}
 		look.moving.value = !this.paused || this.settleFrames > 0 ? 1 : 0

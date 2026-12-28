@@ -1,3 +1,4 @@
+import { storage } from 'three/tsl'
 import {
 	Box3,
 	BufferAttribute,
@@ -17,7 +18,7 @@ import {
 
 import MeshLineGeometry from "./MeshLineGeometry.js"
 import MeshLineNodeMaterial, { checkHook } from "./MeshLineNodeMaterial.js"
-import { storagePositions } from './positions/storagePositions.js'
+import { getDirectSnapStorage, storagePositions } from './positions/storagePositions.js'
 import { straightLine } from "./positions/straightLine.js"
 
 // Lazily allocated temporaries for raycast (avoid cold-start allocation on import)
@@ -72,13 +73,28 @@ const PORTABLE_VERTEX_BUFFER_LIMIT = 8
 // previous and next attributes. It needs one flat xyz Float32Array per line,
 // all of the same length.
 function storedShape( lines ) {
-	const first = lines instanceof Float32Array ? lines : ( Array.isArray( lines ) ? lines[0] : null )
-	if ( !( first instanceof Float32Array ) || first.length < 6 || first.length % 3 !== 0 ) return null
-	if ( first === lines ) return { lineCount: 1, pointsPerLine: first.length / 3 }
-	for ( const line of lines ) {
-		if ( !( line instanceof Float32Array ) || line.length !== first.length ) return null
+	if ( lines instanceof Float32Array ) {
+		const length = lines.length
+		return length >= 6 && length % 3 === 0 ? { lineCount: 1, pointsPerLine: length / 3 } : null
 	}
-	return { lineCount: lines.length, pointsPerLine: first.length / 3 }
+	if ( !Array.isArray( lines ) || lines.length === 0 ) return null
+	const first = lines[0]
+	if ( !( first instanceof Float32Array ) || first.length < 6 || first.length % 3 !== 0 ) return null
+	const firstLen = first.length
+	for ( let i = 1; i < lines.length; i++ ) {
+		const line = lines[i]
+		if ( !( line instanceof Float32Array ) || line.length !== firstLen ) return null
+	}
+	return { lineCount: lines.length, pointsPerLine: firstLen / 3 }
+}
+
+function matchesStoredShape( lines, lineCount, expectedFloats ) {
+	if ( !Array.isArray( lines ) || lines.length !== lineCount ) return false
+	for ( let i = 0; i < lineCount; i++ ) {
+		const line = lines[i]
+		if ( !( line instanceof Float32Array ) || line.length !== expectedFloats ) return false
+	}
+	return true
 }
 
 function writeStoredPoints( target, targetPoint, points, pointCount ) {
@@ -109,6 +125,219 @@ function writeStoredPoints( target, targetPoint, points, pointCount ) {
 		source += 3
 		offset += 4
 	}
+}
+
+// The same points with their normalized arc-length progress in `w`: 0 and 1 at
+// the ends, cumulative length between them, or an even spread for a line of no
+// length. This is the progress the attribute path stores, value for value.
+function writeStoredPointsWithProgress( target, targetPoint, points, pointCount ) {
+	if ( pointCount < 2 ) {
+		writeStoredPoints( target, targetPoint, points, pointCount )
+		return
+	}
+	const startOffset = targetPoint * 4
+	let length = 0
+	let prevX = points[0]
+	let prevY = points[1]
+	let prevZ = points[2]
+	target[startOffset] = prevX
+	target[startOffset + 1] = prevY
+	target[startOffset + 2] = prevZ
+	target[startOffset + 3] = 0
+	for ( let i = 1, source = 3, offset = startOffset + 4; i < pointCount; i++, source += 3, offset += 4 ) {
+		const x = points[source]
+		const y = points[source + 1]
+		const z = points[source + 2]
+		const dx = x - prevX
+		const dy = y - prevY
+		const dz = z - prevZ
+		length += Math.sqrt( dx * dx + dy * dy + dz * dz )
+		target[offset] = x
+		target[offset + 1] = y
+		target[offset + 2] = z
+		target[offset + 3] = length
+		prevX = x
+		prevY = y
+		prevZ = z
+	}
+	const last = pointCount - 1
+	target[startOffset + last * 4 + 3] = 1
+	if ( last < 2 ) return
+	let wOffset = startOffset + 7
+	const endW = startOffset + last * 4 + 3
+	const endUnrolled = endW - 12
+	if ( !( length > 0 ) || !Number.isFinite( length ) ) {
+		const step = 1 / last
+		let i = 1
+		while ( wOffset < endUnrolled ) {
+			target[wOffset] = i * step
+			target[wOffset + 4] = ( i + 1 ) * step
+			target[wOffset + 8] = ( i + 2 ) * step
+			target[wOffset + 12] = ( i + 3 ) * step
+			i += 4
+			wOffset += 16
+		}
+		while ( wOffset < endW ) {
+			target[wOffset] = i * step
+			i++
+			wOffset += 4
+		}
+		return
+	}
+	const invTotalLength = 1 / length
+	while ( wOffset < endUnrolled ) {
+		target[wOffset] *= invTotalLength
+		target[wOffset + 4] *= invTotalLength
+		target[wOffset + 8] *= invTotalLength
+		target[wOffset + 12] *= invTotalLength
+		wOffset += 16
+	}
+	while ( wOffset < endW ) {
+		target[wOffset] *= invTotalLength
+		wOffset += 4
+	}
+}
+
+function writeStoredLine( target, targetPoint, points, pointCount, withProgress ) {
+	if ( withProgress ) writeStoredPointsWithProgress( target, targetPoint, points, pointCount )
+	else writeStoredPoints( target, targetPoint, points, pointCount )
+}
+
+// Scratch for a stored update that also bakes widths. Nothing reaches a storage
+// buffer until every width is known to be finite, so a callback that rejects a
+// point leaves both buffers and the source lines exactly as they were.
+let storedProgressScratch = null
+let storedWidthScratch = null
+let storedLineScratch = null
+
+const scratchFor = ( current, length ) => ( current !== null && current.length >= length ? current : new Float32Array( length ) )
+
+function scanStoredProgress( points, pointCount, lengths, offset ) {
+	if ( pointCount < 2 ) {
+		for ( let i = 0; i < pointCount; i++ ) lengths[offset + i] = 0
+		return 0
+	}
+	lengths[offset] = 0
+	let length = 0
+	let prevX = points[0]
+	let prevY = points[1]
+	let prevZ = points[2]
+	for ( let i = 1, source = 3; i < pointCount; i++, source += 3 ) {
+		const x = points[source]
+		const y = points[source + 1]
+		const z = points[source + 2]
+		const dx = x - prevX
+		const dy = y - prevY
+		const dz = z - prevZ
+		length += Math.sqrt( dx * dx + dy * dy + dz * dz )
+		lengths[offset + i] = length
+		prevX = x
+		prevY = y
+		prevZ = z
+	}
+	return length
+}
+
+// Normalize scanned cumulative lengths and evaluate `widthCallback` in one
+// pass. `lengths` must be a Float32Array so cumulative lengths are rounded to
+// Float32 before multiplying by Float64 `invTotalLength`, matching MeshLineGeometry.
+function evaluateStoredWidths( lengths, offset, pointCount, totalLength, widthCallback, lineIdx, widths, progressOut ) {
+	if ( pointCount === 0 ) return
+	const w0 = Math.abs( widthCallback( 0, 0, lineIdx ) )
+	if ( !( w0 <= 3.4028234663852886e+38 ) ) {
+		throw new Error( `[MeshLine] widthCallback returned a non-finite value at point 0 of line ${lineIdx}` )
+	}
+	widths[offset] = w0
+	if ( progressOut ) progressOut[offset] = 0
+	if ( pointCount < 2 ) return
+
+	const last = pointCount - 1
+	if ( !( totalLength > 0 ) || !Number.isFinite( totalLength ) ) {
+		const step = 1 / last
+		for ( let i = 1; i < last; i++ ) {
+			const p = Math.fround( i * step )
+			if ( progressOut ) progressOut[offset + i] = p
+			const w = Math.abs( widthCallback( p, i, lineIdx ) )
+			if ( !( w <= 3.4028234663852886e+38 ) ) {
+				throw new Error( `[MeshLine] widthCallback returned a non-finite value at point ${i} of line ${lineIdx}` )
+			}
+			widths[offset + i] = w
+		}
+	} else if ( progressOut ) {
+		const invTotalLength = 1 / totalLength
+		for ( let i = 1; i < last; i++ ) {
+			const p = Math.fround( lengths[offset + i] * invTotalLength )
+			progressOut[offset + i] = p
+			const w = Math.abs( widthCallback( p, i, lineIdx ) )
+			if ( !( w <= 3.4028234663852886e+38 ) ) {
+				throw new Error( `[MeshLine] widthCallback returned a non-finite value at point ${i} of line ${lineIdx}` )
+			}
+			widths[offset + i] = w
+		}
+	} else {
+		const invTotalLength = 1 / totalLength
+		for ( let i = 1; i < last; i++ ) {
+			const p = Math.fround( lengths[offset + i] * invTotalLength )
+			const w = Math.abs( widthCallback( p, i, lineIdx ) )
+			if ( !( w <= 3.4028234663852886e+38 ) ) {
+				throw new Error( `[MeshLine] widthCallback returned a non-finite value at point ${i} of line ${lineIdx}` )
+			}
+			widths[offset + i] = w
+		}
+	}
+	if ( progressOut ) progressOut[offset + last] = 1
+	const wLast = Math.abs( widthCallback( 1, last, lineIdx ) )
+	if ( !( wLast <= 3.4028234663852886e+38 ) ) {
+		throw new Error( `[MeshLine] widthCallback returned a non-finite value at point ${last} of line ${lineIdx}` )
+	}
+	widths[offset + last] = wLast
+}
+
+function writeStoredPointsWithW( target, targetPoint, points, wSource, wOffset, pointCount ) {
+	let i = 0
+	let source = 0
+	let write = targetPoint * 4
+	const unrolledEnd = pointCount - 3
+	while ( i < unrolledEnd ) {
+		target[write] = points[source]
+		target[write + 1] = points[source + 1]
+		target[write + 2] = points[source + 2]
+		target[write + 3] = wSource[wOffset + i]
+		target[write + 4] = points[source + 3]
+		target[write + 5] = points[source + 4]
+		target[write + 6] = points[source + 5]
+		target[write + 7] = wSource[wOffset + i + 1]
+		target[write + 8] = points[source + 6]
+		target[write + 9] = points[source + 7]
+		target[write + 10] = points[source + 8]
+		target[write + 11] = wSource[wOffset + i + 2]
+		target[write + 12] = points[source + 9]
+		target[write + 13] = points[source + 10]
+		target[write + 14] = points[source + 11]
+		target[write + 15] = wSource[wOffset + i + 3]
+		i += 4
+		source += 12
+		write += 16
+	}
+	while ( i < pointCount ) {
+		target[write] = points[source]
+		target[write + 1] = points[source + 1]
+		target[write + 2] = points[source + 2]
+		target[write + 3] = wSource[wOffset + i]
+		i++
+		source += 3
+		write += 4
+	}
+}
+
+function addStoredUpdateRange( buffer, start, count ) {
+	const ranges = buffer.updateRanges
+	const end = start + count
+	for ( let i = 0; i < ranges.length; i++ ) {
+		const range = ranges[i]
+		if ( range.start <= start && range.start + range.count >= end ) return
+	}
+	buffer.addUpdateRange( start, count )
 }
 
 // Flat xyz values of a range edit given as numbers, tuples or vectors.
@@ -1116,11 +1345,16 @@ export class MeshLineBillboard extends Mesh {
 	 * Toggle dynamic usage. When `true`, geometry buffers use `StreamDrawUsage`
 	 * for frequently updated lines. When `false`, uses `StaticDrawUsage`.
 	 *
-	 * `'storage'` also keeps the points in one GPU storage buffer on WebGPU, so
-	 * `setPositions()` uploads 16 bytes per point instead of 144. It applies to
-	 * open lines given as `Float32Array`s of equal length that read no progress,
-	 * UVs, vertex colors or custom attributes; any other line, and the WebGL2
-	 * backend, behave as `dynamic( true )`. See {@link MeshLine#positionStorage}.
+	 * `'storage'` also keeps the points in one GPU `vec4` storage buffer on
+	 * WebGPU, so `setPositions()` uploads 16 bytes per point instead of 144:
+	 * arc-length progress or `widthCallback` multipliers share `vec4.w`, or a
+	 * second float buffer (+4 bytes/point) carries widths when both are needed.
+	 * Applies to open lines given as `Float32Array`s of equal length without
+	 * `gpuPositionNode`, `instances()`, `smoothSharpBends`, `positionFn`/
+	 * `previousFn`/`nextFn`, explicit `needsUV( true )`, `needsWidth( true )`
+	 * without `widthCallback`, `needsSide( true )`, vertex colors, or custom
+	 * attributes; any other line, and WebGL2, behave as `dynamic( true )`.
+	 * See {@link MeshLine#positionStorage}.
 	 * @param {boolean | 'storage'} enable
 	 * @returns {this}
 	 */
@@ -1520,14 +1754,12 @@ export class MeshLineBillboard extends Mesh {
 				options.needsProgress ||
 				needsProceduralUVProgress ||
 				options.gpuPositionNode ||
-				options.widthCallback ||
 				options.gradientColor != null ||
 				options.dashCount
 			)
 			: !!(
 				needsProceduralUVProgress ||
 				options.gpuPositionNode ||
-				options.widthCallback ||
 				options.gradientColor != null ||
 				options.dashCount ||
 				options.positionFn ||
@@ -1598,6 +1830,51 @@ export class MeshLineBillboard extends Mesh {
 		if ( this._built ) this.rebuild()
 	}
 
+	// Whether the shader itself reads arc-length progress on a stored line.
+	_needsShaderProgress( buildOptions ) {
+		const options = this._options
+		return !!(
+			options.needsProgress === true ||
+			( !buildOptions.needsUV && ( options.map || options.alphaMap || options.uvFn ) ) ||
+			options.gradientColor != null ||
+			options.dashCount ||
+			(
+				options.needsProgress !== false &&
+				(
+					options.positionFn ||
+					options.previousFn ||
+					options.nextFn ||
+					options.widthFn ||
+					options.normalFn ||
+					options.colorFn ||
+					options.gradientFn ||
+					options.opacityFn ||
+					options.dashFn ||
+					options.uvFn ||
+					options.vertexFn ||
+					options.fragmentColorFn ||
+					options.fragmentAlphaFn ||
+					options.discardFn
+				)
+			)
+		)
+	}
+
+	// Whether the stored points can also carry the arc-length progress that
+	// gradients, dashes, textures and progress hooks read. Position hooks stay
+	// out: they pair progress with the neighbouring samples' own progress.
+	_canStoreProgress( buildOptions ) {
+		const options = this._options
+		return !!buildOptions.needsProgress && !options.positionFn && !options.previousFn && !options.nextFn
+	}
+
+	// Whether a width callback can ride in `vec4.w` (when no shader progress is
+	// needed) or in a second float buffer beside the points.
+	_canStoreWidth() {
+		const options = this._options
+		return !!options.widthCallback && !options.positionFn && !options.previousFn && !options.nextFn
+	}
+
 	// Whether these options can draw from a storage buffer (see storedShape()).
 	_canStorePositions( buildOptions ) {
 		const options = this._options
@@ -1608,9 +1885,9 @@ export class MeshLineBillboard extends Mesh {
 			options.instanceCount !== -1 ||
 			options.smoothSharpBends ||
 			this._customAttributes ||
-			buildOptions.needsProgress ||
+			( buildOptions.needsProgress && !this._canStoreProgress( buildOptions ) ) ||
 			buildOptions.needsUV ||
-			buildOptions.needsWidth ||
+			( buildOptions.needsWidth && !this._canStoreWidth( buildOptions ) ) ||
 			buildOptions.needsVertexColor ||
 			buildOptions.needsSide
 		)
@@ -1623,17 +1900,72 @@ export class MeshLineBillboard extends Mesh {
 		const shape = wanted && this._canStorePositions( buildOptions ) ? storedShape( this._options.lines ) : null
 		if ( !shape ) return this._releasePositionStorage()
 
+		const hasWidthCallback = !!this._options.widthCallback
+		const shaderProgress = this._needsShaderProgress( buildOptions )
+		const progressInW = shaderProgress
+		const widthInW = !shaderProgress && hasWidthCallback
+		const widthInBuffer = shaderProgress && hasWidthCallback
+
+		const lines = this._options.lines
+		const pointTotal = shape.lineCount * shape.pointsPerLine
+		let progress = null
+		let widths = null
+		if ( hasWidthCallback ) {
+			progress = storedProgressScratch = scratchFor( storedProgressScratch, pointTotal )
+			widths = storedWidthScratch = scratchFor( storedWidthScratch, pointTotal )
+			const single = shape.lineCount === 1 && lines instanceof Float32Array
+			const widthCallback = this._options.widthCallback
+			for ( let line = 0; line < shape.lineCount; line++ ) {
+				const offset = line * shape.pointsPerLine
+				const linePoints = single ? lines : lines[line]
+				const totalLength = scanStoredProgress( linePoints, shape.pointsPerLine, progress, offset )
+				evaluateStoredWidths( progress, offset, shape.pointsPerLine, totalLength, widthCallback, line, widths, progressInW ? progress : null )
+			}
+		}
+
 		let stored = this._positionStorage
 		if ( !stored || stored.lineCount !== shape.lineCount || stored.pointsPerLine !== shape.pointsPerLine ) {
 			this._releasePositionStorage()
-			const buffer = new StorageBufferAttribute( shape.lineCount * shape.pointsPerLine, 4 )
+			const buffer = new StorageBufferAttribute( pointTotal, 4 )
 			stored = this._positionStorage = {
 				...shape,
 				buffer,
 				node: storagePositions( buffer, { pointsPerLine: shape.pointsPerLine, snap: true } ),
+				widthBuffer: null,
+				widthNode: null,
 			}
 		}
-		this._writePositionStorage( this._options.lines )
+
+		if (
+			stored.progressInW !== progressInW ||
+			stored.widthInW !== widthInW ||
+			stored.widthInBuffer !== widthInBuffer
+		) {
+			stored.progressInW = progressInW
+			stored.widthInW = widthInW
+			stored.widthInBuffer = widthInBuffer
+			if ( widthInBuffer && !stored.widthBuffer ) {
+				stored.widthBuffer = new StorageBufferAttribute( pointTotal, 1 )
+				stored.widthNode = storage( stored.widthBuffer, 'float', pointTotal ).toReadOnly()
+			}
+			if ( !widthInBuffer && stored.widthBuffer ) {
+				releaseStorage( this.geometry?._renderer, stored.widthBuffer )
+				stored.widthBuffer = null
+				stored.widthNode = null
+			}
+			const record = getDirectSnapStorage( stored.node )
+			if ( record ) {
+				record.progressInW = progressInW
+				record.widthInW = widthInW
+				record.widthNode = widthInBuffer ? stored.widthNode : null
+			}
+		}
+
+		if ( hasWidthCallback ) {
+			this._commitStoredWithWidths( stored, lines, progress, widths )
+		} else {
+			this._writePositionStorage( lines )
+		}
 		return stored
 	}
 
@@ -1657,25 +1989,72 @@ export class MeshLineBillboard extends Mesh {
 			needsJoinRole: false,
 			needsEndpointMetadata: false,
 			needsProgress: false,
+			needsWidth: false,
 			usage: StaticDrawUsage,
 			frustumCulled: false,
 		} )
 	}
 
 	_releasePositionStorage() {
-		if ( this._positionStorage ) releaseStorage( this.geometry?._renderer, this._positionStorage.buffer )
+		if ( this._positionStorage ) {
+			releaseStorage( this.geometry?._renderer, this._positionStorage.buffer )
+			if ( this._positionStorage.widthBuffer ) releaseStorage( this.geometry?._renderer, this._positionStorage.widthBuffer )
+		}
 		this._positionStorage = null
 		return null
 	}
 
-	_writePositionStorage( lines ) {
-		const { buffer, lineCount, pointsPerLine } = this._positionStorage
-		if ( lineCount === 1 && lines instanceof Float32Array ) {
-			writeStoredPoints( buffer.array, 0, lines, pointsPerLine )
-		} else {
-			for ( let i = 0; i < lineCount; i++ ) writeStoredPoints( buffer.array, i * pointsPerLine, lines[i], pointsPerLine )
+	_commitStoredWithWidths( stored, lines, progress, widths ) {
+		const { buffer, widthBuffer, lineCount, pointsPerLine, widthInW, widthInBuffer } = stored
+		const total = lineCount * pointsPerLine
+		const wSource = widthInW ? widths : progress
+		const single = lineCount === 1 && lines instanceof Float32Array
+		for ( let line = 0; line < lineCount; line++ ) {
+			const offset = line * pointsPerLine
+			writeStoredPointsWithW( buffer.array, offset, single ? lines : lines[line], wSource, offset, pointsPerLine )
 		}
-		buffer.clearUpdateRanges()
+		if ( buffer.updateRanges.length !== 0 ) buffer.clearUpdateRanges()
+		buffer.needsUpdate = true
+		if ( widthInBuffer ) {
+			widthBuffer.array.set( widths.length === total ? widths : widths.subarray( 0, total ) )
+			if ( widthBuffer.updateRanges.length !== 0 ) widthBuffer.clearUpdateRanges()
+			widthBuffer.needsUpdate = true
+		}
+	}
+
+	// Points, progress and widths of a stored line whose width callback is baked
+	// beside them or in `vec4.w`. Every width is evaluated first, so a callback
+	// that rejects a point throws before either buffer changes.
+	_writeStoredWithWidths( lines ) {
+		const stored = this._positionStorage
+		const { lineCount, pointsPerLine, progressInW } = stored
+		const total = lineCount * pointsPerLine
+		const progress = storedProgressScratch = scratchFor( storedProgressScratch, total )
+		const widths = storedWidthScratch = scratchFor( storedWidthScratch, total )
+		const single = lineCount === 1 && lines instanceof Float32Array
+		const widthCallback = this._options.widthCallback
+		for ( let line = 0; line < lineCount; line++ ) {
+			const offset = line * pointsPerLine
+			const linePoints = single ? lines : lines[line]
+			const totalLength = scanStoredProgress( linePoints, pointsPerLine, progress, offset )
+			evaluateStoredWidths( progress, offset, pointsPerLine, totalLength, widthCallback, line, widths, progressInW ? progress : null )
+		}
+		this._commitStoredWithWidths( stored, lines, progress, widths )
+	}
+
+	_writePositionStorage( lines ) {
+		const stored = this._positionStorage
+		if ( stored.widthInW || stored.widthInBuffer ) {
+			this._writeStoredWithWidths( lines )
+			return
+		}
+		const { buffer, lineCount, pointsPerLine, progressInW } = stored
+		if ( lineCount === 1 && lines instanceof Float32Array ) {
+			writeStoredLine( buffer.array, 0, lines, pointsPerLine, progressInW )
+		} else {
+			for ( let i = 0; i < lineCount; i++ ) writeStoredLine( buffer.array, i * pointsPerLine, lines[i], pointsPerLine, progressInW )
+		}
+		if ( buffer.updateRanges.length !== 0 ) buffer.clearUpdateRanges()
 		buffer.needsUpdate = true
 	}
 
@@ -1730,8 +2109,10 @@ export class MeshLineBillboard extends Mesh {
 				instanceCount: stored.lineCount,
 				needsEndpointMetadata: false,
 				needsProgress: false,
+				needsWidth: false,
 			}
 		}
+		if ( !this._options.gpuPositionNode ) return this._options
 		const buildOptions = this._getBuildOptions()
 		if ( this._usesProceduralTemplate( buildOptions ) ) {
 			return {
@@ -1803,14 +2184,18 @@ export class MeshLineBillboard extends Mesh {
 		const stored = this._positionStorage
 		if ( stored ) {
 			if ( stored.lineCount === 1 && positions instanceof Float32Array && positions.length === stored.pointsPerLine * 3 ) {
-				writeStoredPoints( stored.buffer.array, 0, positions, stored.pointsPerLine )
-				stored.buffer.clearUpdateRanges()
+				if ( stored.widthInW || stored.widthInBuffer ) {
+					this._writeStoredWithWidths( positions )
+					this._options.lines = positions
+					return
+				}
+				writeStoredLine( stored.buffer.array, 0, positions, stored.pointsPerLine, stored.progressInW )
+				if ( stored.buffer.updateRanges.length !== 0 ) stored.buffer.clearUpdateRanges()
 				stored.buffer.needsUpdate = true
 				this._options.lines = positions
 				return
 			}
-			const shape = storedShape( positions )
-			if ( shape?.lineCount === stored.lineCount && shape.pointsPerLine === stored.pointsPerLine ) {
+			if ( matchesStoredShape( positions, stored.lineCount, stored.pointsPerLine * 3 ) ) {
 				this._writePositionStorage( positions )
 				this._options.lines = positions
 				return
@@ -1858,7 +2243,7 @@ export class MeshLineBillboard extends Mesh {
 	}
 
 	_setStoredPositionRange( positions, startPoint, { lineIndex = 0 } = {} ) {
-		const { buffer, lineCount, pointsPerLine } = this._positionStorage
+		const { buffer, widthBuffer, lineCount, pointsPerLine, progressInW, widthInW, widthInBuffer } = this._positionStorage
 		const points = flattenPoints( positions )
 		const pointCount = points.length / 3
 		if ( !Number.isInteger( lineIndex ) || lineIndex < 0 || lineIndex >= lineCount ) {
@@ -1881,16 +2266,69 @@ export class MeshLineBillboard extends Mesh {
 			held = true
 			for ( let i = 0; i < points.length && held; i++ ) held = source[startPoint * 3 + i] === points[i]
 		}
-		if ( !held ) {
+
+		const hasWidthCallback = widthInW || widthInBuffer
+		const commitLines = () => {
+			if ( held ) return source
 			if ( lines !== this._ownedLines ) {
 				lines = this._ownedLines = this._options.lines = single ? lines.slice() : lines.map( line => line.slice() )
 			}
-			( single ? lines : lines[lineIndex] ).set( points, startPoint * 3 )
+			const target = single ? lines : lines[lineIndex]
+			target.set( points, startPoint * 3 )
+			return target
+		}
+
+		// Arc length and baked widths depend on the whole line, so validate into
+		// scratch before committing `this._options.lines` or touching storage.
+		if ( hasWidthCallback ) {
+			let candidate = source
+			if ( !held ) {
+				candidate = storedLineScratch = scratchFor( storedLineScratch, pointsPerLine * 3 )
+				candidate.set( source )
+				candidate.set( points, startPoint * 3 )
+			}
+			const progress = storedProgressScratch = scratchFor( storedProgressScratch, pointsPerLine )
+			const widths = storedWidthScratch = scratchFor( storedWidthScratch, pointsPerLine )
+			const totalLength = scanStoredProgress( candidate, pointsPerLine, progress, 0 )
+			evaluateStoredWidths( progress, 0, pointsPerLine, totalLength, this._options.widthCallback, lineIndex, widths, progressInW ? progress : null )
+
+			const committed = commitLines()
+			const pointStart = lineIndex * pointsPerLine
+			writeStoredPointsWithW( buffer.array, pointStart, committed, widthInW ? widths : progress, 0, pointsPerLine )
+			if ( lineCount === 1 ) {
+				buffer.clearUpdateRanges()
+			} else {
+				addStoredUpdateRange( buffer, pointStart * 4, pointsPerLine * 4 )
+			}
+			buffer.needsUpdate = true
+			if ( widthInBuffer ) {
+				widthBuffer.array.set( widths.subarray( 0, pointsPerLine ), pointStart )
+				if ( lineCount === 1 ) {
+					widthBuffer.clearUpdateRanges()
+				} else {
+					addStoredUpdateRange( widthBuffer, pointStart, pointsPerLine )
+				}
+				widthBuffer.needsUpdate = true
+			}
+			return this
+		}
+
+		const committed = commitLines()
+		if ( progressInW ) {
+			const pointStart = lineIndex * pointsPerLine
+			writeStoredPointsWithProgress( buffer.array, pointStart, committed, pointsPerLine )
+			if ( lineCount === 1 ) {
+				buffer.clearUpdateRanges()
+			} else {
+				addStoredUpdateRange( buffer, pointStart * 4, pointsPerLine * 4 )
+			}
+			buffer.needsUpdate = true
+			return this
 		}
 
 		const firstPoint = lineIndex * pointsPerLine + startPoint
 		writeStoredPoints( buffer.array, firstPoint, points, pointCount )
-		buffer.addUpdateRange( firstPoint * 4, pointCount * 4 )
+		addStoredUpdateRange( buffer, firstPoint * 4, pointCount * 4 )
 		buffer.needsUpdate = true
 		return this
 	}

@@ -115,7 +115,11 @@ export async function createHeistRoom( { shadows } ) {
 }
 
 // Distance from origin (the pedestal) to segment A-B in the X/Z plane
-const distToCenter = ( ax, az, bx, bz ) => Math.abs( bx * az - ax * bz ) / Math.hypot( bx - ax, bz - az )
+const distToCenter = ( ax, az, bx, bz ) => {
+	const dx = bx - ax
+	const dz = bz - az
+	return Math.abs( bx * az - ax * bz ) / Math.sqrt( dx * dx + dz * dz )
+}
 const clusteredY = () => 0.2 + Math.pow( random( 0, 1 ), 2.5 ) * ( ROOM_HEIGHT * 0.9 )
 
 export function generateBeams( count ) {

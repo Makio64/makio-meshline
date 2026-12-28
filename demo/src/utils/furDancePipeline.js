@@ -1,7 +1,7 @@
 /**
  * What Fur Dance lays over its picture: ambient occlusion (GTAO), light bounced from one
  * surface onto another (SSGI), SVGF + ReLAX spatio-temporal denoising, motion blur,
- * Karis-prefiltered bloom, audio-reactive VJ grading and a vignette, and how its edges are
+ * Karis-free workgroup compute bloom, audio-reactive VJ grading and a vignette, and how its edges are
  * smoothed: by the renderer's MSAA, or by TAAU, from three-advanced-techniques (MIT, in
  * demo/src/vendor), which gathers jittered frames drawn at the picture's size (TAA) or at
  * half of it (TAAU).
@@ -18,11 +18,14 @@
 import { temporalDenoise } from 'three/addons/tsl/display/DenoiseNode.js'
 import { ao } from 'three/addons/tsl/display/GTAONode.js'
 import { ssgi } from 'three/addons/tsl/display/SSGINode.js'
-import { abs, cameraViewMatrix, clamp, context, dot, float, floor, Fn, getCurrentStack, If, interleavedGradientNoise, isBackgroundDepth, ivec2, length, luminance, max, min, mix, mrt, normalView, output, packNormalToRGB, pass, passTexture, perspectiveDepthToViewZ, rtt, sample, screenCoordinate, screenSize, screenUV, select, setCurrentStack, smoothstep, texture, textureLoad, textureSize, uniform, unpackRGBToNormal, uv, vec2, vec3, vec4, velocity } from 'three/tsl'
-import { CircleGeometry, ClampToEdgeWrapping, HalfFloatType, Layers, LinearFilter, Mesh, MeshBasicNodeMaterial, Node, NodeMaterial, NodeUpdateType, QuadMesh, RendererUtils, RenderPipeline, RenderTarget, RGBAFormat, RGFormat, UnsignedByteType, Vector2 } from 'three/webgpu'
+import { abs, cameraViewMatrix, clamp, dot, float, floor, Fn, getCurrentStack, If, interleavedGradientNoise, isBackgroundDepth, ivec2, length, luminance, max, min, mix, mrt, normalView, output, packNormalToRGB, pass, perspectiveDepthToViewZ, rtt, sample, screenCoordinate, screenSize, screenUV, select, setCurrentStack, smoothstep, textureLoad, textureSize, uniform, unpackRGBToNormal, uv, vec2, vec3, vec4, velocity } from 'three/tsl'
+import { CircleGeometry, HalfFloatType, Layers, Mesh, MeshBasicNodeMaterial, Node, RenderPipeline, RGFormat, UnsignedByteType } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { isMobile } from '@/makio/utils/detect'
+import { createBloomNode } from '@/utils/bloomPipeline'
 import { dither } from '@/utils/dither'
+import { RESOLVED_ONLY } from '@/utils/resolvedOnly'
 import { syncUnjitteredProjection, taau } from '@/vendor/three-advanced-techniques/rendering/taau/TAAUNode.js'
 
 /** The layer of what the plain drawing shows: the fur and a floor made here. */
@@ -41,23 +44,8 @@ const LONGEST = 0.05 // the longest blur, as a part of the picture
 const SOFT_DEPTH = 0.05 // how far apart two points are, as a part of their distance, for one to be fully in front
 const STALL = 0.1 // seconds: the longest frame the stage steps by, after a stall or on a return to the tab
 
-const BLOOM_MIPS = 5
 const LIGHT_SCALE = 0.25 // the occlusion and the bounce are gathered and denoised at a quarter of the picture
-
-const _quadMesh = new QuadMesh()
-const _size = new Vector2()
-let _rendererState
-
-const rtOptions = ( extra = {} ) => ( {
-	depthBuffer: false,
-	type: HalfFloatType,
-	format: RGBAFormat,
-	minFilter: LinearFilter,
-	magFilter: LinearFilter,
-	wrapS: ClampToEdgeWrapping,
-	wrapT: ClampToEdgeWrapping,
-	...extra,
-} )
+const BLOOM_STRENGTH = 0.48 // matches prior Karis 9-pass bloom energy inside ComputeBloomNode's 5-level sum
 
 // Soft highlight shoulder above 0.96 luminance so strong peaks compress cleanly while vivid colors stay punchy.
 const rollHighlights = Fn( ( [col] ) => {
@@ -91,190 +79,6 @@ const karis = c => c.div( luminance( c ).mul( 0.25 ).add( 1 ) )
 const unkaris = c => c.div( float( 1 ).sub( luminance( c ).mul( 0.25 ) ).max( 0.05 ) )
 
 /**
- * 9-pass Jimenez (CoD:AW) progressive downsample + tent-upsample bloom with a Karis
- * inverse-luminance 13-tap prefilter on Pass 0 so 1-px bright fur tips never shimmer or sparkle.
- */
-class KarisBloomNode extends Node {
-	constructor( scenePass, inputNode, strength = 1.45, scatter = 0.6, threshold = 0.92, smoothWidth = 0.12 ) {
-		super( 'vec4' )
-
-		this.scenePass = scenePass
-		this.inputNode = inputNode
-		this.strength = uniform( strength )
-		this.scatter = uniform( scatter )
-		this.threshold = uniform( threshold )
-		this.smoothWidth = uniform( smoothWidth )
-
-		this._downRT = Array.from( { length: BLOOM_MIPS }, () => new RenderTarget( 1, 1, rtOptions() ) )
-		this._upRT = Array.from( { length: BLOOM_MIPS - 1 }, () => new RenderTarget( 1, 1, rtOptions() ) )
-
-		this._downInvSize = Array.from( { length: BLOOM_MIPS }, () => uniform( new Vector2( 1, 1 ) ) )
-		this._upInvSize = Array.from( { length: BLOOM_MIPS - 1 }, () => uniform( new Vector2( 1, 1 ) ) )
-
-		this._downMats = Array.from( { length: BLOOM_MIPS }, ( _, i ) => Object.assign( new NodeMaterial(), { name: `KarisBloomDown_${i}`, fog: false } ) )
-		this._upMats = Array.from( { length: BLOOM_MIPS - 1 }, ( _, i ) => Object.assign( new NodeMaterial(), { name: `KarisBloomUp_${i}`, fog: false } ) )
-
-		this._built = false
-		this._textureNode = passTexture( this, this._upRT[0].texture )
-		this.updateBeforeType = NodeUpdateType.FRAME
-	}
-
-	getTextureNode() {
-		return this._textureNode
-	}
-
-	// Blooms another picture: its passes are built again, from the same shaders, on the next frame.
-	setInput( scenePass, inputNode ) {
-		if ( scenePass === this.scenePass ) return
-		this.scenePass = scenePass
-		this.inputNode = inputNode
-		this._built = false
-	}
-
-	setSize( width, height ) {
-		let w = Math.max( 1, Math.floor( width * 0.5 ) )
-		let h = Math.max( 1, Math.floor( height * 0.5 ) )
-		this._downInvSize[0].value.set( 1 / Math.max( 1, width ), 1 / Math.max( 1, height ) )
-
-		for ( let i = 0; i < BLOOM_MIPS; i++ ) {
-			this._downRT[i].setSize( w, h )
-			if ( i < BLOOM_MIPS - 1 ) this._upRT[i].setSize( w, h )
-			if ( i + 1 < BLOOM_MIPS ) this._downInvSize[i + 1].value.set( 1 / w, 1 / h )
-			w = Math.max( 1, Math.floor( w * 0.5 ) )
-			h = Math.max( 1, Math.floor( h * 0.5 ) )
-		}
-
-		for ( let i = BLOOM_MIPS - 2; i >= 0; i-- ) {
-			const src = i === BLOOM_MIPS - 2 ? this._downRT[BLOOM_MIPS - 1] : this._upRT[i + 1]
-			this._upInvSize[i].value.set( 1 / src.width, 1 / src.height )
-		}
-	}
-
-	updateBefore( frame ) {
-		const { renderer } = frame
-
-		frame.updateBeforeNode( this.scenePass )
-
-		const size = renderer.getDrawingBufferSize( _size )
-		this.setSize( size.width, size.height )
-
-		_rendererState = RendererUtils.resetRendererState( renderer, _rendererState )
-
-		for ( let i = 0; i < BLOOM_MIPS; i++ ) {
-			renderer.setRenderTarget( this._downRT[i] )
-			_quadMesh.material = this._downMats[i]
-			_quadMesh.name = `KarisBloomDown_${i}`
-			_quadMesh.render( renderer )
-		}
-
-		for ( let i = BLOOM_MIPS - 2; i >= 0; i-- ) {
-			renderer.setRenderTarget( this._upRT[i] )
-			_quadMesh.material = this._upMats[i]
-			_quadMesh.name = `KarisBloomUp_${i}`
-			_quadMesh.render( renderer )
-		}
-
-		RendererUtils.restoreRendererState( renderer, _rendererState )
-	}
-
-	setup( builder ) {
-		this.inputNode.build( builder )
-		if ( this._built ) return this._textureNode
-		this._built = true
-
-		const sharedContext = context( builder.getSharedContext() )
-
-		const makeDown = ( srcTex, invSize, useKaris ) => Fn( () => {
-			const uvNode = uv()
-			const ts = invSize
-			const tap = ( dx, dy ) => {
-				const c = srcTex.sample( uvNode.add( ts.mul( vec2( dx, dy ) ) ) ).rgb.max( 0 )
-				if ( !useKaris ) return c
-				return c.mul( smoothstep( this.threshold, this.threshold.add( this.smoothWidth ), luminance( c ) ) )
-			}
-
-			const a = tap( -2, 2 )
-			const b = tap( 0, 2 ).toVar()
-			const c = tap( 2, 2 )
-			const d = tap( -1, 1 )
-			const e = tap( 1, 1 )
-			const f = tap( -2, 0 ).toVar()
-			const g = tap( 0, 0 ).toVar()
-			const h = tap( 2, 0 ).toVar()
-			const i = tap( -1, -1 )
-			const j = tap( 1, -1 )
-			const k = tap( -2, -2 )
-			const l = tap( 0, -2 ).toVar()
-			const m = tap( 2, -2 )
-
-			const g0 = d.add( e ).add( i ).add( j ).mul( 0.25 ).toConst()
-			const g1 = a.add( b ).add( g ).add( f ).mul( 0.25 ).toConst()
-			const g2 = b.add( c ).add( h ).add( g ).mul( 0.25 ).toConst()
-			const g3 = f.add( g ).add( l ).add( k ).mul( 0.25 ).toConst()
-			const g4 = g.add( h ).add( m ).add( l ).mul( 0.25 ).toConst()
-
-			if ( useKaris ) {
-				const w0 = float( 0.5 ).div( luminance( g0 ).add( 1 ) ).toConst()
-				const w1 = float( 0.125 ).div( luminance( g1 ).add( 1 ) ).toConst()
-				const w2 = float( 0.125 ).div( luminance( g2 ).add( 1 ) ).toConst()
-				const w3 = float( 0.125 ).div( luminance( g3 ).add( 1 ) ).toConst()
-				const w4 = float( 0.125 ).div( luminance( g4 ).add( 1 ) ).toConst()
-				const wSum = w0.add( w1 ).add( w2 ).add( w3 ).add( w4 ).max( 1e-5 )
-				const sum = g0.mul( w0 ).add( g1.mul( w1 ) ).add( g2.mul( w2 ) ).add( g3.mul( w3 ) ).add( g4.mul( w4 ) )
-				return vec4( sum.div( wSum ), 1 )
-			}
-
-			return vec4( g0.mul( 0.5 ).add( g1.add( g2 ).add( g3 ).add( g4 ).mul( 0.125 ) ), 1 )
-		} )
-
-		const makeUp = ( smallTex, downTex, invSize, applyStrength ) => Fn( () => {
-			const uvNode = uv()
-			const ts = invSize.mul( 1.25 ).toConst()
-			const s = ( dx, dy ) => smallTex.sample( uvNode.add( ts.mul( vec2( dx, dy ) ) ) ).rgb
-
-			const tent = s( -1, 1 ).add( s( 1, 1 ) ).add( s( -1, -1 ) ).add( s( 1, -1 ) )
-				.add( s( 0, 1 ).add( s( -1, 0 ) ).add( s( 1, 0 ) ).add( s( 0, -1 ) ).mul( 2 ) )
-				.add( s( 0, 0 ).mul( 4 ) )
-				.mul( 1 / 16 )
-
-			const downColor = downTex.sample( uvNode ).rgb
-			const mixed = mix( downColor, tent, this.scatter )
-			return vec4( applyStrength ? mixed.mul( this.strength ) : mixed, 1 )
-		} )
-
-		const downSrcs = [
-			this.inputNode,
-			...this._downRT.slice( 0, -1 ).map( rt => texture( rt.texture ) ),
-		]
-		for ( let i = 0; i < BLOOM_MIPS; i++ ) {
-			const mat = this._downMats[i]
-			mat.contextNode = sharedContext
-			mat.fragmentNode = makeDown( downSrcs[i], this._downInvSize[i], i === 0 )()
-			mat.needsUpdate = true
-		}
-
-		for ( let i = BLOOM_MIPS - 2; i >= 0; i-- ) {
-			const smallTex = texture( i === BLOOM_MIPS - 2 ? this._downRT[BLOOM_MIPS - 1].texture : this._upRT[i + 1].texture )
-			const downTex = texture( this._downRT[i].texture )
-			const mat = this._upMats[i]
-			mat.contextNode = sharedContext
-			mat.fragmentNode = makeUp( smallTex, downTex, this._upInvSize[i], i === 0 )()
-			mat.needsUpdate = true
-		}
-
-		return this._textureNode
-	}
-
-	dispose() {
-		super.dispose()
-		for ( const rt of this._downRT ) rt.dispose()
-		for ( const rt of this._upRT ) rt.dispose()
-		for ( const mat of this._downMats ) mat.dispose()
-		for ( const mat of this._upMats ) mat.dispose()
-	}
-}
-
-/**
  * `floorRadius`: the plain floor's. `set( { aa, ao, gi, blur, bloom, vignette, sound } )` picks how
  * the edges are smoothed (an id of `AA_MODES`) and turns each effect on or off; with MSAA and every
  * effect off the scene renders straight, at no cost. `update( delta )` runs once a frame, after the
@@ -304,9 +108,9 @@ export function createFurDancePipeline( { floorRadius } ) {
 	standIn.setLayers( layers )
 	standIn.transparent = false
 	standIn.setMRT( standInMRT )
-	// At half the size: what reads it works at half the size or less, and a full-size drawing
-	// only costs them more to sample.
-	standIn.setResolutionScale( 0.5 )
+	// At a quarter of the size when motion blur is off (all AO/GI/denoise consumers run at LIGHT_SCALE = 0.25),
+	// bumping to half resolution only while motion blur reads camera-free streaks.
+	standIn.setResolutionScale( 0.25 )
 	const normals = standIn.getTextureNode()
 	const depth = standIn.getTextureNode( 'depth' )
 	const moved = standIn.getTextureNode( 'velocity' )
@@ -326,7 +130,7 @@ export function createFurDancePipeline( { floorRadius } ) {
 
 	// Four samples a pixel: the renderer's own antialiasing.
 	const drawMSAA = () => {
-		const scenePass = pass( scene, camera )
+		const scenePass = pass( scene, camera, RESOLVED_ONLY )
 		const picture = scenePass.getTextureNode( 'output' )
 		return { key: 'msaa', pass: scenePass, picture, raw: picture, nodes: [scenePass] }
 	}
@@ -354,7 +158,7 @@ export function createFurDancePipeline( { floorRadius } ) {
 	const aoPass = ao( depth, sceneNormal, camera )
 	aoPass.resolutionScale = LIGHT_SCALE
 	aoPass.useTemporalFiltering = true
-	aoPass.samples.value = 12
+	aoPass.samples.value = isMobile ? 9 : 12
 	aoPass.radius.value = 0.9
 	aoPass.thickness.value = 1
 
@@ -369,7 +173,7 @@ export function createFurDancePipeline( { floorRadius } ) {
 			giPass.resolutionScale = LIGHT_SCALE
 			giPass.useTemporalFiltering = true
 			giPass.sliceCount.value = 2
-			giPass.stepCount.value = 8
+			giPass.stepCount.value = 6
 			giPass.radius.value = 3
 			giPass.thickness.value = 0.5
 			giPass.aoIntensity.value = 1.35
@@ -473,11 +277,14 @@ export function createFurDancePipeline( { floorRadius } ) {
 		lightKey = key
 		denoiseNode?.dispose()
 		rawLight?.dispose()
-		if ( withGI ) bounceOf( from )
-		// Denoised at the size it was gathered at: the three passes of the denoiser at half the size
-		// cost four times as much, to sharpen what the picture then reads through a bilinear tap.
-		rawLight = rtt( makeRawNode( withAO, withGI ), null, null, { resolutionScale: LIGHT_SCALE, depthBuffer: false, type: HalfFloatType } )
-		denoiseNode = temporalDenoise( rawLight, {
+		rawLight = null
+		if ( withGI ) {
+			bounceOf( from )
+			// Denoised at the size it was gathered at: the three passes of the denoiser at half the size
+			// cost four times as much, to sharpen what the picture then reads through a bilinear tap.
+			rawLight = rtt( makeRawNode( withAO, withGI ), null, null, { resolutionScale: LIGHT_SCALE, depthBuffer: false, type: HalfFloatType } )
+		}
+		denoiseNode = temporalDenoise( withGI ? rawLight : aoPass.getTextureNode(), {
 			depth,
 			normal: sceneNormal,
 			camera,
@@ -485,7 +292,7 @@ export function createFurDancePipeline( { floorRadius } ) {
 			alpha: withAO && withGI,
 			quality: 'fast',
 		} )
-		denoiseNode.iterations = 2
+		denoiseNode.iterations = 1
 		denoiseNode.maxFrames.value = 14
 		denoiseNode.luminancePhi.value = 5
 		denoiseNode.planePhi.value = 0.14
@@ -580,12 +387,21 @@ export function createFurDancePipeline( { floorRadius } ) {
 	const brightness = uniform( 0 )
 	const vignetteAmount = uniform( 0.65 )
 
-	// Highlight bloom across bright fur tips, specular glints, and floor rings, of the picture in use.
-	let bloomPass = null
+	// Highlight bloom in one workgroup compute pass per mip (replaces 9 render-pass Karis bloom).
 	const bloomOf = from => {
-		bloomPass ??= new KarisBloomNode( from.pass, from.picture, 1.45, 0.6, 0.92, 0.12 )
-		bloomPass.setInput( from.pass, from.picture )
-		return bloomPass.getTextureNode()
+		if ( !from.bloom ) {
+			const bloomPass = createBloomNode( from.picture, { renderer, strength: BLOOM_STRENGTH, radius: 0.6, threshold: 0.92 } )
+			bloomPass.smoothWidth.value = 0.12
+			bloomPass.setResolutionScale( isMobile ? 0.35 : 0.5 )
+			const runBloom = bloomPass.updateBefore.bind( bloomPass )
+			bloomPass.updateBefore = frame => {
+				frame.updateBeforeNode( from.pass )
+				bloomPass.strength.value = bloomAmount.value + bloomBoost.value > 0 ? BLOOM_STRENGTH : 0
+				runBloom( frame )
+			}
+			from.bloom = bloomPass
+		}
+		return from.bloom
 	}
 
 	// Audio-reactive gamma / contrast / brightness grade after Stained Glass's vjing.fs.
@@ -606,6 +422,7 @@ export function createFurDancePipeline( { floorRadius } ) {
 			if ( aa !== smoothing ) from.smooth.resetHistory()
 		}
 		smoothing = aa
+		standIn.setResolutionScale( withBlur ? 0.5 : 0.25 )
 		const { picture } = from
 
 		let color = picture.rgb
@@ -653,7 +470,7 @@ export function createFurDancePipeline( { floorRadius } ) {
 		}
 		color = rollHighlights( vjGrade( color ) )
 		if ( withBloom ) {
-			color = color.add( bloomOf( from ).sample( screenUV ).rgb.mul( bloomAmount.add( bloomBoost ) ) )
+			color = color.add( bloomOf( from ).rgb.mul( bloomAmount.add( bloomBoost ) ) )
 		}
 		if ( withVignette ) {
 			// From the middle of the picture, 0, to its corners, 1.
@@ -689,8 +506,8 @@ export function createFurDancePipeline( { floorRadius } ) {
 			standInFloor.removeFromParent()
 			standInFloor.geometry.dispose()
 			standInFloor.material.dispose()
-			const drawn = Object.values( pictures ).flatMap( from => from.nodes )
-			for ( const node of [lit, spread, tiles, denoiseNode, rawLight, bloomPass, giPass, aoPass, standIn, ...drawn] ) node?.dispose()
+			const drawn = Object.values( pictures ).flatMap( from => from.bloom ? [...from.nodes, from.bloom] : from.nodes )
+			for ( const node of [lit, spread, tiles, denoiseNode, rawLight, giPass, aoPass, standIn, ...drawn] ) node?.dispose()
 		},
 	} )
 }

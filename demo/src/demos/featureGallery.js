@@ -23,6 +23,19 @@ const REVEAL_DURATION = 1.1
 const REVEAL_STAGGER = 0.07
 const HOLD_DURATION = 4.5
 const CELL_TILT = 0.22
+const CIRCLE_POINTS = circlePositions( 64 )
+
+// Copies 16 matrix elements and reports whether any changed (no early return so the cache stays current).
+const copyMatrixIfChanged = ( target, source ) => {
+	let changed = false
+	for ( let i = 0; i < 16; i++ ) {
+		if ( target[i] !== source[i] ) {
+			target[i] = source[i]
+			changed = true
+		}
+	}
+	return changed
+}
 
 // A soft navy pool behind the grid gives the glow something to sit in.
 const backgroundGlow = Fn( () => {
@@ -95,6 +108,10 @@ export default class FeatureGalleryExample {
 	// Title of the cell whose code FeatureGallery.vue shows.
 	selected = ref( null )
 	time = 0
+	poseDirty = true
+	labelsDirty = true
+	lastCameraWorld = new Float32Array( 16 )
+	lastCameraProjection = new Float32Array( 16 )
 
 	async init() {
 		await stage3d.initRender( { background: BACKGROUND } )
@@ -128,7 +145,7 @@ export default class FeatureGalleryExample {
 		stage3d.own( () => utils.remove( [drawn, kept] ) )
 
 		const line = new MeshLine()
-			.lines( circlePositions( 64 ), !config.open )
+			.lines( CIRCLE_POINTS, !config.open )
 			// Keeps UVs to the cells that map a texture: discardFn alone would add them to all.
 			.needsUV( false )
 			.discardFn( revealClip )
@@ -193,23 +210,34 @@ export default class FeatureGalleryExample {
 	}
 
 	update = dt => {
-		if ( !reducedMotion.matches ) this.time += dt * 0.001
-		for ( let index = 0; index < CELLS.length; index++ ) {
-			const { group, line } = this.cells[index]
-			// A slow, out-of-phase sway shows the ribbons in perspective; each ring
-			// also turns in place so dashes, gaps and maps keep moving.
-			const seed = index * 1.73
-			group.rotation.x = Math.sin( this.time * 0.5 + seed ) * CELL_TILT
-			group.rotation.y = Math.cos( this.time * 0.37 + seed * 1.31 ) * CELL_TILT
-			line.rotation.z = this.time * ( 0.1 + ( index % 3 ) * 0.035 ) * ( index % 2 === 0 ? -1 : 1 )
+		const animateMotion = !reducedMotion.matches
+		if ( animateMotion ) this.time += dt * 0.001
+		if ( animateMotion || this.poseDirty ) {
+			this.poseDirty = false
+			for ( let index = 0; index < CELLS.length; index++ ) {
+				const { group, line } = this.cells[index]
+				// A slow, out-of-phase sway shows the ribbons in perspective; each ring
+				// also turns in place so dashes, gaps and maps keep moving.
+				const seed = index * 1.73
+				group.rotation.x = Math.sin( this.time * 0.5 + seed ) * CELL_TILT
+				group.rotation.y = Math.cos( this.time * 0.37 + seed * 1.31 ) * CELL_TILT
+				line.rotation.z = this.time * ( 0.1 + ( index % 3 ) * 0.035 ) * ( index % 2 === 0 ? -1 : 1 )
+			}
 		}
-		this.cssRenderer.render( stage3d.scene, stage3d.camera )
+		stage3d.camera.updateMatrixWorld()
+		const viewChanged = copyMatrixIfChanged( this.lastCameraWorld, stage3d.camera.matrixWorld.elements )
+		const projChanged = copyMatrixIfChanged( this.lastCameraProjection, stage3d.camera.projectionMatrix.elements )
+		if ( this.labelsDirty || viewChanged || projChanged ) {
+			this.labelsDirty = false
+			this.cssRenderer.render( stage3d.scene, stage3d.camera )
+		}
 	}
 
 	onResize = () => {
 		const { cameraDistance, columns, itemScale, labelOffset, portrait, positions } = getFeatureGalleryLayout( stage )
 
 		this.columns = columns
+		this.labelsDirty = true
 		this.cssRenderer.setSize( stage.width, stage.height )
 		this.cells.forEach( ( { group, label }, index ) => {
 			const { x, y } = positions[index]

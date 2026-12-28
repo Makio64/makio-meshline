@@ -634,3 +634,77 @@ test( 'a rejected smoothSharpBends() setter leaves later rebuilds the accepted o
 		line.dispose()
 	}
 } )
+
+test( 'picker uses reusable WebGL2 PBO readback with fence polling when WebGL backend is active', async () => {
+	let fbCreates = 0
+	let fbDeletes = 0
+	let pboCreates = 0
+	let pboDeletes = 0
+	let fallbackReads = 0
+	let syncChecks = 0
+	const pixels = new Uint8Array( [1, 0, 0, 255] )
+	const textureGPU = { id: 'tex0' }
+	const gl = {
+		RGBA: 0x1908,
+		UNSIGNED_BYTE: 0x1401,
+		READ_FRAMEBUFFER: 0x8CA8,
+		COLOR_ATTACHMENT0: 0x8CE0,
+		TEXTURE_2D: 0x0DE1,
+		PACK_ALIGNMENT: 0x0D05,
+		PIXEL_PACK_BUFFER: 0x88EB,
+		STREAM_READ: 0x88E1,
+		SYNC_GPU_COMMANDS_COMPLETE: 0x9117,
+		TIMEOUT_EXPIRED: 0x911B,
+		ALREADY_SIGNALED: 0x911A,
+		WAIT_FAILED: 0x911D,
+		createFramebuffer: () => ( { id: ++fbCreates } ),
+		deleteFramebuffer: () => { fbDeletes++ },
+		framebufferTexture2D: () => {},
+		createBuffer: () => ( { id: ++pboCreates } ),
+		deleteBuffer: () => { pboDeletes++ },
+		bindBuffer: () => {},
+		bufferData: () => {},
+		readPixels: () => {},
+		fenceSync: () => ( { id: 1 } ),
+		flush: () => {},
+		clientWaitSync: () => ( ++syncChecks === 1 ? 0x911B : 0x911A ),
+		deleteSync: () => {},
+		getBufferSubData: ( _target, _offset, dst ) => dst.set( pixels ),
+	}
+	const renderer = {
+		...createPickerRenderer( pixels ),
+		readRenderTargetPixelsAsync: async () => {
+			fallbackReads++
+			return pixels
+		},
+		backend: {
+			isWebGLBackend: true,
+			gl,
+			state: {
+				bindFramebuffer: () => {},
+				pixelStorei: () => {},
+			},
+			get: () => ( { textureGPU, glFormat: gl.RGBA, glType: gl.UNSIGNED_BYTE } ),
+		},
+	}
+
+	const scene = new Scene()
+	const camera = new PerspectiveCamera( 60, 1, 0.1, 100 )
+	const line = new MeshLine().build()
+	scene.add( line )
+	const picker = new MeshLinePicker( renderer, scene, camera )
+	picker.add( line )
+
+	const firstHit = await picker.pick( 50, 50 )
+	const secondHit = await picker.pick( 50, 50 )
+	assert.equal( firstHit?.line, line )
+	assert.equal( secondHit?.line, line )
+	assert.equal( fallbackReads, 0 )
+	assert.equal( fbCreates, 1 )
+	assert.equal( pboCreates, 1 )
+
+	picker.dispose()
+	assert.equal( fbDeletes, 1 )
+	assert.equal( pboDeletes, 1 )
+	line.dispose()
+} )

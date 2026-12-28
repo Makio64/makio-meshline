@@ -261,7 +261,10 @@ export default class SurfaceRoadExample {
 		}
 		this.traffic.update( dt )
 		this.editor.update()
-		this.ui.speed = Math.round( this.camera.car.speed * 3.6 )
+		if ( this.ui.view !== 'edit' ) {
+			const speed = Math.round( this.camera.car.speed * 3.6 )
+			if ( speed !== this.ui.speed ) this.ui.speed = speed
+		}
 	}
 
 	setControls( controls ) {

@@ -154,9 +154,12 @@ export default class FlyingBaguettesExample {
 	updatePositions( dt ) {
 		for ( const baguette of this.baguettes ) {
 			baguette.progress = ( baguette.progress + baguette.speed * dt * 0.001 ) % 1
-			for ( let i = 0; i < SEGMENTS; i++ ) {
+			for ( let i = 0, o = 0; i < SEGMENTS; i++, o += 3 ) {
 				const t = ( baguette.progress - i * baguette.spacing + 1 ) % 1
-				baguette.curve.getPoint( t, samplePoint ).toArray( baguette.positions, i * 3 )
+				baguette.curve.getPoint( t, samplePoint )
+				baguette.positions[o] = samplePoint.x
+				baguette.positions[o + 1] = samplePoint.y
+				baguette.positions[o + 2] = samplePoint.z
 			}
 		}
 	}

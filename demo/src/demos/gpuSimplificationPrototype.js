@@ -72,7 +72,7 @@ export default class GpuSimplificationPrototypeExample {
 				extraPhiMouse: false,
 				extraThetaMouse: false,
 			} )
-			createBloomPipeline( { strength: 0.55, radius: 0.3, threshold: 0.15 } )
+			createBloomPipeline( { strength: 0.55, radius: 0.3, threshold: 0.15, opaque: true } )
 
 			this.loadDataset( this.options.datasetId )
 

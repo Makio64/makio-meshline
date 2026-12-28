@@ -10,12 +10,12 @@ import { MathUtils, RenderPipeline, Vector2, Vector3 } from 'three/webgpu'
 import stage3d from '@/makio/three/stage3d'
 import { isMobile } from '@/makio/utils/detect'
 import { createBloomNode } from '@/utils/bloomPipeline'
+import { RESOLVED_ONLY } from '@/utils/resolvedOnly'
 import { SUN_DIRECTION, SUN_GLOW } from '@/utils/ricefieldScenery'
 import { createPaper } from '@/utils/ricefieldVillageTextures'
 
 // How many CSS pixels a texel of the paper covers: its grain shows without being counted.
 const PAPER_TEXEL = 1.4
-const SHAFT_TAPS = isMobile ? 12 : 20
 const _sun = new Vector3()
 const _ahead = new Vector3()
 
@@ -24,7 +24,7 @@ const _ahead = new Vector3()
  * leave it, so what stands against the sun lets long soft rays through toward the viewer.
  * They are rendered at a quarter of the resolution: a shaft has no detail to lose.
  */
-function lightShafts( sceneColor ) {
+function lightShafts( sceneColor, { shaftScale, shaftTaps } ) {
 	const { camera } = stage3d
 	// Where the sun stands on screen, and how much of it there is to see: none of it once it
 	// is behind the camera or far off to one side.
@@ -33,24 +33,25 @@ function lightShafts( sceneColor ) {
 		_sun.copy( SUN_DIRECTION ).multiplyScalar( 1000 ).add( camera.position ).project( camera )
 		sunAt.value.set( _sun.x * 0.5 + 0.5, 0.5 - _sun.y * 0.5 )
 		const ahead = camera.getWorldDirection( _ahead ).dot( SUN_DIRECTION )
-		return MathUtils.smoothstep( ahead, 0.1, 0.6 ) * ( 1 - MathUtils.smoothstep( Math.hypot( _sun.x, _sun.y ), 0.9, 1.7 ) )
+		const screenDist = Math.sqrt( _sun.x * _sun.x + _sun.y * _sun.y )
+		return MathUtils.smoothstep( ahead, 0.1, 0.6 ) * ( 1 - MathUtils.smoothstep( screenDist, 0.9, 1.7 ) )
 	} )
 	// With no sun to see, there is no light to draw out, and the picture is not read at all.
 	const shafts = Fn( () => {
 		const rays = float( 0 ).toVar( 'shaftRays' )
 		If( sunSeen.greaterThan( 0 ), () => {
-			const toSun = sunAt.sub( screenUV )
-			let light = float( 0 )
-			for ( let tap = 0; tap < SHAFT_TAPS; tap++ ) {
-				const along = tap / SHAFT_TAPS
+			const toSun = sunAt.sub( screenUV ).toVar( 'shaftToSun' )
+			const light = float( 0 ).toVar( 'shaftLight' )
+			for ( let tap = 0; tap < shaftTaps; tap++ ) {
+				const along = tap / shaftTaps
 				const bright = smoothstep( 0.6, 1.05, luminance( sceneColor.sample( screenUV.add( toSun.mul( along * 0.94 ) ) ).rgb ) )
-				light = light.add( bright.mul( 1 - along * 0.55 ) )
+				light.addAssign( bright.mul( 1 - along * 0.55 ) )
 			}
-			rays.assign( light.div( SHAFT_TAPS ).mul( sunSeen ) )
+			rays.assign( light.div( shaftTaps ).mul( sunSeen ) )
 		} )
 		return vec4( vec3( rays ), 1 )
 	} )()
-	return rtt( shafts, null, null, { resolutionScale: 0.25, depthBuffer: false } )
+	return rtt( shafts, null, null, { resolutionScale: shaftScale, depthBuffer: false } )
 }
 
 /**
@@ -75,13 +76,16 @@ function finished( picture, shafts, paper ) {
 /** The scene, its bloom, its shafts of light and its finish. `strength`, `radius` and `threshold` are the bloom's. */
 export function createRicefieldPipeline( { strength, radius, threshold } ) {
 	const { renderer, scene, camera } = stage3d
+	const isWebGPU = Boolean( renderer.backend?.isWebGPUBackend )
+	const shaftScale = isMobile && !isWebGPU ? 0.2 : 0.25
+	const shaftTaps = isMobile ? ( isWebGPU ? 10 : 6 ) : 14
 	const renderPipeline = new RenderPipeline( renderer )
-	const scenePass = pass( scene, camera )
+	const scenePass = pass( scene, camera, RESOLVED_ONLY )
 	const sceneColor = scenePass.getTextureNode( 'output' )
 	const bloomPass = createBloomNode( sceneColor, { renderer, strength, radius, threshold } )
-	// A bloom this wide has no detail to lose: a third of the resolution draws the same glow.
-	bloomPass.setResolutionScale( isMobile ? 0.3 : 0.35 )
-	const shafts = lightShafts( sceneColor )
+	// Keep desktop at 0.35: ComputeBloomNode uses fixed texel radii, so lowering scale widens the sun halo.
+	bloomPass.setResolutionScale( isMobile ? ( isWebGPU ? 0.25 : 0.2 ) : 0.35 )
+	const shafts = lightShafts( sceneColor, { shaftScale, shaftTaps } )
 	const paper = createPaper()
 	renderPipeline.outputNode = finished( sceneColor.add( bloomPass ), shafts, paper )
 

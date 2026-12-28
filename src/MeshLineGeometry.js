@@ -203,7 +203,6 @@ export class MeshLineGeometry extends BufferGeometry {
 			needsNext: true,
 			needsUV: false,
 			needsSide: true,
-			needsJoinRole: true,
 			needsProgress: true,
 			needsWidth: false,
 			needsVertexColor: false,

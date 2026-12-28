@@ -114,15 +114,18 @@ const _pier = new Object3D()
 _pier.rotation.order = 'YXZ'
 const _capDown = new Vector3()
 
-const segmentLength = ( points, index ) => Math.hypot(
-	points[index * 3] - points[index * 3 - 3],
-	points[index * 3 + 1] - points[index * 3 - 2],
-	points[index * 3 + 2] - points[index * 3 - 1]
-)
+const segmentLength = ( points, index ) => {
+	const offset = index * 3
+	const dx = points[offset] - points[offset - 3]
+	const dy = points[offset + 1] - points[offset - 2]
+	const dz = points[offset + 2] - points[offset - 1]
+	return Math.sqrt( dx * dx + dy * dy + dz * dz )
+}
 
 /** True when another part of the route runs underneath this deck sample. */
 function isAboveRoad( points, index, x, y, z, half ) {
 	const clearance = half + 1.5
+	const clearanceSq = clearance * clearance
 	const rows = points.length / 3
 	for ( let other = 0; other < rows - 1; other++ ) {
 		if ( Math.abs( other - index ) <= 1 && Math.abs( other + 1 - index ) <= 1 ) continue
@@ -138,7 +141,9 @@ function isAboveRoad( points, index, x, y, z, half ) {
 		const t = lenSq > 1e-6 ? MathUtils.clamp( ( ( x - ax ) * dx + ( z - az ) * dz ) / lenSq, 0, 1 ) : 0
 		const py = ay + dy * t
 		if ( py > y - GIRDER_DEPTH - PIER_MIN_HEIGHT * 0.5 ) continue
-		if ( Math.hypot( ax + dx * t - x, az + dz * t - z ) < clearance ) return true
+		const distX = ax + dx * t - x
+		const distZ = az + dz * t - z
+		if ( distX * distX + distZ * distZ < clearanceSq ) return true
 	}
 	return false
 }
@@ -619,7 +624,7 @@ export class RoadBridge {
 
 			// The crest tucks under the edge of the road, and the slope runs out and down from it to wherever it meets the meadow.
 			const crestY = edge.y - 0.06
-			const outLength = Math.hypot( _in.x, _in.z ) || 1
+			const outLength = Math.sqrt( _in.x * _in.x + _in.z * _in.z ) || 1
 			const outX = -_in.x / outLength
 			const outZ = -_in.z / outLength
 			const reach = slopeReach( edge.x, crestY, edge.z, outX, outZ )
@@ -719,7 +724,7 @@ export class RoadBridge {
 		// Down the road, away from the embankment.
 		let alongX = edges[open * 6] + edges[open * 6 + 3] - edges[standing * 6] - edges[standing * 6 + 3]
 		let alongZ = edges[open * 6 + 2] + edges[open * 6 + 5] - edges[standing * 6 + 2] - edges[standing * 6 + 5]
-		const length = Math.hypot( alongX, alongZ ) || 1
+		const length = Math.sqrt( alongX * alongX + alongZ * alongZ ) || 1
 		alongX /= length
 		alongZ /= length
 		this.placeSection( open + step, _section, 0 )
@@ -842,7 +847,7 @@ export class RoadBridge {
 		this.pierHeads.setMatrixAt( count, _pier.matrix )
 
 		// The shaft stands plumb, and rises into the collar of a leaning head far enough to leave no gap under it.
-		const rise = HEAD_COLLAR * across * Math.hypot( _capDown.x, _capDown.z ) + 0.06
+		const rise = HEAD_COLLAR * across * Math.sqrt( _capDown.x * _capDown.x + _capDown.z * _capDown.z ) + 0.06
 		_pier.rotation.set( 0, yaw, 0 )
 		_pier.position.set( footX, ground - PIER_FOOTING, footZ )
 		_pier.scale.set( across, height + PIER_FOOTING + rise, 1 )

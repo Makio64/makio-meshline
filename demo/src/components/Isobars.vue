@@ -52,18 +52,47 @@ import { LINE_SEGMENTS, pressureToY, SYNOPTIC_STATES, SYSTEM_TYPES } from '@/uti
 
 const point = new Vector3()
 const target = new Vector3()
+const domCache = new WeakMap()
+
+function getCache( element ) {
+	let cache = domCache.get( element )
+	if ( !cache ) {
+		cache = { display: '', x: NaN, y: NaN, text: '' }
+		domCache.set( element, cache )
+	}
+	return cache
+}
 
 // Pin `element` over a world `position`, or hide it once that is behind the camera.
 function pin( element, position, display ) {
+	const cache = getCache( element )
 	position.project( stage3d.camera )
 	if ( position.z > 1 ) {
-		element.style.display = 'none'
+		if ( cache.display !== 'none' ) {
+			element.style.display = 'none'
+			cache.display = 'none'
+		}
 		return
 	}
-	const x = ( position.x + 1 ) * stage.width * 0.5
-	const y = ( 1 - position.y ) * stage.height * 0.5
-	element.style.display = display
-	element.style.transform = `translate(${x.toFixed( 1 )}px, ${y.toFixed( 1 )}px)`
+	const x = Math.round( ( position.x + 1 ) * stage.width * 5 ) * 0.1
+	const y = Math.round( ( 1 - position.y ) * stage.height * 5 ) * 0.1
+	if ( cache.display !== display ) {
+		element.style.display = display
+		cache.display = display
+	}
+	if ( cache.x !== x || cache.y !== y ) {
+		element.style.transform = `translate(${x}px, ${y}px)`
+		cache.x = x
+		cache.y = y
+	}
+}
+
+function setText( element, value ) {
+	const cache = getCache( element )
+	if ( cache.text !== value ) {
+		element.textContent = value
+		cache.text = value
+	}
 }
 
 // A Vue pill rather than createDemoControls, which has no slider.
@@ -96,7 +125,7 @@ export default {
 				const value = Math.round( MathUtils.lerp( from.value, to.value, t ) )
 				point.set( MathUtils.lerp( from.x, to.x, t ), pressureToY( value ) + 0.26, MathUtils.lerp( from.z, to.z, t ) )
 				pin( markers[i], point, 'flex' )
-				markers[i].lastElementChild.textContent = value
+				setText( markers[i].lastElementChild, String( value ) )
 			}
 
 			// hPa value pills on the primary contours, staggered around the rings.
@@ -106,7 +135,7 @@ export default {
 				point.fromArray( track.fromPoints, sample * 3 ).lerp( target.fromArray( track.toPoints, sample * 3 ), t )
 				point.y += 0.08
 				pin( labels[i], point, 'block' )
-				labels[i].textContent = `${track.value} hPa`
+				setText( labels[i], `${track.value} hPa` )
 			}
 		},
 	},

@@ -7,11 +7,11 @@ const pointProgress = points => {
 	const count = points.length / 3
 	const distances = new Float64Array( count )
 	for ( let index = 1; index < count; index++ ) {
-		distances[index] = distances[index - 1] + Math.hypot(
-			points[index * 3] - points[( index - 1 ) * 3],
-			points[index * 3 + 1] - points[( index - 1 ) * 3 + 1],
-			points[index * 3 + 2] - points[( index - 1 ) * 3 + 2]
-		)
+		const offset = index * 3
+		const dx = points[offset] - points[offset - 3]
+		const dy = points[offset + 1] - points[offset - 2]
+		const dz = points[offset + 2] - points[offset - 1]
+		distances[index] = distances[index - 1] + Math.sqrt( dx * dx + dy * dy + dz * dz )
 	}
 	const total = distances[count - 1]
 	if ( !( total > 0 ) ) throw new RangeError( '[roadClearance] Road length must be greater than zero' )
@@ -130,11 +130,20 @@ export function measureRoadSurfaceClearance( points, geometry, heightAt, minimum
 				( pA + pB + pC ) / 3
 			)
 
-			const maxEdge = Math.max(
-				Math.hypot( bx - ax, by - ay, bz - az ),
-				Math.hypot( cx - bx, cy - by, cz - bz ),
-				Math.hypot( ax - cx, ay - cy, az - cz )
-			)
+			const abX = bx - ax
+			const abY = by - ay
+			const abZ = bz - az
+			const bcX = cx - bx
+			const bcY = cy - by
+			const bcZ = cz - bz
+			const caX = ax - cx
+			const caY = ay - cy
+			const caZ = az - cz
+			const maxEdge = Math.sqrt( Math.max(
+				abX * abX + abY * abY + abZ * abZ,
+				bcX * bcX + bcY * bcY + bcZ * bcZ,
+				caX * caX + caY * caY + caZ * caZ
+			) )
 			const divisions = Math.min( 24, Math.ceil( maxEdge / 1.2 ) )
 			if ( divisions > 1 ) {
 				for ( let uStep = 1; uStep < divisions; uStep++ ) {

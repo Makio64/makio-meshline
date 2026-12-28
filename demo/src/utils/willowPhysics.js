@@ -5,17 +5,18 @@
  * the vertex shader in a float texture. createRopeStepper() runs either one at a fixed
  * ceiling on the step size. windAt() is the one wind every part of the scene bends to.
  */
-import { cos, dot, float, Fn, fract, instanceIndex, ivec2, length, Loop, max, min, sin, smoothstep, storage, textureLoad, uniform, vec3, vec4 } from 'three/tsl'
+import { cos, dot, float, Fn, fract, If, instanceIndex, inverseSqrt, ivec2, length, Loop, max, min, sin, smoothstep, storage, textureLoad, uniform, vec3, vec4 } from 'three/tsl'
 import { DataTexture, FloatType, MathUtils, RGBAFormat, StorageBufferAttribute, Vector3 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { isMobile } from '@/makio/utils/detect'
 import { MOUND } from '@/utils/willowTree'
 
 export const POINTS_PER_ROPE = 14
 
-// Two steps per frame at 60 Hz, one at 120 Hz.
-const MAX_STEP_DT = 1 / 110
-const MAX_SUBSTEPS = 4
+// Two steps per frame at 60 Hz, one at 120 Hz; mobile runs one substep at 60 Hz.
+const MAX_STEP_DT = isMobile ? 1 / 58 : 1 / 110
+const MAX_SUBSTEPS = isMobile ? 2 : 4
 const FRAME_DT_SMOOTHING = 0.15
 
 // A leafy withe weighs little: the air carries it along at this rate, and gravity pulls it back.
@@ -109,9 +110,11 @@ function projectGpuLink( positions, baseOffset, aPoint, span, targetLength, stif
 	const a = positions.element( aIndex ).xyz.toVar()
 	const b = positions.element( bIndex ).xyz.toVar()
 	const delta = b.sub( a ).toVar()
-	const distance = max( length( delta ), 0.0001 ).toVar()
+	const distSq = max( dot( delta, delta ), 1e-8 ).toVar()
+	const invDist = inverseSqrt( distSq ).toVar()
+	const distance = distSq.mul( invDist )
 	const error = distance.sub( targetLength )
-	const correction = delta.mul( ( compressOnly ? min( error, 0 ) : error ).div( distance ).mul( stiffness ) ).toVar()
+	const correction = delta.mul( ( compressOnly ? min( error, 0 ) : error ).mul( invDist ).mul( stiffness ) ).toVar()
 
 	positions.element( aIndex ).assign( vec4( a.add( correction.mul( aWeight ) ), 1 ) )
 	positions.element( bIndex ).assign( vec4( b.sub( correction.mul( bWeight ) ), 1 ) )
@@ -147,6 +150,7 @@ export function createRopeSolver( ropes, sim ) {
 	if ( !stage3d.isWebGPU ) {
 		const texture = stage3d.own( new DataTexture( ropes.positions, POINTS_PER_ROPE, ropeCount, RGBAFormat, FloatType ) )
 		return {
+			passes: null,
 			solve() {
 				stepRopesCpu( ropes, sim )
 				texture.needsUpdate = true
@@ -185,15 +189,20 @@ export function createRopeSolver( ropes, sim ) {
 				sin( eddy.y.sub( churn ) ).add( cos( eddy.x.add( churn ) ) ),
 			).mul( gustAt( cur, sim.time ).mul( 0.7 ).add( 0.3 ) ).mul( sim.wind ).mul( EDDIES )
 
-			const offPointer = fromRay( cur, sim.rayOrigin, sim.rayDir ).toVar()
-			const wake = smoothstep( 0, WAKE_RADIUS, length( offPointer ) ).oneMinus().mul( sim.pointerEngage )
-			const offShock = fromRay( cur, sim.shockOrigin, sim.shockDir ).toVar()
-			const shockDist = max( length( offShock ), 0.0001 ).toVar()
-			const blast = smoothstep( 0, SHOCK_RADIUS, shockDist ).oneMinus().mul( sim.shock ).mul( SHOCK_SPEED )
-			const flow = vec3( WIND ).mul( windAt( cur, sim ) )
-				.add( eddies )
-				.add( sim.pointerVelocity.mul( wake.mul( WAKE_PULL ) ) )
-				.add( offShock.div( shockDist ).mul( blast ) )
+			const flow = vec3( WIND ).mul( windAt( cur, sim ) ).add( eddies ).toVar()
+			If( sim.pointerEngage.greaterThan( 0 ), () => {
+				const offPointer = fromRay( cur, sim.rayOrigin, sim.rayDir ).toVar()
+				const wake = smoothstep( 0, WAKE_RADIUS, length( offPointer ) ).oneMinus().mul( sim.pointerEngage )
+				flow.addAssign( sim.pointerVelocity.mul( wake.mul( WAKE_PULL ) ) )
+			} )
+			If( sim.shock.greaterThan( 0 ), () => {
+				const offShock = fromRay( cur, sim.shockOrigin, sim.shockDir ).toVar()
+				const shockDistSq = max( dot( offShock, offShock ), 1e-8 ).toVar()
+				const invShockDist = inverseSqrt( shockDistSq ).toVar()
+				const shockDist = shockDistSq.mul( invShockDist )
+				const blast = smoothstep( 0, SHOCK_RADIUS, shockDist ).oneMinus().mul( sim.shock ).mul( SHOCK_SPEED )
+				flow.addAssign( offShock.mul( invShockDist.mul( blast ) ) )
+			} )
 
 			const next = cur.add( velocity ).add( flow.mul( sim.flowScale ) ).add( vec3( 0, GRAVITY, 0 ).mul( sim.accelerationScale ) ).toVar()
 			prevPositions.element( idx ).assign( vec4( cur, 1 ) )
@@ -217,6 +226,7 @@ export function createRopeSolver( ropes, sim ) {
 	} )().compute( ropeCount ) )
 
 	return {
+		passes: [computeNode],
 		solve: () => stage3d.renderer.compute( computeNode ),
 		pointAt: ( rope, point ) => positions.element( rope.mul( POINTS_PER_ROPE ).add( point ).toUint() ).xyz,
 	}
@@ -326,7 +336,7 @@ export function createRopeStepper( sim, pointer, step ) {
 			lastStepDt = stepDt
 			pointer.sweepRay( ( substep + 1 ) / steps )
 			sim.time.value += stepDt
-			step()
+			step( substep === steps - 1 )
 			sim.shock.value *= Math.exp( -SHOCK_DECAY * stepDt )
 			if ( sim.shock.value < 0.0001 ) sim.shock.value = 0
 		}

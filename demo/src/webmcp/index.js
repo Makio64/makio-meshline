@@ -16,6 +16,43 @@ let dispose = null
 let stage3d = null
 const loadStage = () => import( '@/makio/three/stage3d' ).then( module => ( stage3d = module.default ) )
 
+// llms-full.txt as this site serves it: fetched once, and again after a failure.
+const REFERENCE_PATH = '/llms-full.txt'
+let reference = null
+
+function withSignal( promise, signal ) {
+	if ( !signal ) return promise
+	if ( signal.aborted ) return Promise.reject( signal.reason ?? new DOMException( 'Aborted', 'AbortError' ) )
+	return new Promise( ( resolve, reject ) => {
+		const onAbort = () => reject( signal.reason ?? new DOMException( 'Aborted', 'AbortError' ) )
+		signal.addEventListener( 'abort', onAbort, { once: true } )
+		promise.then(
+			value => {
+				signal.removeEventListener( 'abort', onAbort )
+				resolve( value )
+			},
+			error => {
+				signal.removeEventListener( 'abort', onAbort )
+				reject( error )
+			}
+		)
+	} )
+}
+
+const loadReference = ( { signal } = {} ) => {
+	if ( signal?.aborted ) return withSignal( Promise.resolve(), signal )
+	reference ||= fetch( REFERENCE_PATH )
+		.then( response => {
+			if ( !response.ok ) throw new Error( `llms-full.txt: HTTP ${response.status}` )
+			return response.text()
+		} )
+		.catch( error => {
+			reference = null
+			throw error
+		} )
+	return withSignal( reference, signal )
+}
+
 export function setupWebMcp() {
 	dispose?.()
 	loadStage()
@@ -29,6 +66,8 @@ export function setupWebMcp() {
 		// `objects`: what the demo added to the scene, the only progress sign some demos give.
 		screen: { read: () => ( { ...readScreen( document ), objects: stage3d?.scene?.children.length ?? 0 } ), find: findControl, use: useControl },
 		loadSource: async path => ( await sources[`../${path}`]?.() ) ?? null,
+		loadReference,
+		referencePath: REFERENCE_PATH,
 		getBackend: async () => ( await loadStage() ).backend,
 		getTitle: () => document.title,
 		origin: window.location.origin

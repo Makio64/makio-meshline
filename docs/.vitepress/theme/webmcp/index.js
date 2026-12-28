@@ -10,6 +10,25 @@ const DEMO_URL = 'https://meshline-demo.makio.io/'
 
 let dispose = null
 
+function withSignal( promise, signal ) {
+	if ( !signal ) return promise
+	if ( signal.aborted ) return Promise.reject( signal.reason ?? new DOMException( 'Aborted', 'AbortError' ) )
+	return new Promise( ( resolve, reject ) => {
+		const onAbort = () => reject( signal.reason ?? new DOMException( 'Aborted', 'AbortError' ) )
+		signal.addEventListener( 'abort', onAbort, { once: true } )
+		promise.then(
+			value => {
+				signal.removeEventListener( 'abort', onAbort )
+				resolve( value )
+			},
+			error => {
+				signal.removeEventListener( 'abort', onAbort )
+				reject( error )
+			}
+		)
+	} )
+}
+
 export function setupWebMcp( { router, siteData } ) {
 	dispose?.()
 	const referencePath = '/llms-full.txt'
@@ -17,7 +36,8 @@ export function setupWebMcp( { router, siteData } ) {
 	const tools = createDocsTools( {
 		loadPages: () => import( './pages.data.js' ).then( module => module.data ),
 		loadReference: ( { signal } = {} ) => {
-			reference ||= fetch( withBase( referencePath ), { signal } )
+			if ( signal?.aborted ) return withSignal( Promise.resolve(), signal )
+			reference ||= fetch( withBase( referencePath ) )
 				.then( response => {
 					if ( !response.ok ) throw new Error( `llms-full.txt: HTTP ${response.status}` )
 					return response.text()
@@ -26,7 +46,7 @@ export function setupWebMcp( { router, siteData } ) {
 					reference = null
 					throw error
 				} )
-			return reference
+			return withSignal( reference, signal )
 		},
 		navigate: href => router.go( withBase( href ) ),
 		getCurrentPath: () => router.route.path.slice( siteData.value.base.length - 1 ),

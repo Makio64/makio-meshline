@@ -95,8 +95,9 @@ const isCovered = () => {
 	if ( !box?.width ) return false
 	const screen = window.innerWidth * window.innerHeight
 	const isLayer = element => {
+		if ( element.tagName === 'CANVAS' ) return true
 		const rect = element.getBoundingClientRect()
-		return element.tagName === 'CANVAS' || rect.width * rect.height > screen * 0.8
+		return rect.width * rect.height > screen * 0.8
 	}
 	const inset = 6
 	const points = [[box.left + inset, box.top + inset], [box.right - inset, box.top + inset], [box.left + box.width / 2, box.top + box.height / 2], [box.left + inset, box.bottom - inset], [box.right - inset, box.bottom - inset]]
@@ -180,12 +181,15 @@ onBeforeUnmount( () => {
 	font 400 12px/1.45 'Inter', system-ui, -apple-system, sans-serif
 	text-align center
 	opacity 0
+	visibility hidden
 	transform translateY( 4px )
-	transition opacity 0.35s ease, transform 0.35s ease
+	transition opacity 0.35s ease, transform 0.35s ease, visibility 0s linear 0.35s
 
 .is-telling .CodeButton-about
 	opacity 1
+	visibility visible
 	transform none
+	transition opacity 0.35s ease, transform 0.35s ease, visibility 0s
 
 .CodeButton-bar
 	display inline-flex

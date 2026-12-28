@@ -66,7 +66,7 @@ test( 'Isobar Contours upload only what changes', async () => {
 test( 'Venus compiles its pipelines on a hidden frame before the reveal starts', async () => {
 	const init = method( await read( 'demo/src/demos/venus.js' ), 'async init' )
 	const steps = [
-		'this.createLine( ringsA, ringsB )',
+		'this.createLines( statues )',
 		'createBloomPipeline(',
 		'stage3d.render()',
 		'await stage3d.renderer.backend.device?.queue.onSubmittedWorkDone()',
@@ -76,12 +76,31 @@ test( 'Venus compiles its pipelines on a hidden frame before the reveal starts',
 	assert.ok( steps.every( ( index, i ) => index !== -1 && ( i === 0 || steps[i - 1] < index ) ), `build, render, wait for the GPU, then fade in: ${steps}` )
 } )
 
-test( 'Venus builds its ray-casting BVH with the default split strategy', async () => {
+test( 'Venus cuts its outlines straight from the triangles', async () => {
 	const rings = await read( 'demo/src/utils/venusContourRings.js' )
 
-	// SAH with one triangle per leaf added 60–95 ms to start-up, for rays cast only while sampling the rings.
-	assert.match( rings, /new MeshBVH\( mergeGeometries\( parts \), \{ indirect: true \} \)/ )
-	assert.doesNotMatch( stripComments( rings ), /\bSAH\b|targetLeafSize|maxLeafTris/ )
+	// Rays needed a BVH of both statues first, and missed whatever an arm or a fold hid from the axis.
+	assert.match( rings, /sliceMesh\(/ )
+	assert.doesNotMatch( stripComments( rings ), /MeshBVH|Raycaster|raycast/ )
+} )
+
+test( 'scene passes let go of their multisampled buffers once resolved', async () => {
+	const names = ['bloomPipeline', 'roadPipeline', 'ricefieldPipeline', 'furDancePipeline', 'bambooGroveLight', 'surfaceRoadCockpit']
+	for ( const name of names ) assert.match( await read( `demo/src/utils/${name}.js` ), /(pass\( scene, camera, |new RenderTarget\()[^\n]*\bRESOLVED_ONLY\b/, name )
+
+	// An effect that reads the depth of its pass needs the samples of it kept.
+	assert.match( await read( 'demo/src/utils/bloomPipeline.js' ), /storeMultisampledDepthBuffer: depth \}/ )
+	assert.match( await read( 'demo/src/utils/windTunnelStage.js' ), /createBloomPipeline\( \{[^}]*\bdepth: true\b/ )
+	assert.match( await read( 'demo/src/utils/willowPipeline.js' ), /pass\( scene, camera, \{ storeMultisampledColorBuffer: false \} \)/ )
+} )
+
+test( 'a mirror floor is drawn for the stage camera, with only the mip levels its blur reads', async () => {
+	const mirror = await read( 'demo/src/utils/mirrorFloor.js' )
+	// Read only inside an `rtt()`, a reflector would draw for the camera of that quad.
+	assert.match( mirror, /reflection\.reflector\.build\( builder \)/ )
+	assert.match( mirror, /limitMirrorLevels\( reflection, Math\.ceil\( blur \) \+ 1 \)/ )
+	assert.match( await read( 'demo/src/utils/windTunnelStage.js' ), /limitMirrorLevels\( mirror, Math\.ceil\( FLOOR_BLUR \) \+ 1 \)/ )
+	assert.match( await read( 'demo/src/utils/surfaceStudio.js' ), /createMirrorFloor\(/ )
 } )
 
 test( 'Willow measures links and clamps speed without Math.hypot()', async () => {
@@ -132,4 +151,59 @@ test( 'Fur Dance draws its dense smooth coat in the view only and keeps shadow p
 	assert.match( source, /fur\.far = new MeshLine\(\)\s+\.instances\( count >> 1 \)/ )
 	assert.match( source, /fur\.far\.layers\.set\( STAND_IN_LAYER \)/ )
 	assert.match( source, /light\.shadow\.camera\.layers\.set\( 0 \)\s+light\.shadow\.camera\.layers\.enable\( STAND_IN_LAYER \)/ )
+} )
+
+test( 'ComputeBloomNode caches sizes and dispatches, skips zero-strength bloom, and tiles level 0 in workgroup memory', async () => {
+	const source = await read( 'demo/src/utils/computeBloom.js' )
+	const updateBefore = method( source, 'updateBefore' )
+	const setSize = method( source, 'setSize' )
+	const level0 = method( source, '_level0Kernel' )
+
+	assert.match( setSize, /if \( !this\._sizeDirty && width === this\._sizeWidth && height === this\._sizeHeight && this\._resolutionScale === this\._sizeScale \) return/ )
+	assert.match( updateBefore, /if \( this\.strength\.value <= 0 \)/ )
+	assert.match( updateBefore, /renderer\.compute\( this\._dispatches \)/ )
+	assert.doesNotMatch( updateBefore, /\.map\(/ )
+	assert.match( level0, /workgroupArray\( 'vec4', total \)/ )
+	assert.equal( ( level0.match( /workgroupBarrier\(\)/g ) || [] ).length, 3 )
+	assert.doesNotMatch( source, /_brightRow\(/ )
+} )
+
+test( 'createBloomPipeline keeps RGBA16F by default, supports opt-in opaque RG11B10UFloat, and desktop mirrorFloor uses native mipmap bundles', async () => {
+	const bloom = await read( 'demo/src/utils/bloomPipeline.js' )
+	const mirror = await read( 'demo/src/utils/mirrorFloor.js' )
+
+	assert.match( bloom, /opaque = false,/ )
+	assert.match( bloom, /opaque && renderer\.backend\.isWebGPUBackend && renderer\.hasFeature\?\.\( 'rg11b10ufloat-renderable' \)/ )
+	assert.match( bloom, /if \( node\.strength\.value <= 0 \)/ )
+	assert.match( mirror, /reflector\( \{ resolutionScale: scale, generateMipmaps: !isMobile, bounces: false, depth: true \} \)/ )
+	assert.doesNotMatch( stripComments( mirror ), /\.pow\( 1\.2 \)/ )
+	for ( const path of ['demo/src/demos/waves.js', 'demo/src/demos/gpuPath.js', 'demo/src/demos/gpuSimplificationPrototype.js'] ) {
+		assert.match( await read( path ), /createBloomPipeline\( \{[^}]*\bopaque: true\b/ )
+	}
+} )
+
+test( 'Swarm pipeline optimizations remain active across Fur Dance, Surface Road, Wind Tunnel, and Ricefield', async () => {
+	const furPipeline = await read( 'demo/src/utils/furDancePipeline.js' )
+	assert.match( furPipeline, /createBloomNode\(/ )
+	assert.doesNotMatch( furPipeline, /\bKarisBloomNode\b/ )
+	assert.match( furPipeline, /denoiseNode\.iterations = 1/ )
+	assert.match( furPipeline, /standIn\.setResolutionScale\( withBlur \? 0\.5 : 0\.25 \)/ )
+
+	const roadPipeline = await read( 'demo/src/utils/roadPipeline.js' )
+	assert.match( roadPipeline, /const aoScale = 0\.35/ )
+	assert.match( roadPipeline, /normalPass\.setResolutionScale\( aoScale \)/ )
+	assert.match( roadPipeline, /denoisePass\.iterations = 1/ )
+	const roadGizmos = await read( 'demo/src/utils/surfaceRoadGizmos.js' )
+	assert.match( roadGizmos, /export const overlayMaterial = color => new MeshBasicNodeMaterial\( \{ color, transparent: true,/ )
+
+	const windTunnelStage = await read( 'demo/src/utils/windTunnelStage.js' )
+	assert.match( windTunnelStage, /const bakeProbe = mirrorTunnel\(/ )
+	assert.match( windTunnelStage, /return async \( isDisposed = \(\) => false \) => \{/ )
+	assert.match( windTunnelStage, /try \{[\s\S]*if \( isDisposed\(\) \) return[\s\S]*probe\.update\( renderer, scene \)[\s\S]*\} finally \{/ )
+	assert.match( windTunnelStage, /reflector\( \{ resolutionScale: isMobile \? 0\.16 : 0\.5, generateMipmaps: !isMobile, bounces: false \} \)/ )
+	assert.doesNotMatch( stripComments( windTunnelStage ), /stage\.onUpdate\.add/ )
+
+	const ricefieldPipeline = await read( 'demo/src/utils/ricefieldPipeline.js' )
+	assert.match( ricefieldPipeline, /const light = float\( 0 \)\.toVar\( 'shaftLight' \)/ )
+	assert.match( ricefieldPipeline, /light\.addAssign\(/ )
 } )

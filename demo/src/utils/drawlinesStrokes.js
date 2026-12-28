@@ -26,7 +26,13 @@ export function createPreviewPath() {
 
 export function addStrokePoint( stroke, { x, y } ) {
 	const last = stroke.at( -1 )
-	if ( !last || Math.hypot( x - last.x, y - last.y ) > 0.01 ) stroke.push( { x, y, time: performance.now() } )
+	if ( !last ) {
+		stroke.push( { x, y, time: performance.now() } )
+		return
+	}
+	const dx = x - last.x
+	const dy = y - last.y
+	if ( dx * dx + dy * dy > 0.0001 ) stroke.push( { x, y, time: performance.now() } )
 }
 
 export function createStrokePath( stroke ) {
@@ -41,7 +47,9 @@ function retimeFastStroke( stroke ) {
 	if ( duration >= 120 ) return
 	let distance = 0
 	for ( let i = 1; i < stroke.length; i++ ) {
-		distance += Math.hypot( stroke[i].x - stroke[i - 1].x, stroke[i].y - stroke[i - 1].y )
+		const dx = stroke[i].x - stroke[i - 1].x
+		const dy = stroke[i].y - stroke[i - 1].y
+		distance += Math.sqrt( dx * dx + dy * dy )
 		stroke[i].time = stroke[0].time + distance * 90
 	}
 }

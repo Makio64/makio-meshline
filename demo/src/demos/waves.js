@@ -13,7 +13,7 @@ import { createBloomPipeline } from '@/utils/bloomPipeline'
 import { linePoints, times } from '@/utils/points'
 
 const LINE_COUNT = 56
-const POINTS_PER_LINE = 180
+const POINTS_PER_LINE = 128
 const SEA_WIDTH = 72
 const SEA_NEAR = 36
 const SEA_FAR = -36
@@ -72,7 +72,7 @@ export default class WavesExample {
 
 		this.createSea()
 		this.createSun()
-		createBloomPipeline( { strength: 0.45, radius: 0.5, threshold: 0.3 } )
+		createBloomPipeline( { strength: 0.45, radius: 0.5, threshold: 0.3, opaque: true } )
 	}
 
 	createSea() {

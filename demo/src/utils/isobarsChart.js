@@ -51,7 +51,11 @@ export const pressureToY = hPa => ( hPa - BASE_PRESSURE ) * 0.022
 
 const gridX = ix => ( ix / GRID_X - 0.5 ) * WORLD_WIDTH
 const gridZ = iz => ( iz / GRID_Z - 0.5 ) * WORLD_DEPTH
-const distance = ( a, b ) => Math.hypot( a[0] - b[0], a[1] - b[1] )
+const distance = ( a, b ) => {
+	const dx = a[0] - b[0]
+	const dz = a[1] - b[1]
+	return Math.sqrt( dx * dx + dz * dz )
+}
 
 const edgeFade = ( value, size ) => MathUtils.smoothstep( 1 - Math.abs( value ) / ( size * 0.48 ), 0, 0.22 )
 
@@ -225,7 +229,9 @@ function resampleContour( { points } ) {
 	let total = 0
 	for ( let i = 0; i < count; i++ ) {
 		const next = ( i + 1 ) % count
-		total += Math.hypot( points[next * 3] - points[i * 3], points[next * 3 + 2] - points[i * 3 + 2] )
+		const dx = points[next * 3] - points[i * 3]
+		const dz = points[next * 3 + 2] - points[i * 3 + 2]
+		total += Math.sqrt( dx * dx + dz * dz )
 		cumulative[i + 1] = total
 	}
 
@@ -264,7 +270,7 @@ function resampleContour( { points } ) {
 	for ( let s = 0; s < LINE_SEGMENTS; s++ ) {
 		const dx = ring[s * 3] - cx
 		const dz = ring[s * 3 + 2] - cz
-		const radius = Math.hypot( dx, dz ) || 1
+		const radius = Math.sqrt( dx * dx + dz * dz ) || 1
 		const theta = ( s / LINE_SEGMENTS ) * TWO_PI
 		re += ( dx * Math.cos( theta ) + dz * Math.sin( theta ) ) / radius
 		im += ( dz * Math.cos( theta ) - dx * Math.sin( theta ) ) / radius

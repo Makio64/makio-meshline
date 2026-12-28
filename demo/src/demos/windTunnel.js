@@ -11,11 +11,11 @@
  * over it, and Schlieren draws the trails a second time, as air density instead of light.
  */
 import { MeshLine, storagePositions } from 'makio-meshline'
-import { abs, cameraPosition, clamp, cos, dot, exp, float, floor, Fn, If, instanceIndex, length, max, mix, normalize, sin, smoothstep, sqrt, storage, uint, uniform, vec2, vec3, vec4 } from 'three/tsl'
+import { abs, cameraPosition, clamp, cos, dot, exp, float, floor, Fn, If, instanceIndex, length, max, min, mix, normalize, sin, smoothstep, sqrt, storage, uint, uniform, vec2, vec3, vec4 } from 'three/tsl'
 import { AdditiveBlending, Color, GreaterDepth, MathUtils, StorageBufferAttribute, Vector2 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
-import { reducedMotion } from '@/makio/utils/detect'
+import { isMobile, reducedMotion } from '@/makio/utils/detect'
 import { onMove } from '@/makio/utils/input/mouse'
 import { createDemoControls } from '@/utils/demoControls'
 import { WebGPURequiredError } from '@/utils/demoFailure'
@@ -49,7 +49,7 @@ import { createSmokeGlow } from '@/utils/windTunnelGlow'
 import { createLinesPanel } from '@/utils/windTunnelPanel'
 import { createPressureMap } from '@/utils/windTunnelPressure'
 import { createSchlierenView } from '@/utils/windTunnelSchlieren'
-import { createTunnelStage } from '@/utils/windTunnelStage'
+import { createTunnelStage, MAIN_ONLY } from '@/utils/windTunnelStage'
 
 // What the tunnel shows: its smoke, the pressure of the air on the bodywork, or the air itself through schlieren optics.
 const VIEWS = [
@@ -65,7 +65,7 @@ const MODES = [
 ]
 
 // Milliseconds between two samples of a trail at base wind speed.
-const SAMPLE_MS = 10
+const SAMPLE_MS = isMobile ? 16 : 10
 // Flow seconds a filament takes from the nozzle to the collector.
 const TRANSIT = ( Z_SPAWN - Z_RESET ) / FLOW_SPEED
 
@@ -133,6 +133,8 @@ export default class WindTunnelExample {
 		if ( !stage3d.isWebGPU ) {
 			throw new WebGPURequiredError( 'Wind Tunnel advects its streamlines against a 3D SDF in WebGPU compute shaders, and this browser is running the WebGL2 fallback.' )
 		}
+		stage3d.camera.layers.enable( MAIN_ONLY )
+		stage3d.own( () => stage3d.camera.layers.disable( MAIN_ONLY ) )
 
 		stage3d.orbit( 8.2, {
 			target: [0, 0.6, -0.4],
@@ -152,13 +154,20 @@ export default class WindTunnelExample {
 
 		// The light the smoke gives off around the car, which the stage lights the bodywork and the floor with.
 		this.glow = createSmokeGlow()
-		const { group, rakeBar, lens } = createTunnelStage( carRoot, this.glow, this.look )
+		const { group, rakeBar, lens, bakeProbe } = createTunnelStage( carRoot, this.glow, this.look )
 		this.rakeBar = rakeBar
 		stage3d.add( group )
 		this.schlieren = createSchlierenView( carRoot, lens )
 
 		this.initStreamlines( carRoot )
 		this.initUi()
+		if ( this.disposed ) return
+		await bakeProbe( () => this.disposed )
+		if ( this.disposed ) return
+		await stage3d.renderer.compileComputeAsync?.( this.computeBatch )
+		if ( this.disposed ) return
+		stage3d.render()
+		await stage3d.renderer.backend.device?.queue.onSubmittedWorkDone()
 	}
 
 	initStreamlines( carRoot ) {
@@ -265,8 +274,9 @@ export default class WindTunnelExample {
 		// smoke long before it reaches the car, and speeds it up over the roof.
 		const bodyWash = Fn( ( [p, wind, centerY] ) => {
 			const q = p.sub( vec3( BODY_CENTER.x, centerY, BODY_CENTER.z ) ).div( BODY_RADII ).toVar()
-			const r = max( length( q ), 1 ).toVar()
-			const dir = normalize( q.add( vec3( 0, 0, 1e-4 ) ) ).toVar()
+			const qLen = length( q ).toVar()
+			const r = max( qLen, 1 ).toVar()
+			const dir = q.div( max( qLen, 1e-4 ) ).toVar()
 			const w = wind.div( BODY_RADII ).toVar()
 			const dipole = dir.mul( dot( w, dir ).mul( 3 ) ).sub( w ).div( r.mul( r ).mul( r ).mul( 2 ) )
 			return dipole.mul( BODY_RADII ).negate()
@@ -274,8 +284,8 @@ export default class WindTunnelExample {
 
 		// vec4( velocity, speed ) of the air at `p`, for a filament that rides `shell`
 		// above the bodywork: the smoke slides over the car as a thin layered sheet.
-		const airflow = Fn( ( [p, shell] ) => {
-			const wind = vec3( this.uCrosswind, 0, -FLOW_SPEED ).mul( this.uWind ).toVar()
+		const airflow = ( p, shell, flow ) => {
+			const { wind, windSpeed, invSpeedScale, wakeForce } = flow
 			const vel = wind.toVar()
 
 			const sdf = sampleSdf( p ).toVar()
@@ -297,7 +307,7 @@ export default class WindTunnelExample {
 			// there, over crests and down the far side of the canopy, until the tail lets it go.
 			const vn = dot( vel, sdf.xyz ).toVar()
 			const hold = smoothstep( HUG_RANGE, 0, gap ).toVar()
-			const settle = gap.mul( length( wind ) ).mul( look.cling ).mul( HUG_RATE ).negate().toVar()
+			const settle = gap.mul( windSpeed ).mul( look.cling ).mul( HUG_RATE ).negate().toVar()
 			const pull = vn.lessThan( settle ).select( hold, hold.mul( alongside ).mul( notTransom ) )
 			vel.addAssign( sdf.xyz.mul( settle.sub( vn ).mul( pull ) ) )
 			// Squeezed against the bodywork, it speeds up.
@@ -313,26 +323,26 @@ export default class WindTunnelExample {
 				const x = p.x.sub( drift ).toVar()
 				const onset = smoothstep( 0, 1.4, behind ).toVar()
 				const shadow = smoothstep( 1.6, 0.7, abs( x ) ).mul( smoothstep( 1.9, 1.05, p.y ) ).mul( onset ).toVar()
-				const force = this.uWind.pow( 1.35 ).mul( look.turbulence ).toVar()
 
 				vel.z.mulAssign( shadow.mul( exp( behind.mul( -0.16 ) ) ).mul( 0.42 ).oneMinus() )
 
 				// Vortex cores trail off the wingtips and climb gently down the wake.
 				const coreY = float( 0.82 ).add( behind.mul( 0.07 ) ).toVar()
 				const dy = p.y.sub( coreY ).toVar()
-				const spin = onset.mul( exp( behind.mul( -0.08 ) ) ).mul( force ).mul( 1.45 ).toVar()
+				const spin = onset.mul( exp( behind.mul( -0.08 ) ) ).mul( wakeForce ).mul( 1.45 ).toVar()
 				for ( const side of [-1, 1] ) {
 					const dx = x.sub( side * 0.62 ).toVar()
 					const r2 = dx.mul( dx ).add( dy.mul( dy ) ).add( 0.07 ).toVar()
+					const spinOverR2 = spin.div( r2 ).toVar()
 					// Negated `side` gives upwash between the endplates; outside the core,
 					// downward motion is softened and pulled inward so strands coil instead of dropping.
-					const turn = spin.div( r2 ).mul( -side ).toVar()
+					const turn = spinOverR2.mul( -side ).toVar()
 					const lift = dx.mul( turn )
-					vel.x.subAssign( dy.mul( turn ).add( dx.mul( spin.div( r2 ).mul( 0.28 ) ) ) )
-					vel.y.addAssign( max( lift, lift.mul( 0.25 ) ).sub( dy.mul( spin.div( r2 ).mul( 0.22 ) ) ) )
+					vel.x.subAssign( dy.mul( turn ).add( dx.mul( spinOverR2.mul( 0.28 ) ) ) )
+					vel.y.addAssign( max( lift, lift.mul( 0.25 ) ).sub( dy.mul( spinOverR2.mul( 0.22 ) ) ) )
 				}
 
-				const gust = shadow.mul( smoothstep( 0.2, 3.5, behind ) ).mul( force ).mul( 0.75 ).toVar()
+				const gust = shadow.mul( smoothstep( 0.2, 3.5, behind ) ).mul( wakeForce ).mul( 0.75 ).toVar()
 				const phase = p.z.mul( 1.7 ).add( this.uTime.mul( 5.2 ) ).toVar()
 				const waveY = cos( phase.mul( 0.85 ).sub( x.mul( 2.6 ) ) ).add( cos( phase.mul( 2.1 ).add( x.mul( 3.7 ) ) ).mul( 0.45 ) ).toVar()
 				vel.x.addAssign( sin( phase.add( p.y.mul( 2.9 ) ) ).add( sin( phase.mul( 2.3 ).sub( p.y.mul( 4.1 ) ) ).mul( 0.45 ) ).mul( gust ) )
@@ -340,8 +350,8 @@ export default class WindTunnelExample {
 			} )
 
 			// Speed against the tunnel's own, eased so a gale still shows where the car quickens it.
-			return vec4( vel, length( vel ).div( this.uWind.pow( 0.6 ).mul( FLOW_SPEED ) ) )
-		} )
+			return vec4( vel, length( vel ).mul( invSpeedScale ) )
+		}
 
 		// Pressure coefficient where the air slides over the bodywork at `p`, which faces `normal`:
 		// 1 where it stops, 0 at the tunnel's own speed, negative where it runs faster (Bernoulli).
@@ -371,18 +381,27 @@ export default class WindTunnelExample {
 			const base = instanceIndex.mul( trailLen ).toVar()
 			const nozzle = nozzles.element( instanceIndex ).toVar()
 
-			const p = positions.element( base.add( this.head ) ).xyz.toVar()
+			const prevHead = this.head.add( trailLen ).sub( this.uTurn ).bitAnd( trailMask ).toVar()
+			const p = positions.element( base.add( prevHead ) ).xyz.toVar()
 			// Each filament keeps its own laminar shell height over the bodywork.
 			const shell = float( SURFACE_CLEARANCE ).add( float( instanceIndex ).mul( 0.618034 ).fract().mul( 0.045 ) ).toVar()
 			const dt = this.uStepDt.mul( mix( look.speed.x, look.speed.y, draw( 0.754877 ) ) ).toVar()
 
-			const air0 = airflow( p, shell ).toVar()
+			const wind = vec3( this.uCrosswind, 0, -FLOW_SPEED ).mul( this.uWind ).toVar()
+			const flow = {
+				wind,
+				windSpeed: length( wind ).toVar(),
+				invSpeedScale: float( 1 ).div( this.uWind.pow( 0.6 ).mul( FLOW_SPEED ) ).toVar(),
+				wakeForce: this.uWind.pow( 1.35 ).mul( look.turbulence ).toVar(),
+			}
+
+			const air0 = airflow( p, shell, flow ).toVar()
 			const mid = p.add( air0.xyz.mul( dt.mul( 0.5 ) ) ).toVar()
 			const sdfMid = sampleSdf( mid ).toVar()
 			If( sdfMid.w.lessThan( shell ), () => {
 				mid.addAssign( sdfMid.xyz.mul( shell.sub( sdfMid.w ) ) )
 			} )
-			const air = airflow( mid, shell ).toVar()
+			const air = airflow( mid, shell, flow ).toVar()
 			const next = vec4( p.add( air.xyz.mul( dt ) ), air.w ).toVar()
 
 			// Never inside the filament's shell or under the floor.
@@ -401,9 +420,9 @@ export default class WindTunnelExample {
 				skin.assign( vec4( 0, 1, 0, 2 ) )
 			} )
 
-			// `uTurn` is 1 on the steps that add a sample; on the others the newest
-			// sample is rewritten in place, so the head glides at any refresh rate.
-			const slot = base.add( this.head.add( this.uTurn ).bitAnd( trailMask ) ).toVar()
+			// `uTurn` is 1 on the steps that add a sample (`head` advances before dispatch); on the others
+			// the newest sample is rewritten in place, so the head glides at any refresh rate.
+			const slot = base.add( this.head ).toVar()
 			positions.element( slot ).assign( next )
 			skins.element( slot ).assign( skin )
 		} )().compute( INSTANCE_COUNT ) )
@@ -431,8 +450,7 @@ export default class WindTunnelExample {
 		// Colour of the smoke at `progress` of filament `id`'s trail, from the speed
 		// of the air that carried it: stalled → free stream → white where it slides
 		// over the body → gold at the fastest.
-		const smokeColor = ( progress, id ) => {
-			const state = trailSample( progress, id ).toVar()
+		const smokeColorFromState = ( state, progress, id ) => {
 			const stream = mix( look.stalled, look.stream, smoothstep( 0.5, 0.9, state.w ) )
 			const sliding = mix( stream, look.sliding, smoothstep( 1, 1.2, state.w ) )
 			const tint = mix( sliding, look.peak, smoothstep( 1.3, 1.55, state.w ) )
@@ -445,6 +463,7 @@ export default class WindTunnelExample {
 			const shape = fadingTail( body.x ).mul( 0.7 ).add( smoothstep( 0.04, 0, body.x ).mul( 0.8 ) )
 			return tint.mul( shape ).mul( body.y ).mul( energy ).mul( glow )
 		}
+		const smokeColor = ( progress, id ) => smokeColorFromState( trailSample( progress, id ).toVar(), progress, id )
 		// The wire of filament `id`: its core bright, the strands around it faint.
 		const wireColor = ( progress, id ) => smokeColor( progress, id ).mul( isCore( id ).select( 0.5, 0.18 ) )
 
@@ -452,13 +471,22 @@ export default class WindTunnelExample {
 		// is and half on the way to the one before it, so a trail lights the paint as a stroke, not a row of beads.
 		this.gatherGlow = stage3d.own( Fn( () => {
 			const id = instanceIndex.div( trailLen ).toVar()
-			const progress = float( instanceIndex.bitAnd( trailMask ) ).div( TRAIL_LENGTH - 1 ).toVar()
-			const here = trailSample( progress, id ).xyz.toVar()
-			const before = trailSample( progress.add( 1 / ( TRAIL_LENGTH - 1 ) ).min( 1 ), id ).xyz
-			const light = wireColor( progress, id ).mul( 0.5 ).toVar()
-			this.glow.add( here, light )
-			this.glow.add( mix( here, before, 0.5 ), light )
+			const slotAge = instanceIndex.bitAnd( trailMask ).toVar()
+			const progress = float( slotAge ).div( TRAIL_LENGTH - 1 ).toVar()
+			const base = id.mul( trailLen ).toVar()
+			const slot = base.add( this.head.add( trailLen ).sub( slotAge ).bitAnd( trailMask ) )
+			const state = readPositions.element( slot ).toVar()
+			const light = smokeColorFromState( state, progress, id ).mul( isCore( id ).select( 0.5, 0.18 ) ).mul( 0.5 ).toVar()
+			If( light.x.add( light.y ).add( light.z ).greaterThan( 1e-4 ), () => {
+				const prevAge = min( slotAge.add( uint( 1 ) ), trailMask )
+				const prevSlot = base.add( this.head.add( trailLen ).sub( prevAge ).bitAnd( trailMask ) )
+				const here = state.xyz
+				const before = readPositions.element( prevSlot ).xyz
+				this.glow.add( here, light )
+				this.glow.add( mix( here, before, 0.5 ), light )
+			} )
 		} )().compute( TOTAL_POINTS ) )
+		this.computeBatch = [this.integrateNode, this.gatherGlow, ...this.glow.passes]
 
 		// What the same smoke weighs for the schlieren view, against still air: it is
 		// a little denser by itself, denser still where the air slows and its pressure
@@ -522,15 +550,22 @@ export default class WindTunnelExample {
 		} )
 		const mirrored = smoke( INSTANCE_COUNT, wireWidth, progress => wireColor( progress ).mul( reflectance( progress ) ), sharp, { fold } )
 		mirrored.material.depthFunc = GreaterDepth
+		mirrored.layers.set( MAIN_ONLY )
 
 		// The schlieren view draws the trails once more, in a scene of its own where
 		// a line adds the density of its smoke instead of light: the same two lines,
-		// wider and softer, which the optics then turn into relief.
-		const { scene } = this.schlieren
-		for ( const line of [
-			smoke( INSTANCE_COUNT, wireWidth.mul( 3 ), smokeDensity, soft, { scene } ),
-			smoke( NOZZLE_COUNT, look.halo.mul( 0.34 ), progress => smokeDensity( progress ).mul( 0.22 ), soft, { scene } ),
-		] ) line.material.depthTest = false
+		// wider and softer, which the optics then turn into relief. Built lazily on
+		// first switch to Schlieren so Smoke startup avoids 2 extra pipeline compiles.
+		let schlierenBuilt = false
+		this.ensureSchlierenLines = () => {
+			if ( schlierenBuilt ) return
+			schlierenBuilt = true
+			const { scene } = this.schlieren
+			for ( const line of [
+				smoke( INSTANCE_COUNT, wireWidth.mul( 3 ), smokeDensity, soft, { scene } ),
+				smoke( NOZZLE_COUNT, look.halo.mul( 0.34 ), progress => smokeDensity( progress ).mul( 0.22 ), soft, { scene } ),
+			] ) line.material.depthTest = false
+		}
 	}
 
 	initUi() {
@@ -607,6 +642,7 @@ export default class WindTunnelExample {
 		const { id, label } = VIEWS[this.view]
 		this.controls.setLabel( 'view', label )
 		this.pressure.set( id === 'pressure' )
+		if ( id === 'schlieren' ) this.ensureSchlierenLines?.()
 		this.schlieren.set( id === 'schlieren' )
 	}
 
@@ -633,14 +669,20 @@ export default class WindTunnelExample {
 			const turn = this.sinceSample >= sampleMs
 			this.uTurn.value = turn ? 1 : 0
 			this.uTime.value += this.uStepDt.value
-			stage3d.renderer.compute( this.integrateNode )
 			if ( turn ) {
 				this.sinceSample -= sampleMs
 				this.head.value = ( this.head.value + 1 ) % TRAIL_LENGTH
 			}
+			// Batch the final integration step with glow gather/resolve/clear into one compute pass.
+			if ( step === steps - 1 ) {
+				stage3d.renderer.compute( this.computeBatch )
+			} else {
+				stage3d.renderer.compute( this.integrateNode )
+			}
 		}
+	}
 
-		// The smoke lights the car from where it now is.
-		stage3d.renderer.compute( [this.gatherGlow, ...this.glow.passes] )
+	dispose() {
+		this.disposed = true
 	}
 }

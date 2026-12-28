@@ -105,6 +105,7 @@ export class RoadEditor {
 
 	/** Handles and gizmos keep their size on screen, and a point the road cannot take beats. */
 	update() {
+		if ( !this.enabled ) return
 		this.gizmos.faceCamera()
 		const beat = reducedMotion.matches ? 1 : 1 + Math.sin( performance.now() * 0.008 ) * 0.14
 		for ( const handle of this.handles ) {

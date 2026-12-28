@@ -54,21 +54,29 @@ export function createPressureMap( carRoot, skinPressure ) {
 		return result
 	} )().toVar()
 
+	// Attach the pressure shader nodes lazily on first activation so Smoke view compiles faster at startup.
+	const targets = []
 	carRoot.traverse( ( { material } ) => {
 		if ( !material?.isMeshPhysicalNodeMaterial ) return
-		// The map glows a little, so it reads the same on the lit and the shaded side; the lacquer still mirrors the smoke over it.
-		// A finish with a colour of its own, like the carbon weave, keeps it under the map.
-		material.colorNode = mix( ( material.colorNode ?? materialColor ).rgb, skin.rgb.mul( 0.55 ), skin.a )
-		material.emissiveNode = mix( material.emissiveNode, material.emissiveNode.mul( 0.3 ).add( skin.rgb.mul( 0.42 ) ), skin.a )
+		targets.push( { material, baseColor: material.colorNode ?? materialColor, baseEmissive: material.emissiveNode } )
 	} )
 
 	const legend = createLegend()
+	let attached = false
 	let on = false
 	let progress = 0
 
 	return {
 		amount,
 		set( value ) {
+			if ( value && !attached ) {
+				attached = true
+				for ( const { material, baseColor, baseEmissive } of targets ) {
+					material.colorNode = mix( baseColor.rgb, skin.rgb.mul( 0.55 ), skin.a )
+					material.emissiveNode = mix( baseEmissive, baseEmissive.mul( 0.3 ).add( skin.rgb.mul( 0.42 ) ), skin.a )
+					material.needsUpdate = true
+				}
+			}
 			on = value
 			legend?.element.classList.toggle( 'is-hidden', !on )
 		},

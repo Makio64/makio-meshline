@@ -1,3 +1,4 @@
+import * as THREE from 'three/webgpu'
 import { LoadingManager, NoToneMapping, PCFShadowMap, PerspectiveCamera, Scene, WebGPURenderer } from 'three/webgpu'
 
 import { keepCoreModeOnWebKit, resizeIfChanged } from '../../standalone/webkitStartup'
@@ -30,6 +31,8 @@ class Stage3D {
 				const forceWebGL = params.has( 'webgl' )
 				const powerPreference = resolvePowerPreference( window.location?.search ?? '' )
 				const earlyDevice = forceWebGL ? undefined : await consumeEarlyWebGPUDevice()
+				const wantsTiming = params.has( 'timing' )
+				const GPUTimerCtor = THREE.GPUTimer
 				const renderer = new WebGPURenderer( {
 					antialias: true,
 					alpha: false,
@@ -37,8 +40,8 @@ class Stage3D {
 					...( earlyDevice ? { device: earlyDevice } : {} ),
 					// `?webgl` exercises every demo's WebGL2 fallback on a WebGPU browser.
 					forceWebGL,
-					// `?timing` records GPU pass durations into `renderer.info.*.timestamp`.
-					trackTimestamp: params.has( 'timing' ),
+					// `?timing` records GPU pass durations (r187 uses `trackTimestamp`; r188+ uses `GPUTimer`).
+					...( wantsTiming && !GPUTimerCtor ? { trackTimestamp: true } : {} ),
 				} )
 				this.renderer = renderer
 
@@ -56,6 +59,11 @@ class Stage3D {
 
 				await renderer.init()
 				keepCoreModeOnWebKit( renderer, 4 )
+				this._gpuTimer = wantsTiming && GPUTimerCtor ? new GPUTimerCtor( renderer ) : null
+				this._gpuTimerPending = false
+				this._gpuTimerFrame = 0
+				this._trackLegacyTimestamps = !GPUTimerCtor && renderer.backend?.trackTimestamp === true
+				this.gpuTime = null
 				this.isWebGPU = renderer.backend?.isWebGPUBackend === true
 				if ( this.isWebGPU ) {
 					if ( !globalThis.__pipelineCapture ) cacheShaderModules( renderer.backend.device )
@@ -175,6 +183,8 @@ class Stage3D {
 		}
 
 		this.resetScene()
+		this._gpuTimerFrame = 0
+		this.gpuTime = null
 		this.renderer?.setClearColor( 0x000000 )
 	}
 
@@ -197,16 +207,32 @@ class Stage3D {
 	}
 
 	render = () => {
-		if ( this.renderPipeline ) {
-			this.renderPipeline.render()
-		} else {
-			this.renderer.render( this.scene, this.camera )
-		}
-		// Timestamp pools only hold a couple of thousand queries, so drain them
-		// every frame; each resolve reports the latest frame's GPU time.
-		if ( this.renderer.backend?.trackTimestamp ) {
-			this.renderer.resolveTimestampsAsync( 'render' )
-			this.renderer.resolveTimestampsAsync( 'compute' )
+		const timer = this._gpuTimer && !this._gpuTimerPending && ( this._gpuTimerFrame++ % 15 === 0 ) ? this._gpuTimer : null
+		if ( timer ) timer.begin()
+		try {
+			if ( this.renderPipeline ) {
+				this.renderPipeline.render()
+			} else {
+				this.renderer.render( this.scene, this.camera )
+			}
+		} finally {
+			if ( timer ) {
+				this._gpuTimerPending = true
+				timer.end().then( ms => {
+					this._gpuTimerPending = false
+					if ( ms !== null && this.renderer ) {
+						this.gpuTime = ms
+						this.renderer.info.render.timestamp = ms
+						this.renderer.info.compute.timestamp = 0
+					}
+				} ).catch( () => {
+					this._gpuTimerPending = false
+				} )
+			} else if ( this._trackLegacyTimestamps ) {
+				// Timestamp pools only hold a couple of thousand queries on r187, so drain them every frame.
+				this.renderer.resolveTimestampsAsync( 'render' )
+				this.renderer.resolveTimestampsAsync( 'compute' )
+			}
 		}
 	}
 
@@ -280,6 +306,11 @@ class Stage3D {
 		this.renderer?.dispose()
 		this.renderer?.domElement.remove()
 		this.renderer = null
+		this._gpuTimer = null
+		this._gpuTimerPending = false
+		this._gpuTimerFrame = 0
+		this._trackLegacyTimestamps = false
+		this.gpuTime = null
 		this._warmPromise = null
 		this._sizeState = { pixelRatio: 0, width: 0, height: 0 }
 		this.control = null

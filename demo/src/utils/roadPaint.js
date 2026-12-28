@@ -76,11 +76,13 @@ export function pinnedRowDistances( points, anchors, period = DASH_PERIOD ) {
 	return distances
 }
 
-const rowLength = ( points, row ) => Math.hypot(
-	points[row * 3] - points[row * 3 - 3],
-	points[row * 3 + 1] - points[row * 3 - 2],
-	points[row * 3 + 2] - points[row * 3 - 1]
-)
+const rowLength = ( points, row ) => {
+	const offset = row * 3
+	const dx = points[offset] - points[offset - 3]
+	const dy = points[offset + 1] - points[offset - 2]
+	const dz = points[offset + 2] - points[offset - 1]
+	return Math.sqrt( dx * dx + dy * dy + dz * dz )
+}
 
 /** A function from metres travelled along `points` to the pinned paint distance, or null without two controls. */
 function createPaintPin( points, anchors, period ) {
@@ -164,20 +166,21 @@ export function createRoadPaintTexture() {
 			const py = y / 4
 			const ix = Math.floor( px )
 			const iy = Math.floor( py )
-			let nearest = Infinity
+			let nearestSq = Infinity
 			let stone = 0
 			for ( let dy = -1; dy <= 1; dy++ ) {
 				for ( let dx = -1; dx <= 1; dx++ ) {
 					const cellX = ( ix + dx ) & 63
 					const cellY = ( iy + dy ) & 63
-					const sx = ix + dx + hash( cellX, cellY, 17 )
-					const sy = iy + dy + hash( cellX, cellY, 31 )
-					const distance = Math.hypot( px - sx, py - sy )
-					if ( distance >= nearest ) continue
-					nearest = distance
+					const distX = px - ( ix + dx + hash( cellX, cellY, 17 ) )
+					const distY = py - ( iy + dy + hash( cellX, cellY, 31 ) )
+					const distSq = distX * distX + distY * distY
+					if ( distSq >= nearestSq ) continue
+					nearestSq = distSq
 					stone = hash( cellX, cellY, 53 )
 				}
 			}
+			const nearest = Math.sqrt( nearestSq )
 			const aggregate = 0.23 + stone * 0.54 - smooth( Math.min( 1, nearest / 0.8 ) ) * 0.16
 			const offset = ( y * size + x ) * 4
 			data[offset] = Math.round( aggregate * 255 )

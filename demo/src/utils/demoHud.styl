@@ -25,7 +25,8 @@
 	text-wrap balance
 	pointer-events none
 	user-select none
-	transition opacity .3s ease, transform .3s ease
+	visibility visible
+	transition opacity .3s ease, transform .3s ease, visibility 0s
 	&::before
 		content ''
 		flex 0 0 auto
@@ -36,7 +37,9 @@
 		box-shadow 0 0 10px var(--demo-accent)
 	&.is-hidden
 		opacity 0
+		visibility hidden
 		transform translateY(-4px)
+		transition opacity .3s ease, transform .3s ease, visibility 0s linear .3s
 	@media (min-width 721px)
 		&.is-below
 			top calc(68px + var(--sait, 0px))

@@ -1,15 +1,20 @@
-/** Staging of the Metallic Tube demo: the baked reflection studio and the floor. */
-import { color, mix, positionLocal, smoothstep, uv, vec3 } from 'three/tsl'
-import { AdditiveBlending, BackSide, Mesh, MeshBasicNodeMaterial, MeshStandardNodeMaterial, PlaneGeometry, PMREMGenerator, Scene, SphereGeometry } from 'three/webgpu'
+/** Staging of the Metallic Tube demo: the baked reflection studio, the backdrop and the floor. */
+import { color, exp, length, mix, positionLocal, positionWorld, smoothstep, uniform, uv, vec3 } from 'three/tsl'
+import { AdditiveBlending, BackSide, Mesh, MeshBasicNodeMaterial, PlaneGeometry, PMREMGenerator, Scene, SphereGeometry } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { createMirrorFloor, mirroredBackdrop } from '@/utils/mirrorFloor'
 
-// Softboxes for the reflection studio: [x, y, z, width, height, color, intensity].
+// Softboxes for the reflection studio: [x, y, z, width, height, color, intensity]. Tall strips all
+// around, so from any side the chrome mirrors streaks of light with darkness between them.
 const STUDIO_SOFTBOXES = [
-	[0, 9, 1.5, 14, 7, 0xe8f0ff, 2.4],
-	[-9, 1.8, -2.5, 2.4, 10, 0x36d9ff, 1.2],
-	[9, 2.2, 2.5, 2.4, 10, 0xff477e, 1.1],
-	[1.5, 1.2, -10, 9, 2, 0xffc857, 0.9],
+	[0, 9, 1.5, 14, 5, 0xe8f0ff, 3.4],
+	[-9, 2, -3, 2.2, 11, 0x36d9ff, 3],
+	[-4, 2, 8.5, 1.6, 11, 0xffffff, 2.2],
+	[4, 2, -9, 2.2, 11, 0xffc857, 2.4],
+	[9, 2, 3, 2.2, 11, 0xff477e, 2.8],
+	[7, 1, -6, 1, 9, 0xffffff, 1.6],
+	[-7, 1, 5, 1, 9, 0x7c8cff, 1.8],
 ]
 
 // Bake a small studio (dark floor, soft horizon, softboxes tinted like the
@@ -51,12 +56,22 @@ export function createStudioEnvironment() {
 	return target.texture
 }
 
-export function createFloor() {
-	const floor = new Mesh(
-		new PlaneGeometry( 24, 24 ),
-		new MeshStandardNodeMaterial( { color: 0x0e1320, roughness: 0.72, metalness: 0.14 } )
-	)
-	floor.rotation.x = -Math.PI * 0.5
-	floor.position.y = -2.7
+const LACQUER = vec3( 0.004, 0.005, 0.009 )
+
+// The wall at `height`, the sine of the angle above the horizon: a faint blue glow on near-black.
+const wall = height => mix( LACQUER, vec3( 0.012, 0.018, 0.05 ), smoothstep( 0, 0.35, height ).mul( exp( height.sub( 0.35 ).max( 0 ).mul( -3 ) ) ) )
+
+export function createBackdrop() {
+	stage3d.scene.backgroundNode = mirroredBackdrop( wall, LACQUER )
+}
+
+/** Black lacquer that mirrors the knot, with a pool of each lamp's colour under it. */
+export function createLacquerFloor( lights ) {
+	const pools = lights.reduce( ( sum, light ) => {
+		const away = length( positionWorld.sub( uniform( light.position ) ) )
+		return sum.add( color( light.color ).mul( exp( away.mul( -0.75 ) ).mul( 0.5 ) ) )
+	}, LACQUER )
+	const floor = createMirrorFloor( { radius: 34, color: pools, pool: 0, fade: 5, blur: 3.5, strength: 0.85, edge: false, resolutionScale: 0.35, dither: false } )
+	floor.position.y = -2.3
 	stage3d.add( floor )
 }

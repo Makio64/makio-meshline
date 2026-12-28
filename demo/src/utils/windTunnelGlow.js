@@ -1,21 +1,24 @@
 /** Light of the Wind Tunnel's smoke: a coarse volume of the glow its trails give off around the car, gathered by compute every frame. None of it is MeshLine API. */
-import { atomicAdd, exp, float, Fn, If, instanceIndex, int, ivec2, ivec3, length, Loop, max, min, smoothstep, storage, texture, texture3D, textureStore, uint, vec2, vec3, vec4 } from 'three/tsl'
+import { atomicAdd, clamp, float, Fn, If, instanceIndex, int, ivec2, ivec3, length, localId, Loop, max, min, smoothstep, storage, texture, texture3D, textureStore, uint, vec2, vec3, vec4, workgroupArray, workgroupBarrier, workgroupId } from 'three/tsl'
 import { HalfFloatType, Storage3DTexture, StorageBufferAttribute, StorageTexture } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { isMobile } from '@/makio/utils/detect'
 
-// The box around the car that holds the light, in metres, and its cells: about 6 cm each.
+// The box around the car that holds the light, in metres, and its cells: about 6 cm each (coarser on mobile).
 const MIN = [-1.6, 0, -3.2]
 const MAX = [1.6, 1.92, 3.2]
-const CELLS = [52, 32, 104]
+const CELLS = isMobile ? [40, 24, 80] : [52, 32, 104]
 const CELL_COUNT = CELLS[0] * CELLS[1] * CELLS[2]
 const SIZE = MAX.map( ( high, axis ) => high - MIN[axis] )
+const INV_SIZE = SIZE.map( size => 1 / size )
 // Atomics only add integers, so the light is summed in fixed point.
 const SCALE = 4096
 // A 1 2 1 binomial on each axis: the light of a cell spreads over its neighbours, as a glow does.
 const SPREAD = [1, 2, 1]
 // Samples a ray takes through the box when it gathers the light the air scatters.
-const RAY_STEPS = 16
+const RAY_STEPS = isMobile ? 10 : 16
+const INV_RAY_STEPS = 1 / RAY_STEPS
 // The floor under the box gets a map of its own: each column of cells summed, the smoke near the floor
 // counting most (e times less every POOL_RISE metres up), then spread POOL_SPREAD metres (a Gaussian's
 // sigma) around, as the light of smoke a little way up spreads before it lands.
@@ -25,9 +28,13 @@ const POOL_SPREAD = 0.2
 const FLOOR_FADE = [0.12, 0.15]
 const FLOOR_CELLS = CELLS[0] * CELLS[2]
 const COLUMN_CELLS = Math.min( CELLS[1], Math.ceil( POOL_RISE * 4 / ( SIZE[1] / CELLS[1] ) ) )
+const COLUMN_STEP = -SIZE[1] / CELLS[1] / POOL_RISE
+const COLUMN_START_WEIGHT = Math.exp( 0.5 * COLUMN_STEP ) / SCALE
+const COLUMN_DECAY = Math.exp( COLUMN_STEP )
 const SIGMA = POOL_SPREAD / ( SIZE[0] / CELLS[0] )
 const RADIUS = Math.ceil( SIGMA * 2.5 )
-const SPREAD_TOTAL = Array.from( { length: RADIUS * 2 + 1 }, ( _, k ) => Math.exp( -0.5 * ( ( k - RADIUS ) / SIGMA ) ** 2 ) ).reduce( ( sum, weight ) => sum + weight )
+const SPREAD_WEIGHTS = Array.from( { length: RADIUS + 1 }, ( _, k ) => Math.exp( -0.5 * ( k / SIGMA ) ** 2 ) )
+const INV_SPREAD_TOTAL = 1 / ( SPREAD_WEIGHTS[0] + 2 * SPREAD_WEIGHTS.slice( 1 ).reduce( ( sum, weight ) => sum + weight, 0 ) )
 
 /**
  * The glow of the smoke around the car. Call `add( position, light )` from a compute kernel for each
@@ -47,28 +54,60 @@ export function createSmokeGlow() {
 
 	const cellIndex = ( x, y, z ) => z.mul( CELLS[0] * CELLS[1] ).add( y.mul( CELLS[0] ) ).add( x )
 
-	// One thread per cell: blur the sums into the volume, fading out towards the walls of the box, so that
-	// what reads it never sees where the box ends.
+	// Cooperative 4x4x4 workgroup shared-memory tile blur: load the 6x6x6 neighborhood (216 cells) once
+	// per workgroup (~3.4 global loads/thread vs 81), then evaluate the [1, 2, 1]^3 stencil from shared memory.
+	const resolveTile = workgroupArray( 'vec3', 216 )
 	const resolve = stage3d.own( Fn( () => {
-		const x = int( instanceIndex.mod( CELLS[0] ) ).toVar()
-		const y = int( instanceIndex.div( CELLS[0] ).mod( CELLS[1] ) ).toVar()
-		const z = int( instanceIndex.div( CELLS[0] * CELLS[1] ) ).toVar()
-		const near = ( value, offset, cells ) => max( min( value.add( offset ), int( cells - 1 ) ), int( 0 ) )
+		const lx = int( localId.x ).toConst()
+		const ly = int( localId.y ).toConst()
+		const lz = int( localId.z ).toConst()
+		const t = lz.mul( int( 16 ) ).add( ly.mul( int( 4 ) ) ).add( lx ).toConst()
+		const bx = int( workgroupId.x ).mul( int( 4 ) ).toConst()
+		const by = int( workgroupId.y ).mul( int( 4 ) ).toConst()
+		const bz = int( workgroupId.z ).mul( int( 4 ) ).toConst()
 
-		const light = vec3( 0 ).toVar()
-		for ( const dz of [-1, 0, 1] ) {
-			for ( const dy of [-1, 0, 1] ) {
-				for ( const dx of [-1, 0, 1] ) {
-					const index = uint( cellIndex( near( x, dx, CELLS[0] ), near( y, dy, CELLS[1] ), near( z, dz, CELLS[2] ) ) ).mul( 3 ).toVar()
-					const weight = SPREAD[dx + 1] * SPREAD[dy + 1] * SPREAD[dz + 1] / ( 64 * SCALE )
-					light.addAssign( vec3( float( summed.element( index ) ), float( summed.element( index.add( 1 ) ) ), float( summed.element( index.add( 2 ) ) ) ).mul( weight ) )
+		for ( let pass = 0; pass < 4; pass++ ) {
+			const idx = t.add( int( pass * 64 ) ).toConst()
+			const load = () => {
+				const tx = idx.mod( int( 6 ) ).toConst()
+				const ty = idx.div( int( 6 ) ).mod( int( 6 ) ).toConst()
+				const tz = idx.div( int( 36 ) ).toConst()
+				const gx = clamp( bx.add( tx ).sub( int( 1 ) ), int( 0 ), int( CELLS[0] - 1 ) )
+				const gy = clamp( by.add( ty ).sub( int( 1 ) ), int( 0 ), int( CELLS[1] - 1 ) )
+				const gz = clamp( bz.add( tz ).sub( int( 1 ) ), int( 0 ), int( CELLS[2] - 1 ) )
+				const gIdx = uint( cellIndex( gx, gy, gz ) ).mul( uint( 3 ) ).toConst()
+				resolveTile.element( idx ).assign( vec3( float( summed.element( gIdx ) ), float( summed.element( gIdx.add( uint( 1 ) ) ) ), float( summed.element( gIdx.add( uint( 2 ) ) ) ) ).div( SCALE ) )
+			}
+			if ( pass < 3 ) load()
+			else If( idx.lessThan( int( 216 ) ), load )
+		}
+		workgroupBarrier()
+
+		const x = bx.add( lx ).toConst()
+		const y = by.add( ly ).toConst()
+		const z = bz.add( lz ).toConst()
+		If( x.lessThan( int( CELLS[0] ) ).and( y.lessThan( int( CELLS[1] ) ) ).and( z.lessThan( int( CELLS[2] ) ) ), () => {
+			const cx = lx.add( int( 1 ) ).toConst()
+			const cy = ly.add( int( 1 ) ).toConst()
+			const cz = lz.add( int( 1 ) ).toConst()
+			const light = vec3( 0 ).toVar()
+			for ( const dz of [-1, 0, 1] ) {
+				const zBase = ( dz === 0 ? cz : cz.add( int( dz ) ) ).mul( int( 36 ) ).toConst()
+				for ( const dy of [-1, 0, 1] ) {
+					const yzBase = zBase.add( ( dy === 0 ? cy : cy.add( int( dy ) ) ).mul( int( 6 ) ) ).toConst()
+					for ( const dx of [-1, 0, 1] ) {
+						const tileIdx = dx === 0 ? yzBase.add( cx ) : yzBase.add( cx.add( int( dx ) ) )
+						const weight = SPREAD[dx + 1] * SPREAD[dy + 1] * SPREAD[dz + 1] / 64
+						light.addAssign( resolveTile.element( tileIdx ).mul( weight ) )
+					}
 				}
 			}
-		}
-		const uvw = vec3( float( x ), float( y ), float( z ) ).add( 0.5 ).div( vec3( ...CELLS ) )
-		const walls = smoothstep( 0, 0.04, uvw ).mul( smoothstep( 1, 0.96, uvw ) )
-		textureStore( volume, ivec3( x, y, z ), vec4( light.mul( walls.x.mul( walls.y ).mul( walls.z ) ), 1 ) )
-	} )().compute( CELL_COUNT ) )
+			const uvw = vec3( float( x ), float( y ), float( z ) ).add( 0.5 ).div( vec3( ...CELLS ) )
+			const walls = smoothstep( 0, 0.04, uvw ).mul( smoothstep( 1, 0.96, uvw ) )
+			textureStore( volume, ivec3( x, y, z ), vec4( light.mul( walls.x.mul( walls.y ).mul( walls.z ) ), 1 ) )
+		} )
+	} )().computeKernel( [4, 4, 4] ) )
+	resolve.dispatchSize = [Math.ceil( CELLS[0] / 4 ), Math.ceil( CELLS[1] / 4 ), Math.ceil( CELLS[2] / 4 )]
 
 	// The floor's map: one thread per column of cells sums it, then two passes spread it along x, then z.
 	const columns = storage( stage3d.own( new StorageBufferAttribute( new Float32Array( FLOOR_CELLS * 4 ), 4 ) ), 'vec4', FLOOR_CELLS )
@@ -80,10 +119,11 @@ export function createSmokeGlow() {
 		const x = int( instanceIndex.mod( CELLS[0] ) ).toVar()
 		const z = int( instanceIndex.div( CELLS[0] ) ).toVar()
 		const light = vec3( 0 ).toVar()
+		const weight = float( COLUMN_START_WEIGHT ).toVar()
 		Loop( COLUMN_CELLS, ( { i } ) => {
 			const index = uint( cellIndex( x, i, z ) ).mul( 3 ).toVar()
-			const weight = exp( float( i ).add( 0.5 ).mul( -SIZE[1] / CELLS[1] / POOL_RISE ) ).div( SCALE )
 			light.addAssign( vec3( float( summed.element( index ) ), float( summed.element( index.add( 1 ) ) ), float( summed.element( index.add( 2 ) ) ) ).mul( weight ) )
+			weight.mulAssign( COLUMN_DECAY )
 		} )
 		columns.element( instanceIndex ).assign( vec4( light, 0 ) )
 	} )().compute( FLOOR_CELLS ) )
@@ -92,14 +132,19 @@ export function createSmokeGlow() {
 	// edge of the map count as dark, so the pool fades out there instead of smearing the last row.
 	const spread = ( read, along, cells, stride, write ) => stage3d.own( Fn( () => {
 		const at = along().toVar()
-		const light = vec4( 0 ).toVar()
-		Loop( { start: -RADIUS, end: RADIUS + 1 }, ( { i } ) => {
-			If( at.add( i ).greaterThanEqual( 0 ).and( at.add( i ).lessThan( cells ) ), () => {
-				const weight = exp( float( i ).mul( float( i ) ).mul( -0.5 / ( SIGMA * SIGMA ) ) )
-				light.addAssign( read.element( int( instanceIndex ).add( i.mul( stride ) ) ).mul( weight ) )
+		const base = int( instanceIndex ).toConst()
+		const light = read.element( base ).mul( SPREAD_WEIGHTS[0] ).toVar()
+		for ( let k = 1; k <= RADIUS; k++ ) {
+			const weight = SPREAD_WEIGHTS[k]
+			const offset = k * stride
+			If( at.add( k ).lessThan( cells ), () => {
+				light.addAssign( read.element( base.add( offset ) ).mul( weight ) )
 			} )
-		} )
-		write( light.div( SPREAD_TOTAL ) )
+			If( at.sub( k ).greaterThanEqual( 0 ), () => {
+				light.addAssign( read.element( base.sub( offset ) ).mul( weight ) )
+			} )
+		}
+		write( light.mul( INV_SPREAD_TOTAL ) )
 	} )().compute( FLOOR_CELLS ) )
 	const alongX = spread( columns, () => int( instanceIndex.mod( CELLS[0] ) ), CELLS[0], 1, light => spreadX.element( instanceIndex ).assign( light ) )
 	const alongZ = spread( spreadX, () => int( instanceIndex.div( CELLS[0] ) ), CELLS[2], CELLS[0], light => {
@@ -113,7 +158,7 @@ export function createSmokeGlow() {
 	} )().compute( CELL_COUNT ) )
 
 	// Where `position` falls in the box, from 0 to 1 on each axis.
-	const inBox = position => position.sub( vec3( ...MIN ) ).div( vec3( ...SIZE ) )
+	const inBox = position => position.sub( vec3( ...MIN ) ).mul( vec3( ...INV_SIZE ) )
 	// The light at a point of the box. Plain level reads: the rays of `along` take them where pixels part ways.
 	const read = uvw => texture3D( volume, uvw ).level( 0 ).rgb
 
@@ -122,7 +167,7 @@ export function createSmokeGlow() {
 
 		/** Inside a compute kernel: add `light`, a non-negative colour, to the cell at `position`. */
 		add( position, light ) {
-			const cell = position.sub( vec3( ...MIN ) ).div( vec3( ...SIZE ) ).mul( vec3( ...CELLS ) ).floor().toVar()
+			const cell = position.sub( vec3( ...MIN ) ).mul( vec3( ...INV_SIZE ) ).mul( vec3( ...CELLS ) ).floor().toVar()
 			const inside = cell.x.greaterThanEqual( 0 ).and( cell.y.greaterThanEqual( 0 ) ).and( cell.z.greaterThanEqual( 0 ) )
 				.and( cell.x.lessThan( CELLS[0] ) ).and( cell.y.lessThan( CELLS[1] ) ).and( cell.z.lessThan( CELLS[2] ) )
 			If( inside, () => {
@@ -156,13 +201,14 @@ export function createSmokeGlow() {
 
 			const light = vec3( 0 ).toVar()
 			If( span.greaterThan( 0 ), () => {
-				const first = origin.add( delta.mul( start.add( span.mul( jitter ).div( RAY_STEPS ) ) ) ).toVar()
-				const step = delta.mul( span.div( RAY_STEPS ) ).toVar()
-				Loop( RAY_STEPS, ( { i } ) => {
-					light.addAssign( read( first.add( step.mul( float( i ) ) ) ) )
+				const step = delta.mul( span.mul( INV_RAY_STEPS ) ).toVar()
+				const samplePos = origin.add( delta.mul( start ) ).add( step.mul( jitter ) ).toVar()
+				Loop( RAY_STEPS, () => {
+					light.addAssign( read( samplePos ) )
+					samplePos.addAssign( step )
 				} )
 			} )
-			return light.mul( span.mul( length( to.sub( from ) ) ).div( RAY_STEPS ) )
+			return light.mul( span.mul( length( to.sub( from ) ) ).mul( INV_RAY_STEPS ) )
 		},
 
 		/** The light the smoke throws on the floor at `position`, brightest under the smoke that flies lowest. */

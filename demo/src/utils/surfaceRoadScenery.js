@@ -3,6 +3,7 @@ import { color, cos, Fn, fwidth, mix, normalWorld, positionWorld, positionWorldD
 import { DirectionalLight, Fog, HemisphereLight, Mesh, MeshStandardNodeMaterial, PlaneGeometry, RepeatWrapping, TextureLoader } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
+import { isMobile } from '@/makio/utils/detect'
 import { useOpaqueShadowPass } from '@/utils/opaqueShadowNode'
 import { terrainHeight } from '@/utils/surfaceRoadRoute'
 
@@ -18,7 +19,7 @@ const FOG_NEAR = 120
 // The terrain: 2.6 m cells over the middle, where roads are built, then a rim of cells that widen out to its edge.
 const CORE = 210
 const EDGE = 600
-const CORE_CELLS = 160
+const CORE_CELLS = isMobile ? 96 : 160
 const RIM_CELLS = 24
 
 // Metres of height between two contour lines, and how many of them to an index line.
@@ -31,7 +32,7 @@ function createSun() {
 	const sun = new DirectionalLight( 0xFFF3DA, 3 )
 	sun.position.set( -26, 44, 20 )
 	sun.castShadow = true
-	sun.shadow.mapSize.set( 2048, 2048 )
+	sun.shadow.mapSize.set( isMobile ? 1024 : 2048, isMobile ? 1024 : 2048 )
 	sun.shadow.bias = -0.0005
 	sun.shadow.normalBias = 0.05
 	Object.assign( sun.shadow.camera, { near: 1, far: 170, left: -SHADOW_EXTENT, right: SHADOW_EXTENT, top: SHADOW_EXTENT, bottom: -SHADOW_EXTENT } )

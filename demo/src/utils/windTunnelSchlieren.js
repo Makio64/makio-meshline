@@ -5,7 +5,7 @@ import { dot, Fn, If, interleavedGradientNoise, length, mix, pass, screenCoordin
 import { Color, MathUtils, Mesh, MeshBasicNodeMaterial, Scene, Vector2 } from 'three/webgpu'
 
 import stage3d from '@/makio/three/stage3d'
-import { noUI } from '@/makio/utils/detect'
+import { isMobile, noUI } from '@/makio/utils/detect'
 
 // Seconds the view takes to come up or to go.
 const FADE_SECONDS = 0.9
@@ -60,9 +60,8 @@ export function createSchlierenView( carRoot, { lit, show } ) {
 		}
 	} )
 
-	// The plate is soft by nature, so a texel to a CSS pixel is all it resolves, and multisampling keeps
-	// the outline of the car smooth at that size.
-	const beam = stage3d.own( pass( scene, stage3d.camera, { samples: 4, depthBuffer: false } ) )
+	// The plate is soft by nature, so a texel to a CSS pixel is all it resolves; skip MSAA on mobile.
+	const beam = stage3d.own( pass( scene, stage3d.camera, { samples: isMobile ? 0 : 4, depthBuffer: false, storeMultisampledColorBuffer: false } ) )
 	beam.setResolutionScale( PARKED )
 	const air = beam.getTextureNode()
 
@@ -99,13 +98,11 @@ export function createSchlierenView( carRoot, { lit, show } ) {
 		} )
 		return result
 	} )()
-	show( picture )
-
 	const caption = createCaption()
 	let on = false
+	let showing = false
 	let progress = 0
-	// The first frames draw the beam unseen, so the view does not have to compile when it is first asked for.
-	let warmUp = 3
+	let lastScale = PARKED
 
 	return {
 		scene,
@@ -116,14 +113,26 @@ export function createSchlierenView( carRoot, { lit, show } ) {
 		update( seconds ) {
 			progress = MathUtils.clamp( progress + ( on ? seconds : -seconds ) / FADE_SECONDS, 0, 1 )
 			amount.value = MathUtils.smootherstep( progress, 0, 1 )
-			scene.visible = progress > 0 || warmUp-- > 0
+			scene.visible = progress > 0
+			// Detach `beam` from the render pipeline while Schlieren is off so it compiles and runs only when viewed.
+			const active = progress > 0
+			if ( active !== showing ) {
+				showing = active
+				show( active ? picture : lit )
+			}
 
-			// The plate only takes its memory while it shows. Its pipelines do not depend on its size, so the warm-up runs on the parked one.
-			const { renderer } = stage3d
-			const { width, height } = renderer.getDrawingBufferSize( _size )
-			const scale = progress > 0 ? Math.min( 1 / renderer.getPixelRatio(), Math.sqrt( PLATE_TEXELS / ( width * height ) ) ) : PARKED
-			texel.value = 1 / scale
-			beam.setResolutionScale( scale )
+			// The plate only takes its memory while it shows. Its pipelines do not depend on its size.
+			let scale = PARKED
+			if ( active ) {
+				const { renderer } = stage3d
+				const { width, height } = renderer.getDrawingBufferSize( _size )
+				scale = Math.min( 1 / renderer.getPixelRatio(), Math.sqrt( PLATE_TEXELS / ( width * height ) ) )
+			}
+			if ( scale !== lastScale ) {
+				lastScale = scale
+				texel.value = 1 / scale
+				beam.setResolutionScale( scale )
+			}
 		},
 	}
 }

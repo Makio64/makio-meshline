@@ -72,8 +72,12 @@ function decodeMove( id, buffer ) {
 		const from = frame * stride
 		for ( let i = 0; i < joints * 4; i += 4 ) {
 			const x = packed[from + i], y = packed[from + i + 1], z = packed[from + i + 2], w = packed[from + i + 3]
-			const scale = 1 / Math.hypot( x, y, z, w )
-			rotations.set( [x * scale, y * scale, z * scale, w * scale], frame * joints * 4 + i )
+			const scale = 1 / Math.sqrt( x * x + y * y + z * z + w * w )
+			const out = frame * joints * 4 + i
+			rotations[out] = x * scale
+			rotations[out + 1] = y * scale
+			rotations[out + 2] = z * scale
+			rotations[out + 3] = w * scale
 		}
 		hips[frame * 2] = packed[from + joints * 4] / 1000
 		hips[frame * 2 + 1] = packed[from + joints * 4 + 1] / 1000
@@ -182,10 +186,13 @@ export function createPerformer( onEnd ) {
 			const part = lean * ( 1 - Math.exp( -8 * delta ) )
 			lean -= part
 			this.nudge( part )
-			for ( const playing of [current, previous] ) {
-				if ( !playing.move ) continue
-				playing.time += delta * rate
-				playing.offset.multiplyScalar( Math.exp( -delta / RECENTER ) )
+			if ( current.move ) {
+				current.time += delta * rate
+				current.offset.multiplyScalar( Math.exp( -delta / RECENTER ) )
+			}
+			if ( previous.move ) {
+				previous.time += delta * rate
+				previous.offset.multiplyScalar( Math.exp( -delta / RECENTER ) )
 			}
 			fade = Math.min( 1, fade + delta / FADE )
 			if ( fade >= 1 ) previous.move = null
@@ -195,18 +202,18 @@ export function createPerformer( onEnd ) {
 			}
 		},
 		pose() {
-			for ( const playing of [current, previous] ) {
-				if ( playing.move ) playing.lift = samplePose( playing.move, playing.time, playing.turns, playing.hips.set( 0, 0 ) )
-				playing.hips.add( playing.offset )
-			}
+			if ( current.move ) current.lift = samplePose( current.move, current.time, current.turns, current.hips.set( 0, 0 ) )
+			current.hips.add( current.offset )
+			if ( previous.move ) previous.lift = samplePose( previous.move, previous.time, previous.turns, previous.hips.set( 0, 0 ) )
+			previous.hips.add( previous.offset )
 			// Eased, so the old dance lets go softly and the new one takes over softly.
 			const t = fade * fade * ( 3 - 2 * fade )
 			if ( t >= 1 || !previous.move ) {
-				turns.forEach( ( turn, joint ) => turn.copy( current.turns[joint] ) )
+				for ( let joint = 0; joint < turns.length; joint++ ) turns[joint].copy( current.turns[joint] )
 				hips.copy( current.hips )
 				return current.lift
 			}
-			turns.forEach( ( turn, joint ) => turn.slerpQuaternions( previous.turns[joint], current.turns[joint], t ) )
+			for ( let joint = 0; joint < turns.length; joint++ ) turns[joint].slerpQuaternions( previous.turns[joint], current.turns[joint], t )
 			hips.lerpVectors( previous.hips, current.hips, t )
 			return previous.lift + ( current.lift - previous.lift ) * t
 		},

@@ -38,6 +38,7 @@ export function createLineState( lineIndex ) {
 		friction: 0.85 + random( -0.05, 0.05 ),
 		pathTime: random( 0, 10000 ),
 		justTeleported: false,
+		settled: false,
 	}
 	writePointsToArray( line.points, line.positions )
 	return line
@@ -122,6 +123,7 @@ export function advanceTrail( line ) {
 
 export function collapseLine( line, { x, y } ) {
 	line.speed = 0
+	line.settled = false
 	line.velocity.set( 0, 0, 0 )
 	line.target.set( x, y, 0 ).add( line.offset )
 	for ( let i = 0; i < NUM_POINTS; i++ ) line.points[i].copy( line.target )

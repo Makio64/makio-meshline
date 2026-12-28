@@ -25,8 +25,16 @@ const CAMERA_MATRIX_EPSILON = 1e-4
 
 const projectionView = new Matrix4()
 const viewport = new Vector2()
+const cssViewport = { width: 0, height: 0 }
 
 const uintBuffer = ( count, itemSize = 1 ) => new StorageBufferAttribute( count, itemSize, Uint32Array )
+
+const matricesEqual = ( { elements: a }, { elements: b } ) => {
+	for ( let index = 0; index < 16; index++ ) {
+		if ( a[index] !== b[index] ) return false
+	}
+	return true
+}
 
 const write = ( attribute, values ) => {
 	attribute.array.set( values )
@@ -84,6 +92,11 @@ export class SimplificationPipeline {
 
 	constructor( { cameraLod, lineWidth, relaxIterations }, metrics ) {
 		this.metrics = metrics
+		this.lastMatrixWorld = new Matrix4()
+		this.lastProjectionMatrix = new Matrix4()
+		this.lastBufferWidth = -1
+		this.lastBufferHeight = -1
+		this.lastPixelRatio = -1
 		this.uniforms = {
 			chunkCount: uniform( 0, 'uint' ),
 			inversePixelTolerance: uniform( 0 ),
@@ -163,8 +176,15 @@ export class SimplificationPipeline {
 
 	/** Uploads the buffers that depend on the chunk lattice. */
 	uploadChunkPlan( chunkPlan ) {
-		write( this.buffers.chunks, chunkPlan.flat() )
-		this.uniforms.chunkCount.value = chunkPlan.length
+		const { chunks } = this.buffers
+		const { array } = chunks
+		const count = Math.min( chunkPlan.length, CHUNK_CAPACITY )
+		for ( let index = 0; index < count; index++ ) {
+			array[index * 2] = chunkPlan[index][0]
+			array[index * 2 + 1] = chunkPlan[index][1]
+		}
+		chunks.needsUpdate = true
+		this.uniforms.chunkCount.value = count
 	}
 
 	setTolerance( { pixelTolerance, worldTolerance } ) {
@@ -176,12 +196,28 @@ export class SimplificationPipeline {
 	updateCamera( force = false ) {
 		const { camera, renderer } = stage3d
 		camera.updateWorldMatrix( true, false )
+		renderer.getDrawingBufferSize( viewport )
+		const pixelRatio = renderer.getPixelRatio()
+		if (
+			!force &&
+			viewport.x === this.lastBufferWidth &&
+			viewport.y === this.lastBufferHeight &&
+			pixelRatio === this.lastPixelRatio &&
+			matricesEqual( camera.matrixWorld, this.lastMatrixWorld ) &&
+			matricesEqual( camera.projectionMatrix, this.lastProjectionMatrix )
+		) return false
+
+		this.lastBufferWidth = viewport.x
+		this.lastBufferHeight = viewport.y
+		this.lastPixelRatio = pixelRatio
+		this.lastMatrixWorld.copy( camera.matrixWorld )
+		this.lastProjectionMatrix.copy( camera.projectionMatrix )
+
 		camera.matrixWorldInverse.copy( camera.matrixWorld ).invert()
 		projectionView.multiplyMatrices( camera.projectionMatrix, camera.matrixWorldInverse )
-		renderer.getDrawingBufferSize( viewport )
 		// Screen budgets are quoted in CSS pixels so the same camera framing is
 		// equally aggressive on DPR 1, 2 and 3.
-		const cssViewport = resolveCssPixelViewport( viewport.x, viewport.y, renderer.getPixelRatio() )
+		resolveCssPixelViewport( viewport.x, viewport.y, pixelRatio, cssViewport )
 		viewport.set( cssViewport.width, cssViewport.height )
 
 		const { uniforms } = this

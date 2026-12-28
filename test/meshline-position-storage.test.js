@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { Fn } from 'three/tsl'
-import { Raycaster, StorageBufferAttribute, Vector3 } from 'three/webgpu'
+import { DataTexture, Raycaster, StorageBufferAttribute, Vector3 } from 'three/webgpu'
 
 import MeshLine from '../src/MeshLine.js'
+import MeshLineGeometry from '../src/MeshLineGeometry.js'
 import MeshLinePicker from '../src/MeshLinePicker.js'
 import { storagePositions } from '../src/positions/storagePositions.js'
 import { buildShaderGraph, createRenderer } from './helpers/shaderBuilder.js'
@@ -119,11 +120,7 @@ test( 'the WebGL2 backend and unsupported lines keep drawing from attributes', (
 	const unsupported = {
 		'plain dynamic': line => line.dynamic( true ),
 		'closed loop': line => line.closed( true ),
-		'gradient': line => line.gradientColor( 0xff0000 ),
-		'dashes': line => line.dash( { count: 4 } ),
-		'width callback': line => line.widthCallback( progress => 1 + progress ),
 		'vertex colors': line => line.vertexColors( new Float32Array( 90 ) ),
-		'progress hook': line => line.colorFn( Fn( ( [color] ) => color ) ),
 		'own position node': line => line.gpuPositionNode( Fn( ( [progress] ) => progress.mul( 2 ).toVec3() ) ),
 		'instances': line => line.instances( 4 ),
 		'smoothed bends': line => line.smoothSharpBends( true ),
@@ -146,6 +143,157 @@ test( 'the WebGL2 backend and unsupported lines keep drawing from attributes', (
 	hooked.dispose()
 } )
 
+test( 'stored lines carry arc-length progress in w for gradients, dashes and hooks', () => {
+	const renderer = createBackend( true )
+	const points = createPath( 50 )
+	const reference = new MeshLineGeometry( { lines: points, needsProgress: true } )
+	const expected = reference.getAttribute( 'progress' ).array
+
+	const stored = {
+		gradient: line => line.gradientColor( 0xff0000 ),
+		dashes: line => line.dash( { count: 4 } ),
+		'progress hook': line => line.colorFn( Fn( ( [color] ) => color ) ),
+	}
+	for ( const [name, configure] of Object.entries( stored ) ) {
+		const line = configure( new MeshLine().lines( points ).dynamic( 'storage' ) )
+		draw( line, renderer )
+		assert.ok( line.positionStorage, name )
+		assert.equal( line.geometry.getAttribute( 'progress' ), undefined, name )
+		// `w` is the progress the attribute path would have stored.
+		const { array } = line.positionStorage
+		for ( let point = 0; point < 50; point++ ) {
+			assert.equal( array[point * 4 + 3], expected[point * 4], `${ name } progress of point ${ point }` )
+		}
+		if ( name === 'gradient' ) {
+			const { vertexShader } = buildShaderGraph( createRenderer(), line )
+			assert.equal( vertexShader.match( /\.value\[/g )?.length ?? 0, 3 )
+			assert.equal( vertexShader.match( /\binstanceIndex\s*\*/g )?.length ?? 0, 1 )
+			assert.doesNotMatch( vertexShader, /\bstoredProgress\b/ )
+			assert.match( vertexShader, /\bstoredArcProgress\b/ )
+		}
+		line.dispose()
+	}
+
+	// A position hook pairs progress with its neighbours' own progress, so it
+	// still draws from attributes.
+	const hooked = new MeshLine().lines( points ).dynamic( 'storage' ).gradientColor( 0xff0000 ).positionFn( Fn( ( [position] ) => position ) )
+	draw( hooked, renderer )
+	assert.equal( hooked.positionStorage, null )
+	hooked.dispose()
+
+	// A textured line derives its UVs from progress and side, so it stores too.
+	const texture = new DataTexture( new Uint8Array( 16 ).fill( 255 ), 2, 2 )
+	texture.needsUpdate = true
+	const textured = new MeshLine().lines( points ).dynamic( 'storage' ).map( texture )
+	draw( textured, renderer )
+	assert.ok( textured.positionStorage, 'a textured line stays stored' )
+	assert.equal( textured.geometry.getAttribute( 'uv' ), undefined )
+	assert.equal( textured.geometry.getAttribute( 'progress' ), undefined )
+	const texturedShader = buildShaderGraph( createRenderer(), textured ).vertexShader
+	assert.match( texturedShader, /storedArcProgress/ )
+	textured.dispose()
+
+	// A width callback alone bakes each point's width into `vec4.w` (1 buffer).
+	const widthCallback = ( progress, index ) => 0.4 + progress * 1.2 + index * 0.001
+	const widthReference = new MeshLineGeometry( { lines: points, needsProgress: true, needsWidth: true, widthCallback } )
+	const expectedWidths = widthReference.getAttribute( 'width' ).array
+	const widthLine = new MeshLine().lines( points ).dynamic( 'storage' ).widthCallback( widthCallback )
+	draw( widthLine, renderer )
+	assert.ok( widthLine.positionStorage, 'a width callback line stays stored' )
+	assert.equal( widthLine.geometry.getAttribute( 'width' ), undefined )
+	assert.equal( widthLine._positionStorage.widthBuffer, null )
+	assert.equal( widthLine._positionStorage.widthInW, true )
+	assert.equal( widthLine._positionStorage.progressInW, false )
+	for ( let point = 0; point < 50; point++ ) {
+		assert.equal( widthLine.positionStorage.array[point * 4 + 3], expectedWidths[point * 4], `widthInW of point ${ point }` )
+	}
+	const widthOnlyShader = buildShaderGraph( createRenderer(), widthLine ).vertexShader
+	assert.equal( widthOnlyShader.match( /var<storage,\s*read>/g )?.length ?? 0, 1 )
+	assert.equal( widthOnlyShader.match( /\.value\[/g )?.length ?? 0, 3 )
+	assert.equal( widthOnlyShader.match( /\binstanceIndex\s*\*/g )?.length ?? 0, 1 )
+	assert.match( widthOnlyShader, /storedWidth/ )
+	assert.doesNotMatch( widthOnlyShader, /\bstoredArcProgress\b/ )
+	widthLine.dispose()
+
+	// Combining widthCallback with shader progress (gradient / dash + shadow)
+	// keeps progress in `vec4.w` and bakes widths into the second buffer.
+	const comboLine = new MeshLine()
+		.lines( points )
+		.dynamic( 'storage' )
+		.widthCallback( widthCallback )
+		.gradientColor( 0x00ff00 )
+		.dash( { count: 4 } )
+		.shadow( true )
+	draw( comboLine, renderer )
+	assert.ok( comboLine._positionStorage.widthBuffer )
+	assert.equal( comboLine._positionStorage.progressInW, true )
+	assert.equal( comboLine._positionStorage.widthInW, false )
+	const comboPoints = comboLine.positionStorage.array
+	const comboWidths = comboLine._positionStorage.widthBuffer.array
+	for ( let point = 0; point < 50; point++ ) {
+		assert.equal( comboPoints[point * 4 + 3], expected[point * 4], `combo progress of point ${ point }` )
+		assert.equal( comboWidths[point], expectedWidths[point * 4], `combo width of point ${ point }` )
+	}
+	const comboShader = buildShaderGraph( createRenderer(), comboLine ).vertexShader
+	assert.equal( comboShader.match( /var<storage,\s*read>/g )?.length ?? 0, 2 )
+	assert.equal( comboShader.match( /\.value\[/g )?.length ?? 0, 4 )
+	assert.equal( comboShader.match( /\binstanceIndex\s*\*/g )?.length ?? 0, 1 )
+	assert.match( comboShader, /storedArcProgress/ )
+	assert.match( comboShader, /storedWidth/ )
+	comboLine.dispose()
+
+	// A side-dependent widthFn evaluates both sides for foldWidth while still
+	// reading `storedWidth` from storage only once.
+	const sideWidthLine = new MeshLine()
+		.lines( points )
+		.dynamic( 'storage' )
+		.widthCallback( widthCallback )
+		.gradientColor( 0x00ff00 )
+		.widthFn( Fn( ( [width, progress, side] ) => width.mul( side.add( 2 ) ).add( progress.mul( 0.1 ) ) ) )
+	draw( sideWidthLine, renderer )
+	const sideWidthShader = buildShaderGraph( createRenderer(), sideWidthLine ).vertexShader
+	assert.equal( sideWidthShader.match( /\.value\[/g )?.length ?? 0, 4 )
+	assert.equal( sideWidthShader.match( /\binstanceIndex\s*\*/g )?.length ?? 0, 1 )
+	assert.match( sideWidthShader, /storedWidth/ )
+	sideWidthLine.dispose()
+	widthReference.dispose()
+
+	// A callback that rejects a point throws before any buffer changes, and
+	// the line still draws afterwards.
+	const guarded = new MeshLine().lines( points ).dynamic( 'storage' ).widthCallback( () => 1 ).gradientColor( 0xff0000 )
+	draw( guarded, renderer )
+	const widthsBefore = Array.from( guarded._positionStorage.widthBuffer.array )
+	const pointsBefore = Array.from( guarded._positionStorage.buffer.array )
+	assert.throws( () => {
+		guarded.widthCallback( ( progress, index ) => index === 3 ? NaN : 2 )
+		guarded.setPositions( createPath( 50, 9 ) )
+	}, /non-finite value at point 3/ )
+	assert.deepEqual( Array.from( guarded._positionStorage.widthBuffer.array ), widthsBefore )
+	assert.deepEqual( Array.from( guarded._positionStorage.buffer.array ), pointsBefore )
+	guarded.widthCallback( () => 2 )
+	guarded.setPositions( createPath( 50, 9 ) )
+	draw( guarded, renderer )
+	assert.equal( guarded._positionStorage.widthBuffer.array[0], 2 )
+	guarded.dispose()
+
+	// Enabling a rejecting widthCallback on a built plain stored line rolls back
+	// atomically without allocating a width buffer or mutating `buffer`.
+	const plainGuarded = new MeshLine().lines( points ).dynamic( 'storage' )
+	draw( plainGuarded, renderer )
+	const plainBufferBefore = plainGuarded.positionStorage
+	const plainArrayBefore = Array.from( plainBufferBefore.array )
+	assert.throws( () => plainGuarded.widthCallback( () => NaN ), /non-finite value at point 0/ )
+	assert.equal( plainGuarded.positionStorage, plainBufferBefore )
+	assert.equal( plainGuarded._positionStorage.widthBuffer, null )
+	assert.equal( plainGuarded._positionStorage.widthInW, false )
+	assert.equal( plainGuarded._positionStorage.progressInW, false )
+	assert.equal( plainGuarded._options.widthCallback, null )
+	assert.deepEqual( Array.from( plainGuarded.positionStorage.array ), plainArrayBefore )
+	plainGuarded.dispose()
+
+	reference.dispose()
+} )
+
 test( 'options and shapes move a built line between storage and attributes', () => {
 	const renderer = createBackend( true )
 	const line = new MeshLine().lines( createPath( 40 ) ).dynamic( 'storage' )
@@ -153,14 +301,15 @@ test( 'options and shapes move a built line between storage and attributes', () 
 	const first = line.positionStorage
 	assert.ok( first )
 
-	// A gradient reads arc-length progress: back to attributes, with the latest points.
+	// A gradient reads arc-length progress, which a stored line carries in `w`:
+	// the same buffer, and no progress attribute.
 	const moved = createPath( 40, 4 )
 	line.setPositions( moved )
 	line.gradientColor( 0xff0000 )
-	assert.equal( line.positionStorage, null )
-	assert.ok( renderer.released.includes( first ) )
-	assert.ok( line.geometry.getAttribute( 'previous' ) )
-	assert.equal( line.geometry.getAttribute( 'position' ).array[0], 4 )
+	assert.equal( line.positionStorage, first )
+	assert.equal( line.geometry.getAttribute( 'progress' ), undefined )
+	assert.equal( line.positionStorage.array[3], 0 )
+	assert.equal( line.positionStorage.array[( 40 - 1 ) * 4 + 3], 1 )
 	assert.equal( line.count, 1 )
 
 	line.gradientColor( null )
@@ -277,13 +426,92 @@ test( 'range edits upload only their points and survive a rebuild', () => {
 	assert.throws( () => line.setPositionRange( new Float32Array( 3 ), 0, { lineIndex: 2 } ), /outside the 2 stored lines/ )
 	assert.throws( () => line.setPositionRange( new Float32Array( 4 ), 0 ), /complete xyz points/ )
 
-	// A rebuild, here onto attributes, replays every edit.
+	// A rebuild replays every edit, and dashes keep the line stored.
 	const expected = storedPoints( line )
 	line.join( 'round' )
 	assert.deepEqual( storedPoints( line ), expected )
 	line.dash( { count: 3 } )
+	assert.ok( line.positionStorage )
+	assert.deepEqual( storedPoints( line ), expected )
+
+	// With progress in `w` a range edit rewrites only the affected line and
+	// adds its upload range without touching sibling lines.
+	line.positionStorage.clearUpdateRanges()
+	const secondLineBefore = Array.from( line.positionStorage.array.subarray( 40, 80 ) )
+	line.setPositionRange( new Float32Array( [1, 2, 3] ), 0, { lineIndex: 0 } )
+	assert.deepEqual( line.positionStorage.updateRanges, [{ start: 0, count: 40 }] )
+	assert.equal( line.positionStorage.array[0], 1 )
+	assert.equal( line.positionStorage.array[( 10 - 1 ) * 4 + 3], 1 )
+	assert.deepEqual( Array.from( line.positionStorage.array.subarray( 40, 80 ) ), secondLineBefore )
+
+	// Multi-line range edits with widthInW (`widthCallback` alone) and
+	// widthInBuffer (`widthCallback` + `dash`), plus atomic rollback when
+	// setPositionRange() triggers a rejecting widthCallback.
+	const batchPoints = [createPath( 6 ), createPath( 6, 10 )]
+	const widthCalls = []
+	const widthRangeLine = new MeshLine()
+		.lines( batchPoints )
+		.dynamic( 'storage' )
+		.widthCallback( ( progress, index, lineIdx ) => {
+			widthCalls.push( lineIdx )
+			return 1 + progress + lineIdx * 10
+		} )
+	draw( widthRangeLine, createBackend( true ) )
+	assert.equal( widthRangeLine._positionStorage.widthInW, true )
+	assert.equal( widthRangeLine._positionStorage.widthBuffer, null )
+	widthRangeLine.positionStorage.clearUpdateRanges()
+	widthCalls.length = 0
+	const line0Before = Array.from( widthRangeLine.positionStorage.array.subarray( 0, 24 ) )
+	widthRangeLine.setPositionRange( new Float32Array( [9, 9, 9] ), 1, { lineIndex: 1 } )
+	assert.deepEqual( new Set( widthCalls ), new Set( [1] ) )
+	assert.deepEqual( widthRangeLine.positionStorage.updateRanges, [{ start: 24, count: 24 }] )
+	assert.deepEqual( Array.from( widthRangeLine.positionStorage.array.subarray( 0, 24 ) ), line0Before )
+	assert.equal( widthRangeLine.positionStorage.array[6 * 4 + 3], 11 )
+	assert.equal( widthRangeLine.positionStorage.array[11 * 4 + 3], 12 )
+	// A second edit on the same line does not duplicate its update range.
+	widthRangeLine.setPositionRange( new Float32Array( [8, 8, 8] ), 2, { lineIndex: 1 } )
+	assert.deepEqual( widthRangeLine.positionStorage.updateRanges, [{ start: 24, count: 24 }] )
+
+	// Switching to widthInBuffer (`dash` + `widthCallback`): both buffers update
+	// only the edited line, and a rejecting callback leaves lines and buffers intact.
+	widthRangeLine.dash( { count: 3 } )
+	assert.ok( widthRangeLine._positionStorage.widthBuffer )
+	widthRangeLine.positionStorage.clearUpdateRanges()
+	widthRangeLine._positionStorage.widthBuffer.clearUpdateRanges()
+	widthRangeLine.setPositionRange( new Float32Array( [3, 4, 5] ), 2, { lineIndex: 0 } )
+	assert.deepEqual( widthRangeLine.positionStorage.updateRanges, [{ start: 0, count: 24 }] )
+	assert.deepEqual( widthRangeLine._positionStorage.widthBuffer.updateRanges, [{ start: 0, count: 6 }] )
+	assert.equal( widthRangeLine.positionStorage.array[5 * 4 + 3], 1 )
+	assert.equal( widthRangeLine._positionStorage.widthBuffer.array[0], 1 )
+	assert.equal( widthRangeLine._positionStorage.widthBuffer.array[5], 2 )
+
+	let rejectEdits = false
+	const guardedRange = new MeshLine()
+		.lines( [createPath( 6 ), createPath( 6, 10 )] )
+		.dynamic( 'storage' )
+		.gradientColor( 0xff0000 )
+		.widthCallback( ( progress, index ) => {
+			if ( rejectEdits && index === 2 ) return NaN
+			return 1 + progress
+		} )
+	draw( guardedRange, createBackend( true ) )
+	const linesBeforeReject = guardedRange._options.lines.map( item => Array.from( item ) )
+	const bufBeforeReject = Array.from( guardedRange.positionStorage.array )
+	const widthBufBeforeReject = Array.from( guardedRange._positionStorage.widthBuffer.array )
+	rejectEdits = true
+	assert.throws( () => {
+		guardedRange.setPositionRange( new Float32Array( [99, 99, 99] ), 1, { lineIndex: 1 } )
+	}, /non-finite value at point 2/ )
+	assert.deepEqual( guardedRange._options.lines.map( item => Array.from( item ) ), linesBeforeReject )
+	assert.deepEqual( Array.from( guardedRange.positionStorage.array ), bufBeforeReject )
+	assert.deepEqual( Array.from( guardedRange._positionStorage.widthBuffer.array ), widthBufBeforeReject )
+	guardedRange.dispose()
+	widthRangeLine.dispose()
+
+	// A rebuild onto attributes replays every edit.
+	line.needsUV( true ).rebuild()
 	assert.equal( line.positionStorage, null )
-	assert.deepEqual( line.geometry._lines.flatMap( points => Array.from( points ) ), expected )
+	assert.deepEqual( line.geometry._lines.flatMap( points => Array.from( points ) ).slice( 0, 3 ), [1, 2, 3] )
 
 	// An edit the source already holds keeps using the caller's arrays.
 	const held = createPath( 6 )
@@ -322,9 +550,35 @@ test( 'raycasting and picking follow the stored points', () => {
 	picker._syncProxyMaterial( entry )
 	assert.equal( entry.material.gpuPositionNode, line.material.gpuPositionNode )
 	assert.ok( entry.material.gpuPositionNode )
+	// A gradient line keeps its stored points, so the proxy keeps the same node.
 	line.gradientColor( 0x00ff00 )
 	picker._syncProxyMaterial( entry )
-	assert.equal( entry.material.gpuPositionNode, null )
+	assert.equal( entry.material.gpuPositionNode, line.material.gpuPositionNode )
+	assert.ok( entry.material.gpuPositionNode )
+	assert.equal( entry.progressInW, true )
+
+	// Toggling widthCallback and combining it with gradientColor updates the
+	// proxy material even though gpuPositionNode keeps the same identity.
+	const shaderRenderer = createRenderer()
+	line.gradientColor( null ).widthCallback( progress => 1 + progress )
+	picker._syncProxyMaterial( entry )
+	assert.equal( entry.widthInW, true )
+	assert.equal( entry.progressInW, false )
+	assert.equal( entry.widthNode, null )
+	assert.match( buildShaderGraph( shaderRenderer, entry.proxy ).vertexShader, /storedWidth/ )
+
+	line.gradientColor( 0x00ff00 )
+	picker._syncProxyMaterial( entry )
+	assert.equal( entry.widthInW, false )
+	assert.equal( entry.progressInW, true )
+	assert.ok( entry.widthNode )
+	assert.match( buildShaderGraph( shaderRenderer, entry.proxy ).vertexShader, /storedWidth/ )
+
+	line.widthCallback( null )
+	picker._syncProxyMaterial( entry )
+	assert.equal( entry.widthInW, false )
+	assert.equal( entry.widthNode, null )
+	assert.doesNotMatch( buildShaderGraph( shaderRenderer, entry.proxy ).vertexShader, /storedWidth/ )
 	picker.dispose()
 	line.dispose()
 } )

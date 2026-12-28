@@ -676,8 +676,16 @@ export class MeshLineBillboard extends ThreeMesh {
 	 * later `lines()` call changes the point count. `'storage'` also keeps the
 	 * points in one GPU storage buffer on WebGPU, so `setPositions()` uploads 16
 	 * bytes per point instead of 144. It applies to open lines given as
-	 * `Float32Array`s of equal length that read no progress, UVs, vertex colors
-	 * or custom attributes; any other line, and WebGL2, behave as `true`.
+	 * `Float32Array`s of equal length. Gradient, dashes, textures, progress
+	 * hooks and `widthCallback` work there: arc-length progress rides in
+	 * `vec4.w`; a `widthCallback` shares `vec4.w` when nothing on the GPU reads
+	 * progress (still 16 B/point, 1 buffer), or uses a second float buffer
+	 * (+4 B/point) when combined with gradient, dashes, textures, or progress
+	 * hooks. Calling `.needsProgress( false )` on a hook that ignores `progress`
+	 * skips the per-frame arc-length pass and keeps the plain xyz copy (or lets
+	 * `widthCallback` share `vec4.w`). Vertex colors, position hooks,
+	 * `needsUV( true )` and custom attributes do not. Any other line, and
+	 * WebGL2, behave as `true`.
 	 */
 	dynamic( enable: boolean | 'storage' ): this
 	/** Override automatic frustum culling (it turns off for lines moved by GPU hooks). */
@@ -707,6 +715,7 @@ export class MeshLineBillboard extends ThreeMesh {
 	// on for a custom hook that reads it, or off to save a vertex buffer.
 	needsUV( enabled: boolean ): this
 	needsWidth( enabled: boolean ): this
+	/** Force the progress attribute on, or pass `false` on a hook that ignores `progress` (e.g. on `'storage'` lines) to skip the per-frame arc-length pass. */
 	needsProgress( enabled: boolean ): this
 	needsPrevious( enabled: boolean ): this
 	needsNext( enabled: boolean ): this
@@ -757,7 +766,8 @@ export class MeshLineBillboard extends ThreeMesh {
 	setPositions( points: MultiLinePoints, updateBounding?: boolean ): void
 	/**
 	 * Overwrite points from `startPoint` on (of line `options.lineIndex` in a
-	 * batch), uploading only that range. CPU billboard lines only.
+	 * batch), uploading only that range. CPU billboard lines only; on a batch
+	 * with stored progress/width, rewrites only the affected line.
 	 */
 	setPositionRange( points: ArrayLike<number> | Array<LinePointTuple | LinePointObject>, startPoint: number, options?: MeshLinePositionRangeOptions ): this
 	/**
